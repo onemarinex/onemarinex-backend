@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.db.models.user import User
-from app.services.auth_sessions import resolve_session
+from app.services.auth import verify_token  # your helper that decodes JWT
 
 router = APIRouter()
 
@@ -53,10 +53,15 @@ def get_current_user(
     """
     Resolve the current user from the Bearer token.
     """
-    resolved = resolve_session(db, token, "user")
-    if not resolved:
+    email = verify_token(token)
+    if not email:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token")
-    return resolved[0]
+
+    user = db.query(User).filter(User.email == email).first()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    return user
 
 @router.get("/me", response_model=UserOut)
 def read_me(current_user: User = Depends(get_current_user)):

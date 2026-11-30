@@ -1,6 +1,5 @@
 import unittest
-from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from datetime import timedelta
 import test_company_operations_http as fixture
 from app.api.v1 import routes_welfare as welfare
 from app.db.models.user import User
@@ -93,25 +92,6 @@ class WelfareHTTP(unittest.TestCase):
         self.assertEqual(self.db.query(WelfareFeedback).count(), 1)
         self.assertTrue(self.summary()["suppressed"])
 
-    def test_concurrent_survey_submissions_upsert_once(self):
-        from concurrent.futures import ThreadPoolExecutor
-        from threading import Barrier
-
-        barrier = Barrier(2)
-        headers = self.headers(self.crew)
-        body = self.body(self.crew_assignment)
-
-        def send():
-            barrier.wait(timeout=10)
-            return self.client.post("/api/v1/crew/welfare-feedback", headers=headers, json=body)
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(lambda _: send(), range(2)))
-        self.assertEqual([result.status_code for result in results], [201, 201])
-        self.assertEqual(sorted(result.json()["created"] for result in results), [False, True])
-        self.db.expire_all()
-        self.assertEqual(self.db.query(WelfareFeedback).count(), 1)
-
     def test_general_feedback_does_not_require_call(self):
         self.request(
             "POST",
@@ -156,22 +136,12 @@ class WelfareHTTP(unittest.TestCase):
         body["experience_at"] = (fixture.JAN - timedelta(days=1)).isoformat()
         self.request("POST", "/api/v1/crew/welfare-feedback", self.crew, body, 422)
 
-    @patch.object(fixture, "NOW", datetime(2026, 10, 15, 12, tzinfo=timezone.utc))
     def test_five_people_unsuppress_without_identity_or_comment_disclosure(self):
-        from app.db.models.port_rule import PortRule
-        from app.services.welfare_publication import activate, freeze_next_month
-
-        self.db.add(PortRule(port_name=self.port.name, timezone="Asia/Kolkata"))
-        self.db.flush()
-        activate(self.db, datetime(2026, 9, 15, tzinfo=timezone.utc))
-        self.db.commit()
         for n in range(5):
             user, a = (self.crew, self.crew_assignment) if n == 0 else self.person(n)
             self.request(
                 "POST", "/api/v1/crew/welfare-feedback", user, self.body(a), 201
             )
-        freeze_next_month(self.db, datetime(2026, 11, 1, tzinfo=timezone.utc))
-        self.db.commit()
         data = self.summary()
         self.assertEqual(data["respondents"], 5)
         self.assertEqual(data["obstacles"]["denominator"], 5)
@@ -216,30 +186,3 @@ class WelfareHTTP(unittest.TestCase):
         self.request("POST", path, self.crew, {"message": "X" * 5001}, 422)
         self.assertEqual(self.db.query(WelfareFeedback).count(), 1)
         self.assertEqual(self.db.query(Incident).count(), 0)
-
-    def test_vessel_comparison_reads_publication_catalogue_once_per_request(self):
-        """F13-05 / M13-08: one publication lookup per request, same rows."""
-        from urllib.parse import urlencode
-        from app.db.models.vessel import Vessel
-        from app.db.models.vessel_call import VesselCall
-        from app.db.models.shipping_company import VesselRoleClaim
-
-        second = Vessel(name="Second MV", imo_number="IMO-SECOND", vessel_type="Bulk Carrier",
-                        status="Active", agent_id=self.agent.id)
-        self.db.add(second)
-        self.db.flush()
-        self.db.add_all([
-            VesselCall(vessel_id=second.id, agency_id=self.agency.id, port_id=self.port.id,
-                       vessel_name=second.name, agency_name="Agency", started_at=fixture.JAN),
-            VesselRoleClaim(company_id=self.company.id, vessel_id=second.id, role="ISM_MANAGER",
-                            effective_start=fixture.JAN, status="APPROVED"),
-        ])
-        self.db.commit()
-        query = urlencode({"start": (fixture.NOW - timedelta(days=1)).isoformat(),
-                           "end": (fixture.NOW + timedelta(days=1)).isoformat()})
-        path = "/api/v1/shipping-company/welfare-intelligence/vessels?" + query
-        with patch.object(welfare, "survey_publication_ids", wraps=welfare.survey_publication_ids) as spy:
-            body = self.request("GET", path, self.admin).json()
-        self.assertEqual(spy.call_count, 1)
-        self.assertEqual({item["vessel_id"] for item in body["items"]}, {self.vessel.id, second.id})
-        self.assertEqual(body["total"], 2)

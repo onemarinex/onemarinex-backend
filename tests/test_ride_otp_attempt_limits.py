@@ -80,10 +80,7 @@ class RideStartOtpLimitTests(unittest.TestCase):
         user = User(email=_uniq("agg") + "@example.com", hashed_password="x", role="aggregator")
         self.db.add(user)
         self.db.flush()
-        port = Port(name=_uniq("Port"), code=_uniq("port"))  # own port: the test DB may have none
-        self.db.add(port)
-        self.db.flush()
-        port_id = port.id
+        port_id = self.db.query(Port.id).order_by(Port.id).limit(1).scalar()
         profile = AggregatorProfile(user_id=user.id, company_name=_uniq("Cabs"),
                                     operating_port_id=port_id)
         self.db.add(profile)

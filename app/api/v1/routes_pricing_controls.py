@@ -138,7 +138,6 @@ class PricingRuleIn(BaseModel):
     included_km: Optional[float] = None
     price_per_extra_km: Optional[float] = None
     price_per_extra_minute: Optional[float] = None
-    price_per_extra_hour: Optional[float] = Field(default=None, ge=0)
     price_per_extra_stop: Optional[float] = None
     platform_commission_pct: float = 0
     adjustments: List[AdjustmentValueIn] = Field(default_factory=list)
@@ -1037,7 +1036,6 @@ def create_pricing_rule(
         included_km=payload.included_km,
         price_per_extra_km=payload.price_per_extra_km,
         price_per_extra_minute=payload.price_per_extra_minute,
-        price_per_extra_hour=payload.price_per_extra_hour,
         price_per_extra_stop=payload.price_per_extra_stop,
         platform_commission_pct=payload.platform_commission_pct,
         adjustments=[item.model_dump() for item in payload.adjustments],
@@ -1090,7 +1088,6 @@ def update_pricing_rule(
     rule.included_km = payload.included_km
     rule.price_per_extra_km = payload.price_per_extra_km
     rule.price_per_extra_minute = payload.price_per_extra_minute
-    rule.price_per_extra_hour = payload.price_per_extra_hour
     rule.price_per_extra_stop = payload.price_per_extra_stop
     rule.platform_commission_pct = payload.platform_commission_pct
     rule.adjustments = [item.model_dump() for item in payload.adjustments]
@@ -1137,7 +1134,6 @@ def duplicate_pricing_rule(
         included_km=rule.included_km,
         price_per_extra_km=rule.price_per_extra_km,
         price_per_extra_minute=rule.price_per_extra_minute,
-        price_per_extra_hour=rule.price_per_extra_hour,
         price_per_extra_stop=rule.price_per_extra_stop,
         platform_commission_pct=rule.platform_commission_pct,
         adjustments=rule.adjustments,
@@ -1516,7 +1512,6 @@ def bulk_copy_pricing_configuration(
             existing.included_km = source.included_km
             existing.price_per_extra_km = source.price_per_extra_km
             existing.price_per_extra_minute = source.price_per_extra_minute
-            existing.price_per_extra_hour = source.price_per_extra_hour
             existing.price_per_extra_stop = source.price_per_extra_stop
             existing.platform_commission_pct = source.platform_commission_pct
             existing.adjustments = source.adjustments

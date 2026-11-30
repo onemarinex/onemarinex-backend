@@ -90,12 +90,11 @@ class ProfileResolutionTests(_Base):
     def test_nationality_is_still_evidence(self):
         passport = _passport()
         self.profile(name="MARIMUTHU", passport=passport, nationality="IN")
-        # HP-12 / D07-R01: another verified nationality is another person, so
-        # the IN account is not returned and nothing is queued.
-        self.assertIsNone(
+        with self.assertRaises(CrewIdentityConflict) as caught:
             resolve_verified_crew_profile(
                 self.db, passport_number=passport, nationality="PH",
-                crew_name="MARIMUTHU"))
+                crew_name="MARIMUTHU")
+        self.assertIn("different nationality", str(caught.exception))
 
     def test_one_passport_on_two_accounts_is_still_a_conflict(self):
         passport = _passport()

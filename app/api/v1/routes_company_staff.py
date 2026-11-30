@@ -78,12 +78,6 @@ def change_member(db, company, actor, member, role, enabled):
     # Serialize *all* membership changes on the parent, including invite acceptance.
     db.query(ShippingCompany).filter_by(id=company.id).with_for_update().one()
     db.refresh(member)
-    if enabled and not member.enabled:
-        db.query(User.id).filter_by(id=member.user_id).with_for_update().one()
-        if db.query(CompanyUserMembership.id).filter_by(user_id=member.user_id, enabled=True).filter(
-            CompanyUserMembership.company_id != company.id
-        ).first():
-            raise HTTPException(409, "Account already belongs to another company")
     if member.enabled and member.role == "ADMIN" and (not enabled or role != "ADMIN"):
         admins = (
             db.query(CompanyUserMembership)
@@ -92,12 +86,6 @@ def change_member(db, company, actor, member, role, enabled):
         )
         if admins <= 1:
             raise HTTPException(409, "Keep at least one active company administrator")
-    if member.enabled and not enabled:
-        # A removed member must not regain access through a link issued before removal.
-        address = db.get(User, member.user_id).email.strip().lower()
-        db.query(CompanyInvitation).filter_by(
-            company_id=company.id, email=address, accepted_at=None, revoked_at=None
-        ).update({"revoked_at": now()}, synchronize_session=False)
     before = {"role": member.role, "enabled": member.enabled}
     member.role, member.enabled = role, enabled
     audit(
@@ -157,7 +145,6 @@ class InviteOut(BaseModel):
     expires_at: datetime
     accepted_at: Optional[datetime]
     revoked_at: Optional[datetime]
-    delivery_status: Optional[str] = None
 
 
 def output(row):
@@ -183,48 +170,6 @@ def invitations(
     return [output(r) for r in rows]
 
 
-def deliver_invitation(db, invitation, subject, body, sent_audit, failure, detail):
-    """F13-02: deliver an invitation only after it has committed.
-
-    One send per invitation row: the token is hash-only, so a lost or failed
-    send is recovered by issuing a new invitation (resend), never by resending
-    this one. Older unaccepted links for the address are revoked only once the
-    mail layer accepts this one, so the newest delivered link is the only one
-    that works and a failed send leaves the previous link usable. A failed send
-    revokes this undelivered link, is audited, and answers 503. A process lost
-    mid-send leaves the row SENDING for review; the old link still works.
-    `sent_audit`/`failure` are CompanyAuditEvent fields.
-    """
-    invitation_id = invitation.id
-    invitation.delivery_status = "SENDING"
-    invitation.delivery_attempts = (invitation.delivery_attempts or 0) + 1
-    db.commit()
-    try:
-        sent = mail.send_email(invitation.email, subject, body)
-    except Exception:
-        sent = False
-    row = (db.query(CompanyInvitation).filter_by(id=invitation_id)
-           .with_for_update().populate_existing().one())
-    stamp = now()
-    if sent:
-        row.delivery_status = "SENT"
-        db.query(CompanyInvitation).filter(
-            CompanyInvitation.company_id == row.company_id,
-            CompanyInvitation.email == row.email,
-            CompanyInvitation.id < row.id,
-            CompanyInvitation.accepted_at.is_(None),
-            CompanyInvitation.revoked_at.is_(None),
-        ).update({"revoked_at": stamp}, synchronize_session=False)
-        db.add(CompanyAuditEvent(before_state=None, **sent_audit))
-        db.commit()
-        return
-    row.delivery_status = "FAILED"
-    row.revoked_at = row.revoked_at or stamp
-    db.add(CompanyAuditEvent(action="invitation_delivery_failed", before_state=None, **failure))
-    db.commit()
-    raise HTTPException(503, detail)
-
-
 @router.post("/invitations", response_model=InviteOut, status_code=201)
 def invite(
     body: InviteIn,
@@ -243,7 +188,14 @@ def invite(
         )
     db.query(ShippingCompany).filter_by(id=company.id).with_for_update().one()
     address = str(body.email).strip().lower()
-    # Earlier links are superseded once this one is delivered (deliver_invitation).
+    for old in (
+        db.query(CompanyInvitation)
+        .filter_by(
+            company_id=company.id, email=address, accepted_at=None, revoked_at=None
+        )
+        .all()
+    ):
+        old.revoked_at = now()
     token = secrets.token_urlsafe(32)
     row = CompanyInvitation(
         company_id=company.id,
@@ -252,27 +204,29 @@ def invite(
         invited_by_user_id=actor.id,
         token_hash=digest(token),
         expires_at=now() + timedelta(days=2),
-        delivery_status="PENDING",
-        delivery_attempts=0,
     )
     db.add(row)
-    db.commit()  # F13-02: the link exists before anyone can receive it
+    db.flush()
     link = (
         settings.APP_PUBLIC_BASE_URL.rstrip("/") + "/company-invitation#" + quote(token)
     )
-    after = {"email": address, "role": body.role}
-    deliver_invitation(
-        db,
-        row,
+    if not mail.send_email(
+        address,
         "Your HeyPorts company invitation",
         f"You have been invited to {company.legal_name} as {body.role}. Open {link} within 48 hours. If unexpected, ignore this invitation.",
-        dict(actor_user_id=actor.id, company_id=company.id, target_type="company_membership",
-             target_id=row.id, action="invitation_sent", after_state=after),
-        dict(actor_user_id=actor.id, company_id=company.id, target_type="company_membership",
-             target_id=row.id, after_state=after),
-        "Invitation was not sent; try again",
+    ):
+        db.rollback()
+        raise HTTPException(503, "Invitation was not sent; try again")
+    audit(
+        db,
+        actor,
+        company.id,
+        row.id,
+        "invitation_sent",
+        None,
+        {"email": address, "role": body.role},
     )
-    db.refresh(row)
+    db.commit()
     return output(row)
 
 

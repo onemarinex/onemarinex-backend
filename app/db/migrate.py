@@ -105,7 +105,7 @@ def baseline_if_unstamped() -> bool:
         # Safe on an existing database: create_all only issues CREATE TABLE for
         # tables that are absent, and never alters one that is present.
         Base.metadata.create_all(bind=engine)
-        command.stamp(_alembic_config(), "heads")  # "head" refuses while unmerged heads exist
+        command.stamp(_alembic_config(), "head")
         log.info("database baselined at head; no migration DDL was run")
         return True
 
@@ -117,7 +117,7 @@ def run_migrations() -> None:
     with _deploy_lock():
         revision = current_revision()
         log.info("database stamped at %s — upgrading to head", revision)
-        command.upgrade(_alembic_config(), "heads")
+        command.upgrade(_alembic_config(), "head")
         log.info("migrations applied; now at %s", current_revision())
 
 

@@ -26,15 +26,7 @@ def display_status_expression(now=None):
     )
     latest_end = select(VesselCall.ended_at).where(VesselCall.vessel_id == Vessel.id).order_by(VesselCall.id.desc()).limit(1).correlate(Vessel).scalar_subquery()
     latest_status = select(VesselCall.status).where(VesselCall.vessel_id == Vessel.id).order_by(VesselCall.id.desc()).limit(1).correlate(Vessel).scalar_subquery()
-    return case(
-        (stored == "archived", "Archived"),
-        (latest_status == "SAILED", "Departed"),
-        (and_(latest_end.is_(None), latest_status == "SCHEDULED"), "Scheduled"),
-        (and_(latest_end.is_(None), latest_status == "ARRIVED"), "Active"),
-        (and_(base.in_(("Active", "Departing")), latest_end.isnot(None)),
-         case((func.upper(latest_status) == "ARCHIVED", "Archived"), else_="Departed")),
-        else_=base,
-    )
+    return case((and_(base.in_(("Active", "Departing")), latest_end.isnot(None)), case((func.upper(latest_status) == "ARCHIVED", "Archived"), else_="Departed")), else_=base)
 
 
 def searchable_agency_expression():

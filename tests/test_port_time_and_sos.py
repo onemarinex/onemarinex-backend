@@ -18,8 +18,8 @@ class PortTimeTests(unittest.TestCase):
     def test_port_clock_uses_port_timezone_from_server_utc(self):
         now = datetime(2026, 8, 2, 1, 30, tzinfo=timezone.utc)
 
-        india = port_clock_snapshot("port_visakhapatnam", "Asia/Kolkata", now_utc=now)
-        dubai = port_clock_snapshot("Dubai Port", "Asia/Dubai", now_utc=now)
+        india = port_clock_snapshot("port_visakhapatnam", now_utc=now)
+        dubai = port_clock_snapshot("Dubai Port", now_utc=now)
 
         self.assertEqual(india["timezone"], "Asia/Kolkata")
         self.assertEqual(india["port_time"], "07:00")
@@ -147,7 +147,6 @@ class PickupAvailabilityTests(unittest.TestCase):
     ):
         with (
             patch.object(routes_crew, "_port_rule_for", return_value=self.rule),
-            patch("app.services.port_time.strict_port_timezone", return_value="Asia/Kolkata"),
             patch.object(routes_crew, "port_clock_snapshot", return_value=self.clock),
             patch.object(
                 routes_crew,
@@ -314,26 +313,10 @@ class SosPayloadTests(unittest.TestCase):
             )
 
         payload = routes_crew.SOSTriggerIn.model_validate(
-            {"trip_id": "HP-123", "lat": 17.68, "lng": 83.21, "location_captured_at": "2026-01-01T00:00:00Z"}
+            {"trip_id": "HP-123", "lat": 17.68, "lng": 83.21}
         )
         self.assertEqual(payload.trip_id, "HP-123")
-        self.assertIsNone(payload.location_accuracy_m)
-        with self.assertRaises(ValidationError):
-            routes_crew.SOSTriggerIn.model_validate({"trip_id": "HP-123", "lat": 17, "lng": 83})
-        with self.assertRaises(ValidationError):
-            routes_crew.SOSTriggerIn.model_validate({"trip_id": "HP-123", "lat": 17, "lng": 83, "location_captured_at": "2026-01-01T00:00:00Z", "location_accuracy_m": -1})
 
 
 if __name__ == "__main__":
     unittest.main()
-
-
-def test_pickup_clock_refuses_unconfigured_port_instead_of_guessing():
-    from fastapi import HTTPException
-    with patch.object(routes_crew, "_port_rule_for", return_value=None), patch("app.services.port_time.strict_port_timezone", return_value=None):
-        try:
-            routes_crew._pickup_availability(object(), "Unknown port", None, "package_trip")
-        except HTTPException as error:
-            assert error.status_code == 409
-        else:
-            raise AssertionError("Missing port clock must not become an Indian or device clock")

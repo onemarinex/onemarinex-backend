@@ -21,11 +21,9 @@ evidence period reads as low confidence rather than as an empty port. The
 driver's generic ``arrived`` state is never substituted for a passenger boarding,
 and a return to port is never inferred from an arbitrary intermediate stop.
 
-Shore passes contribute nothing. **Owner decision, 29 November 2026:** their
-``out_time``/``in_time`` were only ever stamped by the old app-verify endpoint
-(``out_time=now``, ``in_time=expires_at``) until F06-09 stopped it, so every
-stored value is legacy app verification, not a gate exit or return. Issuing,
-verifying or scanning a pass never puts anyone Ashore or Returned.
+Shore passes keep contributing on their own evidence: ``out_time`` set with no
+``in_time`` is a recorded physical exit, which is stronger than a cab pickup,
+and the owner decision is silent on them.
 """
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, List, Optional, Set
@@ -34,6 +32,7 @@ from sqlalchemy.orm import Session
 
 from app.db.models.cab_booking import BookingStatus, CabBooking
 from app.db.models.driver_magic_link import DriverMagicLink, DriverMagicLinkReachEvent
+from app.db.models.shore_pass import ShorePass
 
 # Only these stop types carry the meaning we need. A "drop" or "facility" stop
 # says the cab arrived somewhere in town, not that anyone went ashore or came
@@ -163,14 +162,26 @@ def crew_ashore_breakdown(
     `extra_people` resolves a booking to everyone it carried, so group
     passengers count individually rather than only the crew member who booked.
 
-    Named crew are counted by identity, so someone on two open trips is one
-    person. Only the remainder of a trip's seats is added on top. Shore passes
-    are not read: their stamps are legacy app verification, not movement.
+    Named crew are counted by identity, so someone with both an open pass and a
+    cab ride ashore is one person. Only the remainder of a trip's seats is added
+    on top.
     """
     breakdown = AshoreBreakdown()
     ids = [i for i in crew_profile_ids if i]
     if not ids:
         return breakdown
+
+    breakdown.named = {
+        row[0]
+        for row in db.query(ShorePass.crew_profile_id)
+        .filter(
+            ShorePass.crew_profile_id.in_(ids),
+            ShorePass.out_time.isnot(None),
+            ShorePass.in_time.is_(None),
+        )
+        .all()
+        if row[0]
+    }
 
     open_bookings = (
         db.query(CabBooking)

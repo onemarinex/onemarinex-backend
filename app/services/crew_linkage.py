@@ -117,27 +117,21 @@ def vessel_roster(db: Session, vessel) -> VesselRoster:
     manifest = db.query(VesselCrew).filter(VesselCrew.vessel_id == vessel.id).all()
     profiles = vessel_crew_profiles(db, vessel)
 
-    from app.services.crew_identity import normalize_passport_number
-    from app.services.crew_reference import normalize_nationality
-
-    def _identity(record):
-        passport = normalize_passport_number(record.passport_number)
-        nationality = normalize_nationality(record.nationality)
-        return (passport, nationality) if passport and nationality else None
-
-    # HP-06 / D07: keyed on the (passport, nationality) pair, and a key two
-    # profiles share maps to nobody -- never to whichever was read last.
-    by_identity = {}
+    by_hpid = {}
+    by_passport = {}
     for profile in profiles:
-        key = _identity(profile)
-        if key is not None:
-            by_identity[key] = None if key in by_identity else profile
+        if profile.hpid and profile.hpid.strip():
+            by_hpid[profile.hpid.strip().upper()] = profile
+        if profile.passport_number and profile.passport_number.strip():
+            by_passport[profile.passport_number.strip().upper()] = profile
 
     members = []
     for row in manifest:
         hpid = (row.hp_id or "").strip().upper() or None
-        key = _identity(row)
-        profile = by_identity.get(key) if key else None
+        passport = (row.passport_number or "").strip().upper() or None
+        profile = (by_hpid.get(hpid) if hpid else None) or (
+            by_passport.get(passport) if passport else None
+        )
         members.append(RosterMember(
             # HPID is the identity the rest of the system types and stores;
             # the manifest row id only stands in when a row has none.

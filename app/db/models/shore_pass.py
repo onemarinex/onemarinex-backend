@@ -2,12 +2,6 @@ from sqlalchemy import Column, Integer, String, ForeignKey, DateTime, Boolean, f
 from sqlalchemy.orm import relationship
 from app.db.base import Base
 
-# Owner decision, 29 Nov 2026: out_time/in_time were only ever stamped by the
-# old app-verify endpoint (out_time=now, in_time=expires_at; stopped by F06-09),
-# so any value present is legacy app verification and never gate movement.
-LEGACY_APP_VERIFICATION_LABEL = "App pass verified (legacy, not movement)"
-
-
 class ShorePass(Base):
     __tablename__ = "shore_passes"
 
@@ -43,7 +37,6 @@ class ShorePass(Base):
     port_name = Column(String(128), nullable=True)
     vessel_name = Column(String(128), nullable=True)
     
-    # Legacy app-verification stamps only; see LEGACY_APP_VERIFICATION_LABEL.
     out_time = Column(DateTime(timezone=True), nullable=True)
     in_time = Column(DateTime(timezone=True), nullable=True)
     expires_at = Column(DateTime(timezone=True), nullable=True)
@@ -62,15 +55,7 @@ class ShorePass(Base):
 
     @property
     def hpid(self):
-        # F05-07: the pass's own assignment public_ref; the profile's legacy alias stays private.
-        from sqlalchemy.orm import object_session
-        from app.db.models.crew_assignment import CrewAssignment
-        session = object_session(self)
-        if session is None or self.crew_assignment_id is None:
-            return None
-        return session.query(CrewAssignment.public_ref).filter(
-            CrewAssignment.id == self.crew_assignment_id
-        ).scalar()
+        return self.crew_profile.hpid if self.crew_profile else None
 
     def __repr__(self) -> str:
         return f"<ShorePass id={self.id} serial={self.shore_pass_id}>"

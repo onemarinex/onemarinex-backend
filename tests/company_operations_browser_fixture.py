@@ -27,7 +27,6 @@ from app.api.v1 import (
     routes_vessels,
     routes_users,
     routes_incidents,
-    routes_ports,
     routes_company_administration,
     routes_company_onboarding,
     routes_company_intelligence,
@@ -50,7 +49,6 @@ for router, prefix in [
     (routes_users.router, "/api/v1/users"),
     (routes_crew.router, "/api/v1/crew"),
     (routes_incidents.router, "/api/v1/incidents"),
-    (routes_ports.router, "/api/v1/ports"),
     (routes_company_administration.router, "/api/v1/shipping-company/administration"),
     (routes_company_onboarding.router, "/api/v1/superadmin/company-onboarding"),
     (routes_company_intelligence.router, "/api/v1/shipping-company/intelligence"),
@@ -70,10 +68,6 @@ from test_welfare_feedback_http import WelfareHTTP
 from test_company_operations_http import NOW
 from app.db.models.welfare_feedback import WelfareFeedback
 from app.db.models.incident import Incident, IncidentType, IncidentNote
-from app.db.models.port_rule import PortRule
-
-fixture.agency.assigned_port = fixture.port.code
-fixture.db.add(PortRule(port_name=fixture.port.name, timezone="UTC"))
 
 for number in range(5):
     user, assignment = WelfareHTTP.person(fixture, number)

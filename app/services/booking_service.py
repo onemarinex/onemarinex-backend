@@ -1,23 +1,19 @@
 import logging
-import math
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
-from pydantic import BaseModel, Field
-from sqlalchemy import or_, func, cast, String
+from sqlalchemy import or_, and_, func, cast, String
 from sqlalchemy.orm import Session, joinedload
 
 from app.db.models.aggregator_profile import AggregatorProfile
-from app.db.models.booking_timeline import BookingTimeline, TimelineEventType
+from app.db.models.booking_timeline import TimelineEventType
 from app.db.models.cab_booking import BookingStatus, CabBooking, RideType, VehicleType
 from app.db.models.crew_profile import CrewProfile
-from app.db.models.driver import RETIRED, Driver, driver_on_duty
-from app.db.models.driver_magic_link import DriverMagicLink, DriverMagicLinkReachEvent
+from app.db.models.driver import Driver
 from app.db.models.port import Port
 from app.db.models.pricing_controls import PricingVehicleCategory
 from app.db.models.user import User
-from app.services.booking_notices import add_notice, deliver
 from app.services.timeline_service import create_timeline_event
 
 logger = logging.getLogger(__name__)
@@ -168,6 +164,13 @@ def vehicle_category_matches(
     )
 
 
+def provider_has_active_drivers(provider: AggregatorProfile) -> bool:
+    return any(
+        (driver.status or "").strip().lower() != "offline"
+        for driver in (provider.drivers or [])
+    )
+
+
 def provider_has_matching_drivers(
     db: Session,
     provider: AggregatorProfile,
@@ -177,7 +180,7 @@ def provider_has_matching_drivers(
     active_drivers = [
         driver
         for driver in (provider.drivers or [])
-        if driver_on_duty(driver)
+        if (driver.status or "").lower() != "offline"
     ]
     if not active_drivers:
         return False
@@ -219,22 +222,15 @@ def get_eligible_providers_for_ride(
         .all()
     )
 
-    return [
+    matched = [
         provider
         for provider in providers
         if provider_has_matching_drivers(db, provider, vehicle_type, vehicle_name)
     ]
+    if matched:
+        return matched
 
-
-
-def original_offer_ids(db: Session, booking_id: int) -> set:
-    """Only the recipients in the first recorded broadcast received this offer."""
-    event = (db.query(BookingTimeline)
-             .filter_by(booking_id=booking_id, event_type=TimelineEventType.PROVIDER_NOTIFIED.value)
-             .order_by(BookingTimeline.id).first())
-    metadata = event.event_metadata if event else None
-    ids = metadata.get("eligible_provider_ids") if isinstance(metadata, dict) else None
-    return {i for i in ids if type(i) is int} if isinstance(ids, list) else set()
+    return [provider for provider in providers if provider_has_active_drivers(provider)]
 
 
 def is_provider_eligible_for_booking(
@@ -242,7 +238,7 @@ def is_provider_eligible_for_booking(
     booking: CabBooking,
     provider: AggregatorProfile,
 ) -> bool:
-    if not booking.ride_type or provider.id not in original_offer_ids(db, booking.id):
+    if not booking.ride_type:
         return False
 
     provider_types = RIDE_TYPE_PROVIDER_TYPE_ALIASES.get(
@@ -377,16 +373,7 @@ def get_booking_by_identifier(db: Session, booking_identifier: str) -> CabBookin
     return booking
 
 
-def _booking_port_timezone(booking: CabBooking) -> Optional[str]:
-    from sqlalchemy import inspect
-    from app.services.port_time import strict_port_timezone
-
-    state = inspect(booking, raiseerr=False)  # None for an unmapped stand-in
-    session = state.session if state is not None else None
-    return strict_port_timezone(session, port_name=booking.port) if session is not None and booking.port else None
-
-
-def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> Dict[str, Any]:
+def serialize_booking(booking: CabBooking) -> Dict[str, Any]:
     provider = booking.provider or (
         booking.aggregator if booking.aggregator_id else None
     )
@@ -430,16 +417,10 @@ def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> 
         if booking.ride_type
         else None,
         "port": booking.port,
-        # TZ-01: the booking's own port clock, so viewers never use a global zone.
-        "port_timezone": _booking_port_timezone(booking),
         "crew": {
             "id": booking.crew.id if booking.crew else None,
             "name": booking.crew.full_name if booking.crew else None,
-            # HP-02: the booking's opaque assignment reference only; the
-            # legacy profile alias embeds the passport.
-            "hp_id": (
-                booking.crew_assignment.public_ref if booking.crew_assignment else None
-            ),
+            "hp_id": booking.crew.hpid if booking.crew else None,
             "vessel": (
                 booking.vessel_call.vessel_name if booking.vessel_call else None
             ),
@@ -457,7 +438,6 @@ def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> 
         "vehicle_name": booking.vehicle_name,
         "vehicle_category": booking.vehicle_category,
         "estimated_price": float(booking.estimated_price),
-        "final_fare": float(booking.final_fare) if booking.final_fare is not None else None,
         "num_passengers": booking.num_passengers,
         "status": booking.status.value,
         "status_label": STATUS_LABELS.get(booking.status, booking.status.value),
@@ -474,14 +454,7 @@ def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> 
         "driver_accepted_at": booking.driver_accepted_at,
         "trip_started_at": booking.trip_started_at or booking.started_at,
         "trip_completed_at": booking.trip_completed_at or booking.completed_at,
-        # Driver-declared via GPS (PD-07): not independent location verification or reboarding.
-        "final_return": {
-            "latitude": booking.final_return_latitude,
-            "longitude": booking.final_return_longitude,
-            "reached_at": booking.final_return_at,
-            "verification": "driver_confirmed",
-        } if booking.final_return_at else None,
-        **({"otp": booking.otp} if viewer and viewer.role == "crew" and booking.crew and booking.crew.user_id == viewer.id else {}),
+        "otp": booking.otp,
         "helpline_number": booking.helpline_number or booking.agent_number,
         "scheduled_time": booking.scheduled_time,
         "created_at": booking.created_at,
@@ -542,28 +515,25 @@ def accept_booking(db: Session, booking: CabBooking, user: User) -> CabBooking:
     if not profile:
         raise HTTPException(status_code=404, detail="Fleet provider profile not found")
 
-    owner = db.query(CabBooking.crew_id).filter(CabBooking.id == booking.id).first()
-    if owner and owner.crew_id is not None:
-        from app.services.booking_owner_guard import lock_booking_owner, require_no_unfinished_booking
-        lock_booking_owner(db, owner.crew_id)
-        require_no_unfinished_booking(db, owner.crew_id, excluding_id=booking.id)
-
-    row = db.query(CabBooking).filter(CabBooking.id == booking.id).first()
-    if not row:
-        raise HTTPException(status_code=404, detail="Booking not found")
-    _require_offered_to(db, row, profile)
-
     now = datetime.utcnow()
     pending_status = BookingStatus.PENDING_PROVIDER_RESPONSE.value
-    # F08-02/F08-03: first-winner claim from pending only; PROVIDER_REJECTED is
-    # terminal and is never re-accepted.
+    rejected_status = BookingStatus.PROVIDER_REJECTED.value
     updated_rows = (
         db.query(CabBooking)
         .filter(
             CabBooking.id == booking.id,
-            func.lower(cast(CabBooking.status, String)) == pending_status,
-            CabBooking.provider_id.is_(None),
-            CabBooking.aggregator_id.is_(None),
+            or_(
+                and_(
+                    func.lower(cast(CabBooking.status, String)) == pending_status,
+                    CabBooking.provider_id.is_(None),
+                    CabBooking.aggregator_id.is_(None),
+                ),
+                and_(
+                    func.lower(cast(CabBooking.status, String)) == rejected_status,
+                    CabBooking.driver_id.is_(None),
+                    CabBooking.assigned_driver_id.is_(None),
+                ),
+            ),
         )
         .update(
             {
@@ -612,67 +582,18 @@ def accept_booking(db: Session, booking: CabBooking, user: User) -> CabBooking:
     return refreshed
 
 
-def _require_offered_to(db: Session, booking: CabBooking, profile: AggregatorProfile) -> None:
-    """The provider must be in the booking's current eligible audience and not a prior decliner."""
-    from app.db.models.booking_provider_rejection import BookingProviderRejection
-
-    declined = db.query(BookingProviderRejection.id).filter(
-        BookingProviderRejection.booking_id == booking.id,
-        BookingProviderRejection.provider_id == profile.id,
-    ).first()
-    if declined:
-        raise HTTPException(status_code=409, detail="You have already declined this booking")
-    if not is_provider_eligible_for_booking(db, booking, profile):
-        raise HTTPException(status_code=403, detail="Booking is not offered to your provider account")
-
-
-def decline_booking(db: Session, booking_identifier: str, user: User) -> Dict[str, Any]:
-    """Single decline path for both provider endpoints (F08-03).
-
-    Records one decline per provider; the last eligible decline moves the
-    booking to PROVIDER_REJECTED (never CANCELLED). Retries are idempotent.
-    """
-    from app.db.models.booking_provider_rejection import BookingProviderRejection
-
-    if user.role != "aggregator":
-        raise HTTPException(status_code=403, detail="Only fleet providers can perform this action")
-    profile = user.aggregator_profile
-    if not profile:
-        raise HTTPException(status_code=404, detail="Fleet provider profile not found")
-
-    query = db.query(CabBooking)
-    if booking_identifier.isdigit():
-        query = query.filter(CabBooking.id == int(booking_identifier))
-    else:
-        query = query.filter(CabBooking.booking_id == booking_identifier)
-    # Row lock serializes concurrent declines so the "last decline" is computed once.
-    booking = query.with_for_update().populate_existing().first()
-    if not booking:
-        raise HTTPException(status_code=404, detail="Booking not found")
-
-    assigned_provider_id = booking.provider_id or booking.aggregator_id
-    if assigned_provider_id is not None and assigned_provider_id != profile.id:
-        raise HTTPException(status_code=403, detail="Booking not assigned to your provider account")
-
-    already_declined = db.query(BookingProviderRejection.id).filter(
-        BookingProviderRejection.booking_id == booking.id,
-        BookingProviderRejection.provider_id == profile.id,
-    ).first()
-    if already_declined:
-        return {
-            "message": "Booking already declined by this provider",
-            "booking_id": booking_identifier,
-            "cancelled": booking.status == BookingStatus.PROVIDER_REJECTED,
-        }
-
+def reject_booking(db: Session, booking: CabBooking, user: User) -> CabBooking:
+    profile = ensure_provider_access(booking, user)
     if booking.status != BookingStatus.PENDING_PROVIDER_RESPONSE:
         raise HTTPException(status_code=400, detail="Booking is not awaiting provider response")
-    if not is_provider_eligible_for_booking(db, booking, profile):
-        raise HTTPException(status_code=403, detail="Booking is not offered to your provider account")
 
     now = datetime.utcnow()
-    db.add(BookingProviderRejection(booking_id=booking.id, provider_id=profile.id, created_at=now))
-    db.flush()
+    booking.status = BookingStatus.PROVIDER_REJECTED
+    booking.provider_response_status = "rejected"
+    booking.provider_response_at = now
+    booking.provider_id = profile.id
+    booking.aggregator_id = profile.id
+
     create_timeline_event(
         db,
         booking_db_id=booking.id,
@@ -682,55 +603,9 @@ def decline_booking(db: Session, booking_identifier: str, user: User) -> Dict[st
         metadata={"provider_name": profile.company_name},
         event_time=now,
     )
-
-    eligible_providers = get_eligible_providers_for_ride(
-        db,
-        booking.ride_type,
-        booking.port,
-        booking.vehicle_type.value if booking.vehicle_type else "",
-        booking.vehicle_name or "",
-    )
-    rejected_provider_ids = {
-        row.provider_id
-        for row in db.query(BookingProviderRejection.provider_id)
-        .filter(BookingProviderRejection.booking_id == booking.id)
-        .all()
-    }
-    outstanding_ids = original_offer_ids(db, booking.id) - rejected_provider_ids
-    remaining = [p for p in eligible_providers if p.id in outstanding_ids]
-
-    if not remaining:
-        booking.status = BookingStatus.PROVIDER_REJECTED
-        booking.provider_response_status = "rejected"
-        booking.provider_response_at = now
-        # The owner guard reads this reason to treat the booking as finished.
-        create_timeline_event(
-            db,
-            booking_db_id=booking.id,
-            event_type=TimelineEventType.PROVIDER_REJECTED,
-            actor_id=profile.id,
-            actor_type="provider",
-            metadata={"reason": "all_providers_rejected"},
-            event_time=now,
-        )
-        # F11-03: durable intent commits with the outcome; sent after commit.
-        add_notice(db, booking.id, "all_providers_rejected", "crew", booking.crew_id, "crew_trip_rejection", [])
-
     db.commit()
-
-    if not remaining:
-        deliver(db, booking_id=booking.id)
-
-    return {
-        "message": (
-            "Booking declined for this provider; still available to others"
-            if remaining
-            else "Booking declined — no eligible providers remaining"
-        ),
-        "booking_id": booking_identifier,
-        # Kept for API compatibility: true means the booking is closed as PROVIDER_REJECTED.
-        "cancelled": not remaining,
-    }
+    db.refresh(booking)
+    return booking
 
 
 def assign_driver_to_booking(
@@ -740,18 +615,12 @@ def assign_driver_to_booking(
     driver_id: int,
 ) -> CabBooking:
     profile = ensure_provider_access(booking, user)
-    if (profile.status or "").lower() != "active":
-        raise HTTPException(status_code=403, detail="Active provider profile required")
-    # F07-05: a crew cancellation committed meanwhile must not be overwritten.
-    booking = _lock_booking(db, booking)
     if booking.status != BookingStatus.PROVIDER_ACCEPTED:
         raise HTTPException(status_code=400, detail="Booking must be accepted before assigning a driver")
 
-    # Row lock serialises with driver retirement, which locks the same row.
     driver = (
         db.query(Driver)
         .filter(Driver.id == driver_id, Driver.aggregator_id == profile.id)
-        .with_for_update()
         .first()
     )
     if not driver:
@@ -791,19 +660,24 @@ def assign_driver_to_booking(
         },
         event_time=now,
     )
-    # F11-03: one notice per assignment (a later reassignment gets its own).
-    add_notice(db, booking.id, f"driver_assigned:{driver.id}:{now.isoformat()}", "crew", booking.crew_id,
-               "crew_driver_assigned", [booking.booking_id, booking.driver_name, booking.driver_plate,
-                                        booking.pickup_address, booking.driver_phone])
     db.commit()
     db.refresh(booking)
-    deliver(db, booking_id=booking.id)
+
+    try:
+        from app.services.whatsapp import notify_driver_alloted
+        crew_user = booking.crew.user if booking.crew else None
+        notify_driver_alloted(
+            crew_user.mobile_number if crew_user else None,
+            booking.booking_id, booking.driver_name, booking.driver_plate,
+            booking.pickup_address, booking.driver_phone,
+        )
+    except Exception:
+        logger.exception("WhatsApp driver_alloted notify failed for booking %s", booking.booking_id)
 
     return booking
 
 
 def driver_accept_booking(db: Session, booking: CabBooking, driver: Driver) -> CabBooking:
-    booking = _lock_booking(db, booking)  # F07-05: serialise with crew cancellation
     ensure_driver_access(booking, driver)
     if booking.status != BookingStatus.DRIVER_ASSIGNED:
         raise HTTPException(status_code=400, detail="Booking is not awaiting driver acceptance")
@@ -826,289 +700,90 @@ def driver_accept_booking(db: Session, booking: CabBooking, driver: Driver) -> C
     return booking
 
 
-def _lock_booking(db: Session, booking: CabBooking) -> CabBooking:
-    locked = (
-        db.query(CabBooking)
-        .filter(CabBooking.id == booking.id)
-        .with_for_update()
-        .populate_existing()
-        .first()
-    )
-    if not locked:
-        raise HTTPException(status_code=404, detail="Booking not found")
-    return locked
+def start_trip(db: Session, booking: CabBooking, driver: Driver) -> CabBooking:
+    ensure_driver_access(booking, driver)
+    if booking.status not in {BookingStatus.DRIVER_ACCEPTED, BookingStatus.DRIVER_ASSIGNED, BookingStatus.ARRIVED}:
+        raise HTTPException(status_code=400, detail="Trip cannot be started in current status")
 
-
-def check_ride_otp(db: Session, booking: CabBooking, otp: Optional[str]) -> None:
-    """The one start challenge (F09-02/F09-11): every entry point draws on the
-    same per-trip attempt budget. `booking` must already be row-locked."""
-    from app.services import attempt_limits
-
-    attempt_now = datetime.now(timezone.utc)
-    attempt_limits.assert_attempt_allowed(booking, now=attempt_now)
-    crew_otp = booking.crew.ride_otp if booking.crew else None
-    if not otp or otp not in {crew_otp, booking.otp}:
-        locked = attempt_limits.record_failure(booking, now=attempt_now)
-        db.commit()
-        if locked:
-            raise attempt_limits.locked_out_error()
-        raise HTTPException(status_code=400, detail="Invalid OTP")
-    attempt_limits.record_success(booking)
-
-
-def ensure_may_start_new_trip(db: Session, driver: Optional[Driver]) -> None:
-    """F09-05/F09-12: a retired driver or a provider that is not Active cannot begin
-    new work. Completing an already-started trip is deliberately not gated here."""
-    if driver is None or (driver.status or "").strip().lower() == RETIRED.lower():
-        raise HTTPException(status_code=403, detail="Driver is not eligible to start trips")
-    # FOR SHARE: a concurrent suspension waits for this start, or this start sees it.
-    provider = (
-        db.query(AggregatorProfile).filter(AggregatorProfile.id == driver.aggregator_id)
-        .with_for_update(read=True).populate_existing().first()
-    )
-    if provider is None or (provider.status or "").strip().lower() != "active":
-        raise HTTPException(status_code=403, detail="Transport provider is not active")
-
-
-STARTABLE_STATUSES = {BookingStatus.DRIVER_ACCEPTED, BookingStatus.DRIVER_ASSIGNED, BookingStatus.ARRIVED}
-
-
-def begin_trip(db: Session, booking: CabBooking, driver: Driver, *, source: str) -> None:
-    """The single start write shared by the driver app and the magic link (F09-11). Caller commits."""
     now = datetime.utcnow()
     booking.status = BookingStatus.ON_TRIP
     booking.trip_started_at = now
     booking.started_at = now
     driver.status = "Busy"
+
     create_timeline_event(
         db,
         booking_db_id=booking.id,
         event_type=TimelineEventType.TRIP_STARTED,
         actor_id=driver.id,
         actor_type="driver",
-        metadata={"source": source},
         event_time=now,
     )
-
-
-def start_trip(db: Session, booking: CabBooking, driver: Driver, otp: str) -> CabBooking:
-    """Every driver start path verifies the owner's ride OTP here (F07-11)."""
-    # Locked so parallel guesses cannot each read a stale attempt counter.
-    booking = _lock_booking(db, booking)
-    ensure_driver_access(booking, driver)
-    if booking.status not in STARTABLE_STATUSES:
-        raise HTTPException(status_code=400, detail="Trip cannot be started in current status")
-    ensure_may_start_new_trip(db, driver)
-    check_ride_otp(db, booking, otp)
-    begin_trip(db, booking, driver, source="driver_app")
     db.commit()
     db.refresh(booking)
     return booking
 
 
-def request_trip_review(db: Session, booking: CabBooking) -> None:
-    """Queue the review prompt to the crew member who owns this booking.
+def request_trip_review(booking: CabBooking) -> bool:
+    """Ask the crew member who owns this booking to rate the completed trip.
 
-    Every completion path goes through here, inside the completion
-    transaction (F11-03), so the request commits with the completion and is
-    sent after commit by `booking_notices.deliver` or the scheduler job.
+    Every path that completes a trip goes through here, so the recipient and
+    the link can't drift apart between the driver-app route and the magic-link
+    route the way two hand-copied blocks did. Never raises — a WhatsApp
+    problem must not fail the completion that already committed.
     """
-    from app.core.config import settings
-
-    # The crew reviews a trip from the bookings list, where the review dialog lives.
-    review_url = f"{settings.APP_PUBLIC_BASE_URL.rstrip('/')}/bookings"
-    add_notice(db, booking.id, "trip_completed", "crew", booking.crew_id, "crew_review_request", [review_url])
-
-
-class CompleteRideIn(BaseModel):
-    latitude: Optional[float] = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
-    longitude: Optional[float] = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
-    notes: Optional[str] = Field(default=None, max_length=500)
-
-
-def _valid_fix(latitude: Optional[float], longitude: Optional[float]) -> bool:
-    # PD-07: coordinates are mandatory but there is no geofence or port-distance check.
-    return (
-        latitude is not None and longitude is not None
-        and math.isfinite(latitude) and math.isfinite(longitude)
-        and -90 <= latitude <= 90 and -180 <= longitude <= 180
-    )
-
-
-def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
-    if value is None:
-        return None
-    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
-
-
-def package_final_fare(snapshot: Optional[Dict[str, Any]], started_at: Optional[datetime], returned_at: Optional[datetime]):
-    """PD-05: booked quote + every started extra hour, from the frozen snapshot.
-
-    extraHours = ceil(max(0, actual - included) / 1 h), clock from verified start
-    to first driver-confirmed return. Returns None when the booking carries no
-    package snapshot (older rows, transfers): nothing is inferred for them.
-    """
-    from decimal import Decimal, ROUND_HALF_UP
-
-    if not isinstance(snapshot, dict) or snapshot.get("trip_type") != "package_trip":
-        return None
-    started, returned = _as_utc(started_at), _as_utc(returned_at)
-    if started is None or returned is None:
-        return None
     try:
-        quote = Decimal(str(snapshot["quoted_price"]))
-        included_seconds = int(snapshot["included_minutes"]) * 60
-        hour_rate = Decimal(str(snapshot["extra_hour_rate"]))
-    except (KeyError, TypeError, ValueError, ArithmeticError):
-        return None
-    over = max(0.0, (returned - started).total_seconds() - included_seconds)
-    extra_hours = math.ceil(over / 3600)
-    return (quote + hour_rate * extra_hours).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        from app.core.config import settings
+        from app.services.whatsapp import notify_submit_review
+
+        crew_user = booking.crew.user if booking.crew else None
+        phone = crew_user.mobile_number if crew_user else None
+        if not phone:
+            logger.warning(
+                "submit_review not sent for booking %s — crew has no mobile number "
+                "(crew_id=%s)", booking.booking_id, booking.crew_id,
+            )
+            return False
+
+        # The crew reviews a trip from the bookings list, which is where the
+        # review dialog lives — so that page is the correct destination.
+        review_url = f"{settings.APP_PUBLIC_BASE_URL.rstrip('/')}/bookings"
+        sent = notify_submit_review(phone, review_url)
+        if not sent:
+            logger.warning(
+                "submit_review send returned False for booking %s", booking.booking_id
+            )
+        return sent
+    except Exception:
+        logger.exception(
+            "WhatsApp submit_review notify failed for booking %s", booking.booking_id
+        )
+        return False
 
 
-def finalize_fare(booking: CabBooking, returned_at: Optional[datetime]) -> None:
-    """Compute and persist the final fare once; a later return never changes it. Caller holds the row lock."""
-    if booking.final_fare is not None:
-        return
-    fare = package_final_fare(booking.quote_snapshot, booking.trip_started_at or booking.started_at, returned_at)
-    if fare is not None:
-        booking.final_fare = fare
-
-
-def trip_end_stop(magic_link: DriverMagicLink, booking: CabBooking) -> Dict[str, Any]:
-    """The link's port-return stop; appended to the itinerary when missing."""
-    for stop in magic_link.itinerary_stops or []:
-        if "trip_end" in {str(stop.get("type") or "").strip().lower(), str(stop.get("id") or "").strip().lower()}:
-            return stop
-    stop = {
-        "id": "trip_end",
-        "name": "Trip End (Port)",
-        "address": booking.pickup_address,
-        "lat": booking.pickup_lat,
-        "lng": booking.pickup_lng,
-        "type": "trip_end",
-    }
-    magic_link.itinerary_stops = [*(magic_link.itinerary_stops or []), stop]
-    return stop
-
-
-def _release_driver(db: Session, driver_id: int, booking_id: int) -> None:
-    """Free the driver unless another cab trip or agency transfer still holds them."""
-    from app.db.models.agency_transfer import AgencyTransfer
-
-    driver = db.query(Driver).filter(Driver.id == driver_id).with_for_update().populate_existing().first()
-    if driver is None or driver.status != "Busy":
-        return
-    other_trip = db.query(CabBooking.id).filter(
-        CabBooking.id != booking_id,
-        CabBooking.status.in_((BookingStatus.DRIVER_ASSIGNED, BookingStatus.DRIVER_ACCEPTED,
-                              BookingStatus.ARRIVED, BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS, BookingStatus.CONFIRMED)),
-        or_(CabBooking.driver_id == driver_id, CabBooking.assigned_driver_id == driver_id),
-    ).first()
-    other_transfer = db.query(AgencyTransfer.id).filter(
-        AgencyTransfer.driver_id == driver_id,
-        AgencyTransfer.status.in_(("DRIVER_ASSIGNED", "ON_TRIP")),
-    ).first()
-    if not other_trip and not other_transfer:
-        driver.status = "Available"
-
-
-def complete_trip(
-    db: Session,
-    booking: CabBooking,
-    driver: Optional[Driver],
-    *,
-    latitude: Optional[float] = None,
-    longitude: Optional[float] = None,
-    notes: Optional[str] = None,
-    source: str = "driver",
-) -> CabBooking:
-    """The one completion operation for every carrier (F09-03, PD-07).
-
-    `driver` is the authenticated driver, or None for a magic-link holder the
-    caller has already authorized. Completion needs a driver-confirmed port
-    return: an already recorded valid trip-end reach is preserved, otherwise
-    the supplied GPS fix becomes the single final return. Missing GPS with no
-    recorded return is refused before any write. Retrying a completed trip is a
-    no-op. Lock order: magic link -> booking -> driver(s), the same order the
-    magic-link OTP verification uses.
-    """
-    if (latitude is None) != (longitude is None) or (latitude is not None and not _valid_fix(latitude, longitude)):
-        raise HTTPException(status_code=422, detail="Provide a valid latitude and longitude pair")
-
-    magic_link = (
-        db.query(DriverMagicLink)
-        .filter(DriverMagicLink.booking_id == booking.id)
-        .with_for_update()
-        .populate_existing()
-        .first()
-    )
-    booking = _lock_booking(db, booking)
-    if driver is not None:
-        ensure_driver_access(booking, driver)
-    if booking.status == BookingStatus.COMPLETED:
-        return booking
-    if booking.status not in (BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS):
+def complete_trip(db: Session, booking: CabBooking, driver: Driver) -> CabBooking:
+    ensure_driver_access(booking, driver)
+    if booking.status != BookingStatus.ON_TRIP:
         raise HTTPException(status_code=400, detail="Trip is not active")
 
-    now = datetime.now(timezone.utc)
-    started = _as_utc(booking.trip_started_at or booking.started_at)
-    stop = trip_end_stop(magic_link, booking) if magic_link else None
-    recorded = None
-    if magic_link:
-        recorded = db.query(DriverMagicLinkReachEvent).filter(
-            DriverMagicLinkReachEvent.magic_link_id == magic_link.id,
-            DriverMagicLinkReachEvent.stop_id == str(stop.get("id") or "trip_end"),
-        ).first()
-
-    if booking.final_return_at is not None and _valid_fix(booking.final_return_latitude, booking.final_return_longitude):
-        evidence = "preserved"
-    elif recorded and _valid_fix(recorded.latitude, recorded.longitude) and (
-        started is None or _as_utc(recorded.reached_at) >= started
-    ):
-        booking.final_return_latitude = recorded.latitude
-        booking.final_return_longitude = recorded.longitude
-        booking.final_return_at = _as_utc(recorded.reached_at)
-        evidence = "recorded_stop"
-    elif latitude is not None:
-        booking.final_return_latitude = latitude
-        booking.final_return_longitude = longitude
-        booking.final_return_at = now
-        evidence = "completion_gps"
-        if magic_link and not recorded:
-            db.add(DriverMagicLinkReachEvent(
-                magic_link_id=magic_link.id,
-                stop_id=str(stop.get("id") or "trip_end"),
-                stop_name=str(stop.get("name") or "Trip End (Port)"),
-                latitude=latitude,
-                longitude=longitude,
-                notes=notes,
-                reached_at=now,
-            ))
-    else:
-        db.rollback()
-        raise HTTPException(status_code=422, detail="GPS location is required to confirm the port return")
-
-    finalize_fare(booking, booking.final_return_at)
+    now = datetime.utcnow()
     booking.status = BookingStatus.COMPLETED
     booking.trip_completed_at = now
     booking.completed_at = now
-    for driver_id in sorted({booking.driver_id, booking.assigned_driver_id} - {None}):
-        _release_driver(db, driver_id, booking.id)
+    driver.status = "Available"
 
     create_timeline_event(
         db,
         booking_db_id=booking.id,
         event_type=TimelineEventType.TRIP_COMPLETED,
-        actor_id=driver.id if driver else None,
-        actor_type="driver" if driver else "magic_link",
-        metadata={"source": source, "final_return": evidence},
+        actor_id=driver.id,
+        actor_type="driver",
         event_time=now,
     )
-    request_trip_review(db, booking)
     db.commit()
     db.refresh(booking)
-    deliver(db, booking_id=booking.id)
+
+    request_trip_review(booking)
 
     return booking
 

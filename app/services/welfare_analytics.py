@@ -12,7 +12,6 @@ from app.services.event_origin import resolved_origin
 from app.services.company_aggregates import tenure_scoped
 from app.services.company_access import covering_claim
 from app.services.welfare_scope import filter_country
-from app.services.report_time import port_period_clause
 from app.services.welfare_disclosure import threshold, month_window, eligible_rows, screened_text, status
 
 
@@ -35,8 +34,8 @@ def merged_minutes(intervals):
     return total / 60
 
 
-def operational_query(db,start,end,company_id=None,port_id=None,vessel_id=None,country_code=None,call_id=None,per_port_periods=None):
-    if company_id and per_port_periods is None:
+def operational_query(db,start,end,company_id=None,port_id=None,vessel_id=None,country_code=None,call_id=None):
+    if company_id:
         start, end = month_window(start, end)
     query = (
         db.query(CabBooking)
@@ -44,7 +43,8 @@ def operational_query(db,start,end,company_id=None,port_id=None,vessel_id=None,c
         .filter(
             resolved_origin(CabBooking),
             CabBooking.status != BookingStatus.CANCELLED,
-            port_period_clause(VesselCall.port_id, CabBooking.trip_started_at, start, end, per_port_periods),
+            CabBooking.trip_started_at >= start,
+            CabBooking.trip_started_at < end,
         )
     )
     if port_id:
@@ -77,11 +77,10 @@ def operational(
     call_offset=0,
     call_limit=25,
     call_id=None,
-    per_port_periods=None,
 ):
-    if company_id and per_port_periods is None:
+    if company_id:
         start, end = month_window(start, end)
-    query = operational_query(db,start,end,company_id,port_id,vessel_id,country_code,call_id,per_port_periods)
+    query = operational_query(db,start,end,company_id,port_id,vessel_id,country_code,call_id)
     call_groups = query.with_entities(
         VesselCall.id.label("call_id"),
         VesselCall.vessel_id,
@@ -114,7 +113,7 @@ def operational(
     people = set()
     complete_people = True
     # Completion is attributed to completion time, including cross-month journeys.
-    completions = db.query(CabBooking).join(VesselCall, VesselCall.id == CabBooking.vessel_call_id).filter(resolved_origin(CabBooking), CabBooking.status != BookingStatus.CANCELLED, port_period_clause(VesselCall.port_id, CabBooking.trip_completed_at, start, end, per_port_periods))
+    completions = db.query(CabBooking).join(VesselCall, VesselCall.id == CabBooking.vessel_call_id).filter(resolved_origin(CabBooking), CabBooking.status != BookingStatus.CANCELLED, CabBooking.trip_completed_at >= start, CabBooking.trip_completed_at < end)
     if company_id:
         completions = tenure_scoped(db, completions, company_id=company_id, vessel_column=CabBooking.vessel_id, occurred_column=CabBooking.trip_completed_at, include_declared=True)
     if port_id:
@@ -148,12 +147,10 @@ def operational(
             for s in link.itinerary_stops or []
             if isinstance(s, dict)
         }
-        event_window = per_port_periods.get(call.port_id) if per_port_periods is not None else None
-        event_start, event_end = (event_window.start, event_window.end) if event_window else (start, end)
         events = [
             e
             for e in link.reach_events
-            if event_start <= aware(e.reached_at) < event_end
+            if start <= aware(e.reached_at) < end
             and (
                 not company_id
                 or covering_claim(
@@ -197,7 +194,8 @@ def operational(
     else:
         call_query = db.query(VesselCall)
     call_query = call_query.filter(
-        port_period_clause(VesselCall.port_id, VesselCall.started_at, start, end, per_port_periods, VesselCall.ended_at),
+        VesselCall.started_at < end,
+        or_(VesselCall.ended_at.is_(None), VesselCall.ended_at > start),
     )
     if port_id:
         call_query = call_query.filter(VesselCall.port_id == port_id)
@@ -249,9 +247,8 @@ def reviews_query(
     review_type=None,
     provider_id=None,
     call_id=None,
-    per_port_periods=None,
 ):
-    if company_id and start is not None and per_port_periods is None:
+    if company_id and start is not None:
         start, end = month_window(start, end)
     query = (
         db.query(BookingReview)
@@ -263,7 +260,7 @@ def reviews_query(
         )
     )
     if start is not None:
-        query = query.filter(port_period_clause(VesselCall.port_id, BookingReview.created_at, start, end, per_port_periods))
+        query = query.filter(BookingReview.created_at >= start, BookingReview.created_at < end)
     if port_id:
         query = query.filter(VesselCall.port_id == port_id)
     if vessel_id:
@@ -303,7 +300,6 @@ def review_summary(
     review_type=None,
     provider_id=None,
     call_id=None,
-    per_port_periods=None,
 ):
     query = reviews_query(
         db,
@@ -316,7 +312,6 @@ def review_summary(
         review_type,
         provider_id,
         call_id,
-        **({"per_port_periods": per_port_periods} if per_port_periods is not None else {}),
     )
     from app.services.company_review_statistics import summarize_review_rows
 
@@ -332,33 +327,18 @@ def review_variant(row):
     return json.dumps((b.provider_id or b.aggregator_id, row.review_type, row.facility_name, row.rating, screened_text(row.review_text)))
 
 
-def review_cell(row):
-    from sqlalchemy.orm import object_session
-    from zoneinfo import ZoneInfo
-    from app.services.port_time import strict_port_timezone
-    db = object_session(row)
-    booking = row.booking
-    call = db.get(VesselCall, booking.vessel_call_id) if booking.vessel_call_id else None
-    zone = strict_port_timezone(db, port_id=call.port_id, port_name=call.port_name) if call else None
-    return ((aware(row.created_at).astimezone(ZoneInfo(zone)).strftime("%Y-%m") if zone else None),
-            call.port_id if call else None, booking.vessel_id)
-
-
 def safe_review_rows(rows):
-    return eligible_rows([row for row in rows if review_cell(row)[0] is not None],
-        person=lambda row: row.crew_id, cell=review_cell, variant=review_variant)
+    from sqlalchemy.orm import object_session
+    def cell(row):
+        b = row.booking
+        call = object_session(row).get(VesselCall, b.vessel_call_id) if b.vessel_call_id else None
+        return row.created_at.strftime("%Y-%m"), call.port_id if call else None, b.vessel_id
+    return eligible_rows(rows, person=lambda r:r.crew_id, cell=cell, variant=review_variant)
 
 
-def company_review_publication(db, rows, company_id, whole_cells=True):
+def company_review_publication(db, rows, company_id):
     cache = db.info.setdefault("welfare_review_publication", {})
     if company_id not in cache:
         universe = reviews_query(db, None, None, company_id).all()
-        cells = {}
-        for row in universe:
-            cells.setdefault(review_cell(row), set()).add(row.id)
-        cache[company_id] = ({r.id for r in safe_review_rows(universe)}, cells)
-    safe_ids, cells = cache[company_id]
-    if whole_cells:
-        selected = {row.id for row in rows}
-        safe_ids = safe_ids & {identifier for members in cells.values() if members <= selected for identifier in members}
-    return [r for r in rows if r.id in safe_ids]
+        cache[company_id] = {r.id for r in safe_review_rows(universe)}
+    return [r for r in rows if r.id in cache[company_id]]

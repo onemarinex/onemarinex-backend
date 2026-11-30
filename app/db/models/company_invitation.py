@@ -17,9 +17,6 @@ class CompanyInvitation(Base):
     expires_at = Column(DateTime(timezone=True), nullable=False)
     accepted_at = Column(DateTime(timezone=True))
     revoked_at = Column(DateTime(timezone=True))
-    # F13-02 post-commit delivery: PENDING | SENDING | SENT | FAILED; NULL = issued before tracking.
-    delivery_status = Column(String(16))
-    delivery_attempts = Column(Integer)
     created_at = Column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

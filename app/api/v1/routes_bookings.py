@@ -1,5 +1,6 @@
 from app.services.collection_pages import page_all
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 from types import SimpleNamespace
@@ -13,10 +14,9 @@ from app.api.v1.deps import get_current_driver
 from app.api.v1.routes_auth import get_current_user
 from app.db.models.booking_timeline import BookingTimeline, TimelineEventType
 from app.services import attempt_limits
-from app.services.booking_notices import first_usable_phone
 from app.db.models.cab_booking import CabBooking, BookingStatus
 from app.db.models.driver import Driver
-from app.db.models.driver_magic_link import DriverMagicLink
+from app.db.models.driver_magic_link import DriverMagicLink, DriverMagicLinkReachEvent
 from app.db.models.user import User
 from app.db.session import get_db
 from app.db.models.vessel import Vessel
@@ -34,16 +34,11 @@ from app.services.booking_service import (
     get_dashboard_metrics,
     get_eligible_drivers,
     list_bookings_for_user,
-    decline_booking,
-    CompleteRideIn,
+    reject_booking,
+    request_trip_review,
     serialize_booking,
     start_trip,
     vehicle_category_matches,
-    STARTABLE_STATUSES,
-    _lock_booking,
-    begin_trip,
-    check_ride_otp,
-    ensure_may_start_new_trip,
 )
 from app.services.magic_link_service import (
     add_stop_to_magic_link,
@@ -52,7 +47,7 @@ from app.services.magic_link_service import (
     rotate_magic_link,
     get_magic_link_by_token,
     mark_stop_reached,
-    serialize_magic_link_bearer_payload,
+    serialize_magic_link_public_payload,
 )
 from app.services.timeline_service import create_timeline_event
 from app.services.timeline_service import get_booking_timeline
@@ -122,8 +117,21 @@ def _booking_status_label(booking: CabBooking) -> str:
     return str(getattr(status, "value", status)).lower()
 
 
-def _lookup_facility_vendor(db: Session, stop: Dict[str, Any], port_value: Optional[str]) -> Optional[Vendors]:
-    """Find the vendor with a usable phone for the venue an itinerary stop refers to,
+def _first_usable_phone(raw: Optional[str]) -> Optional[str]:
+    """Vendor phone fields in this DB hold anything from a single number to a
+    comma-separated list of five, or the placeholder text 'NA'. Return the
+    first entry containing digits, so a multi-number field doesn't get
+    mangled into one impossible number by the digit-stripping normalizer."""
+    if not raw:
+        return None
+    for part in re.split(r"[,;/]", raw):
+        if any(ch.isdigit() for ch in part):
+            return part.strip()
+    return None
+
+
+def _lookup_facility_phone(db: Session, stop: Dict[str, Any], port_value: Optional[str]) -> Optional[str]:
+    """Find the real phone number for the venue an itinerary stop refers to,
     from the Vendors table the superadmin dashboard manages.
 
     Checks both `name` and `address`: package-trip facility stops carry the
@@ -162,8 +170,9 @@ def _lookup_facility_vendor(db: Session, stop: Dict[str, Any], port_value: Optio
                 len(preferred), candidate, port_value,
             )
         for vendor in preferred:
-            if first_usable_phone(vendor.phone):
-                return vendor
+            phone = _first_usable_phone(vendor.phone)
+            if phone:
+                return phone
     return None
 
 
@@ -181,8 +190,6 @@ def _resolve_booking_db_id(db: Session, booking_identifier: str) -> int:
 def _get_booking_action_row(db: Session, booking_identifier: str):
     query = db.query(
         CabBooking.id,
-        CabBooking.booking_id,
-        CabBooking.crew_id,
         cast(CabBooking.status, String).label("status"),
         CabBooking.provider_id,
         CabBooking.aggregator_id,
@@ -213,8 +220,8 @@ class AssignDriverIn(BaseModel):
 
 
 class MarkReachedIn(BaseModel):
-    latitude: float = Field(ge=-90, le=90, allow_inf_nan=False)
-    longitude: float = Field(ge=-180, le=180, allow_inf_nan=False)
+    latitude: float
+    longitude: float
     notes: Optional[str] = Field(default=None, max_length=500)
 
 
@@ -225,10 +232,15 @@ class VerifyMagicOtpIn(BaseModel):
 class AddMagicStopIn(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     address: Optional[str] = Field(default=None, max_length=255)
-    # F09-09: finite, in-range coordinates; a driver may add only intermediate stops.
-    latitude: Optional[float] = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
-    longitude: Optional[float] = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
-    type: Optional[str] = Field(default="facility", pattern="^(facility|waypoint|drop)$")
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+    type: Optional[str] = Field(default="facility", max_length=32)
+
+
+class CompleteRideIn(BaseModel):
+    latitude: float
+    longitude: float
+    notes: Optional[str] = Field(default=None, max_length=500)
 
 
 class BookingListOut(BaseModel):
@@ -242,15 +254,7 @@ def get_magic_link_payload(
     db: Session = Depends(get_db),
 ):
     magic_link = get_magic_link_by_token(db, token)
-    return serialize_magic_link_bearer_payload(magic_link)
-
-
-def _locked_trip_link(db: Session, token: str) -> DriverMagicLink:
-    link = db.query(DriverMagicLink).filter_by(token=token).with_for_update().populate_existing().first()
-    if link is None:
-        raise HTTPException(status_code=404, detail="Magic link not found")
-    assert_link_usable(link)
-    return link
+    return serialize_magic_link_public_payload(magic_link)
 
 
 @router.post("/magic/{token}/stops/{stop_id}/reached")
@@ -260,7 +264,7 @@ def mark_magic_link_stop_reached(
     body: MarkReachedIn,
     db: Session = Depends(get_db),
 ):
-    magic_link = _locked_trip_link(db, token)
+    magic_link = get_magic_link_by_token(db, token)
     _require_magic_link_active(magic_link)
 
     matched_stop: Dict[str, Any] = {}
@@ -281,47 +285,37 @@ def mark_magic_link_stop_reached(
     if stop_type != "pickup":
         _require_magic_link_otp(magic_link)
 
-    from app.services.booking_notices import add_notice, deliver
-
-    booking = magic_link.booking
-
-    def _queue_arrival():
-        # F11-03: the crew arrival notice commits with the first pickup reach.
-        if stop_type == "pickup" and booking:
-            add_notice(db, booking.id, "driver_arrived", "crew", booking.crew_id,
-                       "crew_driver_arrival", [booking.booking_id])
-        elif booking and stop_type != "trip_end" and stop_id != "trip_end":
-            # The venue is told once per stop, durably, in the reach transaction.
-            vendor = _lookup_facility_vendor(db, matched_stop, booking.port)
-            if vendor:
-                add_notice(db, booking.id, f"facility_reached:{stop_id}"[:64], "vendor", vendor.id,
-                           "facility_reached", [booking.booking_id, booking.num_passengers, stop_name])
-            else:
-                logger.info("facility_reached skipped — no vendor with a usable phone matched stop=%r port=%r",
-                            matched_stop, booking.port)
-
-    reach_event, event_created = mark_stop_reached(
+    _, event_created = mark_stop_reached(
         db,
         magic_link=magic_link,
         stop_id=stop_id,
         latitude=body.latitude,
         longitude=body.longitude,
         notes=body.notes,
-        on_new_event=_queue_arrival,
     )
-    if stop_type == "trip_end" or stop_id == "trip_end":
-        # PD-05: the first Trip End (Port) reach fixes the final fare once.
-        from app.services.booking_service import finalize_fare
-        locked = _lock_booking(db, magic_link.booking)
-        if locked.status in (BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS):
-            finalize_fare(locked, reach_event.reached_at)
-        db.commit()
 
-    if booking and event_created:
-        deliver(db, booking_id=booking.id)
+    try:
+        booking = magic_link.booking
+        if booking and event_created:
+            if stop_type == "pickup":
+                from app.services.whatsapp import notify_driver_arrival
+                crew_user = booking.crew.user if booking.crew else None
+                notify_driver_arrival(crew_user.mobile_number if crew_user else None, booking.booking_id)
+            elif stop_type != "trip_end":
+                facility_phone = _lookup_facility_phone(db, matched_stop, booking.port)
+                if facility_phone:
+                    from app.services.whatsapp import notify_facility_reached
+                    notify_facility_reached(facility_phone, booking.booking_id, booking.num_passengers, stop_name)
+                else:
+                    logger.info(
+                        "facility_reached skipped — no vendor with a usable phone matched stop=%r port=%r",
+                        matched_stop, booking.port,
+                    )
+    except Exception:
+        logger.exception("WhatsApp stop-reached notify failed for magic link id=%s stop %s", magic_link.id, stop_id)
 
     refreshed = get_magic_link_by_token(db, token)
-    return serialize_magic_link_bearer_payload(refreshed)
+    return serialize_magic_link_public_payload(refreshed)
 
 
 @router.post("/magic/{token}/verify-otp")
@@ -349,23 +343,31 @@ def verify_magic_link_otp(
         return {"verified": True}
 
     now = datetime.now(timezone.utc)
-    # A lockout recorded on the link before attempts moved to the booking still holds.
     attempt_limits.assert_attempt_allowed(magic_link, now=now)
-    # Lock order link -> booking, as complete_trip. One start gate and one attempt
-    # budget per trip, shared with the driver app (F09-02/F09-11).
-    booking = _lock_booking(db, booking)
-    driver = db.query(Driver).filter(Driver.id == (booking.assigned_driver_id or booking.driver_id)).first()
-    starting = not booking.trip_started_at
-    if starting:
-        if booking.status not in STARTABLE_STATUSES:
-            raise HTTPException(status_code=409, detail="Trip cannot be started in current status")
-        ensure_may_start_new_trip(db, driver)
-    check_ride_otp(db, booking, body.otp)
+
+    crew_otp = booking.crew.ride_otp if booking.crew else None
+    booking_otp = booking.otp
+    if body.otp != (crew_otp or "") and body.otp != (booking_otp or ""):
+        locked = attempt_limits.record_failure(magic_link, now=now)
+        db.commit()
+        if locked:
+            raise attempt_limits.locked_out_error()
+        raise HTTPException(status_code=400, detail="Invalid OTP")
 
     magic_link.otp_verified_at = now
     attempt_limits.record_success(magic_link)
-    if starting:
-        begin_trip(db, booking, driver, source="magic_link_otp")
+    if not booking.trip_started_at:
+        booking.trip_started_at = now
+        booking.status = BookingStatus.ON_TRIP
+
+        create_timeline_event(
+            db,
+            booking_db_id=booking.id,
+            event_type=TimelineEventType.TRIP_STARTED,
+            actor_type="driver",
+            metadata={"source": "magic_link_otp"},
+            event_time=now,
+        )
     db.commit()
     return {"verified": True}
 
@@ -376,7 +378,7 @@ def add_magic_link_stop(
     body: AddMagicStopIn,
     db: Session = Depends(get_db),
 ):
-    magic_link = _locked_trip_link(db, token)  # serialises itinerary writers on the link row
+    magic_link = get_magic_link_by_token(db, token)
     _require_magic_link_active(magic_link)
     _require_magic_link_otp(magic_link)
     updated = add_stop_to_magic_link(
@@ -388,24 +390,106 @@ def add_magic_link_stop(
         longitude=body.longitude,
         stop_type=body.type or "facility",
     )
-    return serialize_magic_link_bearer_payload(updated)
+    return serialize_magic_link_public_payload(updated)
 
 
 @router.post("/magic/{token}/complete-ride")
 def complete_magic_link_ride(
     token: str,
-    body: CompleteRideIn = CompleteRideIn(),
+    body: CompleteRideIn,
     db: Session = Depends(get_db),
 ):
-    link = _locked_trip_link(db, token)
-    _require_magic_link_otp(link)
-    if link.booking is None:
+    # Serialize completion for a token. Without this lock, two requests can
+    # both pass the status check and race on the unique trip-end event.
+    magic_link = (
+        db.query(DriverMagicLink)
+        .filter(DriverMagicLink.token == token)
+        .with_for_update()
+        .first()
+    )
+    if not magic_link:
+        raise HTTPException(status_code=404, detail="Magic link not found")
+    booking = magic_link.booking
+    if not booking:
         raise HTTPException(status_code=404, detail="Linked booking not found")
-    complete_trip(db, link.booking, None, **body.model_dump(), source="public_magic_link")
-    # Not re-resolved through the lifecycle check: a trip that ran past the TTL
-    # under the ongoing-trip grace (F09-10) must still get its completion reply.
-    db.refresh(link)
-    return serialize_magic_link_bearer_payload(link)
+
+    # A second tap on "Complete Ride" (or a retry over a flaky connection) used
+    # to re-run the whole thing: it overwrote trip_completed_at, appended
+    # duplicate reach and timeline events, and sent the crew a second review
+    # request. Completing an already-completed ride is a no-op.
+    if _booking_status_label(booking) == "completed":
+        logger.info(
+            "complete-ride ignored for booking %s — already completed", booking.booking_id
+        )
+        return serialize_magic_link_public_payload(get_magic_link_by_token(db, token))
+
+    _require_magic_link_active(magic_link)
+    _require_magic_link_otp(magic_link)
+
+    trip_end_stop = None
+    for stop in magic_link.itinerary_stops or []:
+        stop_type = str(stop.get("type") or "").strip().lower()
+        stop_id = str(stop.get("id") or "").strip().lower()
+        if stop_type == "trip_end" or stop_id == "trip_end":
+            trip_end_stop = stop
+            break
+    if not trip_end_stop:
+        trip_end_stop = {
+            "id": "trip_end",
+            "name": "Trip End (Port)",
+            "address": booking.pickup_address,
+            "lat": booking.pickup_lat,
+            "lng": booking.pickup_lng,
+            "type": "trip_end",
+        }
+        itinerary = list(magic_link.itinerary_stops or [])
+        itinerary.append(trip_end_stop)
+        magic_link.itinerary_stops = itinerary
+
+    now = datetime.utcnow()
+
+    trip_end_stop_id = str(trip_end_stop.get("id") or "trip_end")
+    existing_trip_end_event = (
+        db.query(DriverMagicLinkReachEvent)
+        .filter(
+            DriverMagicLinkReachEvent.magic_link_id == magic_link.id,
+            DriverMagicLinkReachEvent.stop_id == trip_end_stop_id,
+        )
+        .first()
+    )
+    if not existing_trip_end_event:
+        db.add(DriverMagicLinkReachEvent(
+            magic_link_id=magic_link.id,
+            stop_id=trip_end_stop_id,
+            stop_name=str(trip_end_stop.get("name") or "Trip End (Port)"),
+            latitude=body.latitude,
+            longitude=body.longitude,
+            notes=body.notes,
+        ))
+
+    db.query(CabBooking).filter(CabBooking.id == booking.id).update(
+        {
+            CabBooking.status: BookingStatus.COMPLETED,
+            CabBooking.completed_at: now,
+            CabBooking.trip_completed_at: now,
+        },
+        synchronize_session=False,
+    )
+    create_timeline_event(
+        db,
+        booking_db_id=booking.id,
+        event_type=TimelineEventType.TRIP_COMPLETED,
+        actor_id=None,
+        actor_type="magic_link",
+        metadata={"source": "public_magic_link"},
+        event_time=now,
+    )
+    db.commit()
+
+    request_trip_review(booking)
+
+    refreshed = get_magic_link_by_token(db, token)
+    return serialize_magic_link_public_payload(refreshed)
 
 
 @router.get("")
@@ -432,7 +516,7 @@ def list_bookings(
         date_from=date_from,
         date_to=date_to,
     )
-    serialized = [serialize_booking(booking, viewer=current_user) for booking in bookings]
+    serialized = [serialize_booking(booking) for booking in bookings]
     return {"bookings": serialized, "total": len(serialized)}
 
 
@@ -470,7 +554,7 @@ def get_booking(
     elif current_user.role != "superadmin":
         raise HTTPException(status_code=403, detail="Unauthorized")
 
-    return serialize_booking(booking, viewer=current_user)
+    return serialize_booking(booking)
 
 
 @router.get("/{booking_id}/timeline")
@@ -573,7 +657,99 @@ def reject_booking_endpoint(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    return decline_booking(db, booking_id, current_user)
+    if current_user.role != "aggregator":
+        raise HTTPException(status_code=403, detail="Only fleet providers can perform this action")
+
+    provider = current_user.aggregator_profile
+    if not provider:
+        raise HTTPException(status_code=404, detail="Fleet provider profile not found")
+
+    from app.db.models.booking_provider_rejection import BookingProviderRejection
+
+    booking = _get_booking_action_row(db, booking_id)
+    assigned_provider_id = booking.provider_id or booking.aggregator_id
+    if assigned_provider_id is not None and assigned_provider_id != provider.id:
+        raise HTTPException(status_code=403, detail="Booking not assigned to your provider account")
+
+    current_status = (booking.status or "").lower()
+    if current_status != BookingStatus.PENDING_PROVIDER_RESPONSE.value:
+        raise HTTPException(status_code=400, detail="Booking is not awaiting provider response")
+
+    already_declined = (
+        db.query(BookingProviderRejection.id)
+        .filter(
+            BookingProviderRejection.booking_id == booking.id,
+            BookingProviderRejection.provider_id == provider.id,
+        )
+        .first()
+    )
+    if already_declined:
+        return {
+            "message": "Booking already declined by this provider",
+            "booking_id": booking_id,
+        }
+
+    now = datetime.utcnow()
+
+    rejection = BookingProviderRejection(
+        booking_id=booking.id,
+        provider_id=provider.id,
+        created_at=now,
+    )
+    db.add(rejection)
+    db.flush()
+
+    create_timeline_event(
+        db,
+        booking_db_id=booking.id,
+        event_type=TimelineEventType.PROVIDER_REJECTED,
+        actor_id=provider.id,
+        actor_type="provider",
+        metadata={"provider_name": provider.company_name},
+        event_time=now,
+    )
+
+    from app.services.booking_service import get_eligible_providers_for_ride
+    full_booking = db.query(CabBooking).filter(CabBooking.id == booking.id).first()
+    ride_type = full_booking.ride_type
+    vehicle_type_val = full_booking.vehicle_type.value if full_booking.vehicle_type else ""
+    vehicle_name_val = full_booking.vehicle_name or ""
+    eligible_providers = get_eligible_providers_for_ride(db, ride_type, full_booking.port, vehicle_type_val, vehicle_name_val)
+    rejected_provider_ids = {
+        r.provider_id for r in
+        db.query(BookingProviderRejection.provider_id)
+        .filter(BookingProviderRejection.booking_id == booking.id)
+        .all()
+    }
+    remaining = [p for p in eligible_providers if p.id not in rejected_provider_ids]
+
+    if not remaining:
+        full_booking.status = BookingStatus.PROVIDER_REJECTED
+        create_timeline_event(
+            db,
+            booking_db_id=full_booking.id,
+            event_type=TimelineEventType.PROVIDER_REJECTED,
+            actor_id=provider.id,
+            actor_type="provider",
+            metadata={"reason": "all_providers_rejected"},
+            event_time=now,
+        )
+
+    db.commit()
+
+    if not remaining:
+        try:
+            from app.services.whatsapp import notify_trip_rejection
+            crew_user = full_booking.crew.user if full_booking.crew else None
+            notify_trip_rejection(crew_user.mobile_number if crew_user else None)
+        except Exception:
+            logger.exception("WhatsApp trip_rejection notify failed for booking %s", full_booking.booking_id)
+
+    return {
+        "message": "Booking declined for this provider; still available to others" if remaining else "Booking cancelled — no eligible providers remaining",
+        "booking_id": booking_id,
+        "cancelled": not remaining,
+    }
 
 
 @router.post("/{booking_id}/assign-driver")
@@ -589,8 +765,6 @@ def assign_driver_endpoint(
     provider = current_user.aggregator_profile
     if not provider:
         raise HTTPException(status_code=404, detail="Fleet provider profile not found")
-    if (provider.status or "").lower() != "active":
-        raise HTTPException(status_code=403, detail="Active provider profile required")
 
     booking = _get_booking_action_row(db, booking_id)
     assigned_provider_id = booking.provider_id or booking.aggregator_id
@@ -600,17 +774,21 @@ def assign_driver_endpoint(
     current_status = (booking.status or "").lower()
     already_assigned_driver_id = booking.assigned_driver_id or booking.driver_id
     if current_status == BookingStatus.DRIVER_ASSIGNED.value and already_assigned_driver_id == body.driver_id:
-        # F09-08: a same-driver retry resumes from the committed assignment. It
-        # returns the same token and keeps the stored itinerary (stops may
-        # already be reached); it only creates the link if none was ever stored.
-        existing = db.query(DriverMagicLink).filter(DriverMagicLink.booking_id == booking.id).first()
+        updated = SimpleNamespace(
+            id=booking.id,
+            pickup_address=booking.pickup_address,
+            pickup_lat=booking.pickup_lat,
+            pickup_lng=booking.pickup_lng,
+            drop_address=booking.drop_address,
+            drop_lat=booking.drop_lat,
+            drop_lng=booking.drop_lng,
+        )
         magic_link = create_or_refresh_magic_link(
             db,
-            booking=booking,
+            booking=updated,
             aggregator_id=provider.id,
-            itinerary_stops=existing.itinerary_stops if existing else body.itinerary_stops,
+            itinerary_stops=body.itinerary_stops,
         )
-        db.commit()
         return {
             "booking_id": booking_id,
             "message": "Driver already assigned",
@@ -623,11 +801,9 @@ def assign_driver_endpoint(
     if current_status != BookingStatus.PROVIDER_ACCEPTED.value:
         raise HTTPException(status_code=400, detail="Booking must be accepted before assigning a driver")
 
-    # Row lock serialises with driver retirement, which locks the same row.
     driver = (
         db.query(Driver)
         .filter(Driver.id == body.driver_id, Driver.aggregator_id == provider.id)
-        .with_for_update()
         .first()
     )
     if not driver:
@@ -682,27 +858,43 @@ def assign_driver_endpoint(
         },
         event_time=now,
     )
-    # F09-08: the driver binding and its link commit together. The trip
-    # changed hands, so the previous driver's URL must stop working: rotating
-    # the token is the revocation (booking_id is unique, one link per booking)
-    # and clears OTP state so the new driver verifies for themselves.
+    db.commit()
+
+    try:
+        from app.services.whatsapp import notify_driver_alloted
+        full_booking = db.query(CabBooking).filter(CabBooking.id == booking.id).first()
+        crew_user = full_booking.crew.user if full_booking and full_booking.crew else None
+        pickup_address = full_booking.pickup_address if full_booking else booking.pickup_address
+        notify_driver_alloted(
+            crew_user.mobile_number if crew_user else None,
+            full_booking.booking_id if full_booking else booking_id,
+            driver.name, driver.vehicle_number, pickup_address, driver.phone,
+        )
+    except Exception:
+        logger.exception("WhatsApp driver_alloted notify failed for booking %s", booking_id)
+
+    updated = SimpleNamespace(
+        id=booking.id,
+        pickup_address=booking.pickup_address,
+        pickup_lat=booking.pickup_lat,
+        pickup_lng=booking.pickup_lng,
+        drop_address=booking.drop_address,
+        drop_lat=booking.drop_lat,
+        drop_lng=booking.drop_lng,
+    )
+    # The trip changed hands, so the previous driver's URL must stop working.
+    # Rotating the token is the revocation: booking_id is unique, so there is
+    # one link per booking and the old token resolves to nothing afterwards.
+    # OTP state goes with it, so the new driver verifies for themselves.
     if already_assigned_driver_id and already_assigned_driver_id != driver.id:
         rotate_magic_link(db, booking)
+
     magic_link = create_or_refresh_magic_link(
         db,
-        booking=booking,
+        booking=updated,
         aggregator_id=provider.id,
         itinerary_stops=body.itinerary_stops,
     )
-    # F11-03: the crew notice commits with the assignment and is sent after
-    # commit; a failed send never undoes the assignment. Same-driver retries
-    # return earlier, so this queues once per real assignment.
-    from app.services.booking_notices import add_notice, deliver
-    add_notice(db, booking.id, "driver_assigned", "crew", booking.crew_id, "crew_driver_assigned",
-               [booking.booking_id, driver.name, driver.vehicle_number, booking.pickup_address, driver.phone])
-    db.commit()
-    deliver(db, booking_id=booking.id)
-
     return {
         "booking_id": booking_id,
         "magic_link": {
@@ -726,22 +918,20 @@ def driver_accept_endpoint(
 @router.post("/{booking_id}/start-trip")
 def start_trip_endpoint(
     booking_id: str,
-    body: VerifyMagicOtpIn,
     db: Session = Depends(get_db),
     current_driver: Driver = Depends(get_current_driver),
 ):
     booking = get_booking_by_identifier(db, booking_id)
-    updated = start_trip(db, booking, current_driver, body.otp)
+    updated = start_trip(db, booking, current_driver)
     return serialize_booking(updated)
 
 
 @router.post("/{booking_id}/complete-trip")
 def complete_trip_endpoint(
     booking_id: str,
-    body: CompleteRideIn = CompleteRideIn(),
     db: Session = Depends(get_db),
     current_driver: Driver = Depends(get_current_driver),
 ):
     booking = get_booking_by_identifier(db, booking_id)
-    updated = complete_trip(db, booking, current_driver, **body.model_dump())
+    updated = complete_trip(db, booking, current_driver)
     return serialize_booking(updated)

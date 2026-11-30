@@ -9,7 +9,6 @@ import re
 from app.services.company_pdf_components import (
     WIDTH, BarChart, LineChart, KPIGrid, build, heading, number, p, period, stamp, table,
 )
-from app.services.report_time import report_zone, clock_rows
 from app.services.company_report_templates import REPORT_TYPES, SECTIONS, report_options
 
 
@@ -78,16 +77,12 @@ def comparison(payload, dimension):
 
 def call_rows(payload, limit=None):
     calls = payload.get("calls") or []
-    rows = []
-    for call in calls[:limit] if limit else calls:
-        zone = call.get("port_timezone") or call.get("timezone")
-        when = stamp(call.get("started_at") or call.get("eta"), True, zone)
-        if zone:
-            when += f" ({zone})"
-        rows.append([call.get("vessel_name") or "Not recorded", call.get("port_name") or "Not recorded", when,
-            str(call.get("status") or "Not recorded").replace("_", " ").title(),
-            number((call.get("metrics") or {}).get("total_booked_rides"))])
-    return rows
+    return [[
+        call.get("vessel_name") or "Not recorded", call.get("port_name") or "Not recorded",
+        stamp(call.get("started_at") or call.get("eta"), True),
+        str(call.get("status") or "Not recorded").replace("_", " ").title(),
+        number((call.get("metrics") or {}).get("total_booked_rides")),
+    ] for call in (calls[:limit] if limit else calls)]
 
 
 def report_section(payload, section, options):
@@ -102,7 +97,7 @@ def report_section(payload, section, options):
         if charts:
             content += section_charts(payload, section)
         if survey.get("period"):
-            content.append(p("Survey coverage: " + period({"period": survey["period"], "port_timezone": report_zone(payload)}) + ".", "small"))
+            content.append(p("Survey coverage: " + period({"period": survey["period"]}) + ". Complete UTC calendar months.", "small"))
 
     elif section == "fleet_operations":
         if charts:
@@ -154,19 +149,19 @@ def report_section(payload, section, options):
         if survey.get("status") == "no_responses":
             content.append(p("No crew survey responses are recorded for this scope."))
         elif survey.get("suppressed"):
-            content.append(p("Crew survey results are withheld under privacy rules."))
+            content.append(p("Crew survey results are withheld. Too few eligible respondents."))
         else:
             content.append(p(f"Satisfaction: {survey_share(survey, 'satisfaction')}. Ratings of 4 or 5 out of 5 among eligible survey answers."))
             item = survey.get("satisfaction") or {}
             if not item.get("suppressed"):
                 content.append(p(f"Answer sample: {number(item.get('denominator'))}; positive answers: {number(item.get('numerator'))}.", "small"))
         if survey.get("period"):
-            content.append(p("Survey coverage: " + period({"period": survey["period"], "port_timezone": report_zone(payload)}) + ".", "small"))
+            content.append(p("Survey coverage: " + period({"period": survey["period"]}) + ". Complete UTC calendar months.", "small"))
     elif section == "obstacles":
         if survey.get("status") == "no_responses":
             content.append(p("No obstacle survey responses are recorded for this scope."))
         elif survey.get("suppressed"):
-            content.append(p("Reported obstacles are withheld under survey privacy rules."))
+            content.append(p("Reported obstacles are withheld. Too few eligible respondents."))
         else:
             content.append(p(f"Reported difficulty: {survey_share(survey, 'obstacles')}. Unable to go ashore: {survey_share(survey, 'unable_to_go_ashore')}."))
             barriers = sorted((row for row in survey.get("barriers") or [] if isinstance(row.get("respondents"), (int, float)) and row["respondents"] > 0 and not row.get("suppressed")), key=lambda row: (-row["respondents"], row.get("code", row.get("label", ""))))
@@ -219,7 +214,7 @@ def report_section(payload, section, options):
         rows = payload.get("vessels") or []
         if tables:
             content += table(["Vessel", "IMO", "Company role", "Effective period"], [
-                [r.get("name"), r.get("imo_number") or "Not recorded", r.get("role_label") or "Not provided", r.get("period_label") if r.get("period_label") and "UTC" not in r["period_label"] else "Port-local effective dates unavailable"] for r in (rows[:5] if brief else rows)
+                [r.get("name"), r.get("imo_number") or "Not recorded", r.get("role_label") or "Not provided", r.get("period_label") or "Not provided"] for r in (rows[:5] if brief else rows)
             ], [WIDTH * .29, WIDTH * .16, WIDTH * .25, WIDTH * .30])
         else:
             content.append(p("Vessel tables are disabled in this report configuration.", "small"))
@@ -233,7 +228,7 @@ def report_section(payload, section, options):
             content.append(p("Port tables are disabled in this report configuration.", "small"))
     elif section == "detailed_tables":
         if tables:
-            content += table(["Vessel", "Port", "Call date (port local)", "Status", "Booked rides"], call_rows(payload, 5 if brief else None), [WIDTH * .25, WIDTH * .24, WIDTH * .2, WIDTH * .16, WIDTH * .15], compact=True)
+            content += table(["Vessel", "Port", "Call date (UTC)", "Status", "Booked rides"], call_rows(payload, 5 if brief else None), [WIDTH * .25, WIDTH * .24, WIDTH * .2, WIDTH * .16, WIDTH * .15], compact=True)
         else:
             content.append(p("Detailed tables are disabled in this report configuration.", "small"))
     elif section == "written_feedback":
@@ -246,11 +241,8 @@ def report_section(payload, section, options):
             content.append(p("No written feedback is approved for this report."))
     elif section == "appendix":
         content.append(p(payload.get("methodology") or "Only authorized source records are included. Missing source data is unavailable."))
-        content.append(p("The source interval excludes its end instant. Displayed report dates are inclusive and use each port's recorded timezone. Event attribution uses the event's own timestamp and the applicable company-role interval. Missing port timezones are unavailable.", "small"))
+        content.append(p("The source interval excludes its end instant. Displayed report dates are inclusive and use UTC. Event attribution uses the event's own timestamp and the applicable company-role interval.", "small"))
         content.append(p(f"Metric version: {payload.get('metric_version') or 'Not provided'}. Source dictionary: {payload.get('source_dictionary_version') or 'Not provided'}.", "small"))
-    if section in ("crew_experience", "obstacles"):
-        for coverage in (payload.get("survey") or {}).get("port_periods", []):
-            content.append(p("Survey coverage at port " + str(coverage["port_id"]) + ": " + period({"period": coverage, "port_timezone": coverage["timezone"]}) + ".", "small"))
     return content or [p("No authorized data is available for this section.", "small")]
 
 
@@ -268,9 +260,6 @@ def render_report(payload, options=None):
     if not isinstance(company, str) or not company.strip():
         raise ValueError("The report requires the authorized company name.")
     story = []
-    clocks = clock_rows(payload)
-    if report_zone(payload) is None:
-        story += table(["Port timezone", "Reporting dates (inclusive)", "Generated at port"], clocks, [WIDTH*.23, WIDTH*.4, WIDTH*.37], compact=True)
     if payload.get("data_mode") == "DEMO":
         story.append(p("FICTIONAL DATA - Read-only demonstration. Do not use for operational decisions.", "small"))
     for section in config["sections"]:
@@ -281,26 +270,15 @@ def render_report(payload, options=None):
         else:
             story.append(title_row)
             story += content
-    generated = stamp(payload.get("generated_at"), timezone_name=report_zone(payload)) if report_zone(payload) else "See port-local coverage"
-    return build(title, company, story, period(payload), generated, branding.get("logo"), fictional=payload.get("data_mode") == "DEMO")
+    return build(title, company, story, period(payload), stamp(payload.get("generated_at")), branding.get("logo"), fictional=payload.get("data_mode") == "DEMO")
 
 
-def render(title, company, rows, metadata, logo=None, port_timezone=None):
+def render(title, company, rows, metadata, logo=None):
     """Compatible protected-disclosure renderer. Long approved notes can flow
     across pages without an unbreakable oversized table cell.
     """
-    generated = re.search(r"Generated\s+(\d{4}-\d{2}-\d{2}T[\d:.Z+\-]+)", str(metadata))
-    generated_text = stamp(generated.group(1), timezone_name=port_timezone) if generated else "Not recorded"
-    metadata = re.sub(r"Generated\s+\d{4}-\d{2}-\d{2}T[\d:.Z+\-]+", "Generated " + generated_text, str(metadata))
     story = [p(metadata, "subtitle")]
-    def local_value(value):
-        if isinstance(value, dict):
-            return {key: local_value(item) for key, item in value.items()}
-        if isinstance(value, list):
-            return [local_value(item) for item in value]
-        if isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T[\d:.]+(?:Z|[+\-]\d\d:\d\d)", value):
-            return stamp(value, timezone_name=port_timezone)
-        return value
     for label, value in rows:
-        story += [heading(label), p(local_value(value))]
-    return build(title, company, story, "Approved information", generated_text, logo, period_has_end=False)
+        story += [heading(label), p(value)]
+    generated = re.search(r"Generated\s+(\d{4}-\d{2}-\d{2}T[\d:.Z+\-]+)", str(metadata))
+    return build(title, company, story, "Approved information", stamp(generated.group(1)) if generated else "Not recorded", logo, period_has_end=False)

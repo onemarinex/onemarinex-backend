@@ -13,10 +13,13 @@ retention exception, because the same answer requires notifying the requester
 "of the result and any lawful retention exception", and a refusal with no
 stated reason is not that.
 
-Fulfilment transactionally removes personal survey records and private publication
-links, preserves screened aggregate weights, and prevents future cohort reentry.
-Other approved categories still use the privacy operator's manual procedure.
-The request never initiates immediate account or operational-history deletion.
+Fulfilment is recorded, not performed. `fulfilled_at` says a human carried out
+the approved erasure out of band and when; there is deliberately no code path
+that anonymises rows in bulk. Two reasons: the owner's own instruction that
+response deadlines and notices be defined with privacy counsel *before launch*,
+and the standing instruction that nothing in a deliverable may delete or move
+existing production data. A button that quietly rewrote history would satisfy
+neither.
 """
 
 from sqlalchemy import (

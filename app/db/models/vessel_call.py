@@ -21,7 +21,6 @@ class VesselCall(Base):
             "vessel_id",
             unique=True,
             postgresql_where=text("ended_at IS NULL AND vessel_id IS NOT NULL"),
-            sqlite_where=text("ended_at IS NULL AND vessel_id IS NOT NULL"),
         ),
     )
 
@@ -44,8 +43,6 @@ class VesselCall(Base):
     flag = Column(String(100), nullable=True)
     agency_name = Column(String(255), nullable=True)
     port_name = Column(String(255), nullable=True)
-    # TZ-07: the port zone when the call opened. NULL on calls that predate it.
-    port_timezone = Column(String(64), nullable=True)
 
     eta = Column(DateTime(timezone=True), nullable=True)
     etd = Column(DateTime(timezone=True), nullable=True)
@@ -62,16 +59,3 @@ class VesselCall(Base):
     crew_assignments = relationship(
         "CrewAssignment", back_populates="vessel_call", order_by="CrewAssignment.id"
     )
-
-
-class VesselCallActual(Base):
-    """Evidence for each confirmed arrival or departure. Estimates have no entry."""
-    __tablename__ = "vessel_call_actuals"
-
-    call_id = Column(Integer, ForeignKey("vessel_calls.id", ondelete="RESTRICT"), primary_key=True)
-    event = Column(String(3), primary_key=True)
-    occurred_at = Column(DateTime(timezone=True), nullable=False)
-    recorded_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
-    actor_id = Column(Integer, ForeignKey("users.id", ondelete="RESTRICT"), nullable=False)
-    evidence_reference = Column(String(255), nullable=False)
-    port_timezone = Column(String(128), nullable=True)

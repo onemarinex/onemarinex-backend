@@ -50,7 +50,7 @@ DISPLAY_TIMEZONE = "Asia/Kolkata"
 
 # Bumped whenever a definition below changes meaning, so a stored report can
 # say which definition produced it. Section 22 requires a source version.
-DICTIONARY_VERSION = "2026.11.29.1"
+DICTIONARY_VERSION = "2026.10.27.1"
 
 
 @dataclass(frozen=True)
@@ -136,15 +136,15 @@ METRICS: tuple[Metric, ...] = (
     Metric(
         key="actually_ashore",
         section="crew_shore_leave",
-        label="Crew who went ashore (no movement source)",
-        numerator="none: shore_passes out_time is legacy app verification, not a gate exit",
+        label="Crew who went ashore",
+        numerator="shore_passes with out_time recorded on a qualifying call",
         denominator="passes approved on that call",
         unique_key="shore_pass_id",
         event_time="shore_pass_exit",
-        eligible_status="no shore-pass row is movement evidence",
-        missing_data="Not computed. Shore-pass out_time/in_time were stamped by the old app-verify endpoint (out_time=now, in_time=expires_at), so a set value is not an exit and a missing one is not a crew member still ashore.",
-        availability="unavailable",
-        caveat="Legacy app verification with zero movement evidence (owner decision, 29 Nov 2026). Shown as not available rather than as a count; no other source is substituted.",
+        eligible_status="out_time is not null",
+        missing_data="a missing in_time is not a crew member who stayed ashore; it is a return nobody wrote down. Report returns separately as unknown.",
+        availability="labelled",
+        caveat="Written by a person at the gate, so this is a recording of an exit rather than a measurement of one. No manifest inference.",
         suppression_threshold=0,
     ),
     Metric(

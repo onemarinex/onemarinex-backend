@@ -14,7 +14,7 @@ from app.db.models.user import User
 from app.db.models.rfq import RFQ
 from app.db.models.vendor_profile import VendorProfile
 from app.db.models.rfq_quote import RFQQuote
-from app.services.auth_sessions import resolve_session
+from app.services.auth import decode_subject
 from app.db.models.order import Order
 from sqlalchemy.exc import IntegrityError
 
@@ -29,10 +29,13 @@ def get_current_user(
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
     token = authorization.split(" ", 1)[1].strip()
-    resolved = resolve_session(db, token, "user")
-    if not resolved:
+    email = decode_subject(token)
+    if not email:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-    return resolved[0]
+    user = db.query(User).filter(User.email == email).first()
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+    return user
 
 # -------------------- Schemas --------------------
 class QuoteItemIn(BaseModel):

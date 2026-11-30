@@ -31,44 +31,26 @@ logger = logging.getLogger("app.startup")
 # parse.
 GUARDED_COLUMNS: dict[str, tuple[str, ...]] = {
     "vessel_role_claims": ("fleet_group", "declared_vessel_name", "fleet_import_id"),
-    # chat_binding_at (nullable) is a lower bound of chat visibility in
-    # app.services.chat_eligibility; without it every assignment query fails.
-    "crew_assignments": ("public_ref", "source", "chat_binding_at"),
+    "crew_assignments": ("public_ref", "source"),
     "driver_magic_links": ("expires_at", "revoked_at"),
     "incidents": ("occurred_at",),
-    "crew_sos_timeline_events": ("actor_user_id", "actor_role", "status_version"),
-    "incident_notes": ("author_user_id",),
     # otp_failed_attempts is NOT NULL and the ORM selects all three, so a
     # failed guard breaks every query against the busiest table in the app.
     # cab_bookings used to sit in DELIBERATELY_UNVERIFIED, and these columns
     # slipped in under that exemption because the coverage test only asked
     # whether the *table* had been considered. It now asks about columns.
-    "cab_bookings": ("otp_failed_attempts", "otp_last_attempt_at", "otp_locked_until",
-                     "final_return_latitude", "final_return_longitude", "final_return_at",
-                     "quote_snapshot", "final_fare"),
+    "cab_bookings": ("otp_failed_attempts", "otp_last_attempt_at", "otp_locked_until"),
     # Found by the NOT NULL rule below rather than chosen: this one was
     # exempt and should never have been. If it is ever absent, every INSERT
     # into aggregator_profiles is already failing, so refusing to start is
     # not a new risk -- it is the existing one, reported.
     "aggregator_profiles": ("provider_type",),
-    "ports": ("canonical_key", "crew_visible"),
-    "vessel_calls": ("port_timezone",),
+    "ports": ("canonical_key",),
     "vendors": ("commission_percentage",),
-    "pricing_rules": ("price_per_extra_hour",),
     # failed_auth_attempts is NOT NULL: a guard that fails to add it takes
     # every sign-in down, which is the whole application.
     "users": ("failed_auth_attempts", "last_auth_attempt_at", "auth_locked_until"),
     "drivers": ("failed_auth_attempts", "last_auth_attempt_at", "auth_locked_until"),
-    # The reminder scheduler selects every column; without them it fails each
-    # tick and crew get no return reminder at all.
-    "shore_pass_reminders": ("status", "attempt_count", "attempt_id", "outcome_code",
-                             "provider_reference", "claimed_at", "finished_at"),
-    # Every FacilityScan query selects event_key; without it scans fail.
-    "facility_scans": ("event_key",),
-    # Every CrewProfile query selects it; F05-09 signup linkage state.
-    "crew_profiles": ("linkage_status",),
-    # Every CompanyInvitation query selects them; F13-02 delivery record.
-    "company_invitations": ("delivery_status", "delivery_attempts"),
 }
 
 # Columns that gain their place at startup and are deliberately NOT verified,

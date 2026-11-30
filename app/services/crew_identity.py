@@ -207,22 +207,17 @@ def passport_already_registered(
     passport: str,
     *,
     exclude_profile_id: Optional[int] = None,
-    nationality: Optional[str] = None,
 ) -> Optional[CrewProfile]:
     """The account already holding this passport, if there is one.
 
     One passport is one person, so a second account under it is either the same
     person registering twice — who should recover the first — or a passport
-    typed wrongly. Neither is resolved by creating the account. With
-    ``nationality`` the match is the D07 (passport, nationality) pair, so the
-    same number issued by another country is a different person.
+    typed wrongly. Neither is resolved by creating the account.
     """
     query = db.query(CrewProfile).filter(
         normalized_passport_expression(CrewProfile.passport_number)
         == normalize_passport_number(passport)
     )
-    if nationality is not None:
-        query = query.filter(func.upper(CrewProfile.nationality) == nationality.upper())
     if exclude_profile_id is not None:
         query = query.filter(CrewProfile.id != exclude_profile_id)
     return query.order_by(CrewProfile.id).first()
@@ -249,31 +244,13 @@ def resolve_verified_crew_profile(
     if not passport:
         raise CrewIdentityConflict("A passport number is required")
 
-    passport_candidates = (
+    passport_matches = (
         db.query(CrewProfile)
         .filter(normalized_passport_expression(CrewProfile.passport_number) == passport)
         .order_by(CrewProfile.id)
-        .limit(10)
+        .limit(3)
         .all()
     )
-    # HP-12 / D07-R01: the identity is the (passport, nationality) pair. The
-    # same number under another verified nationality is a different person,
-    # not a collision; an account whose nationality is missing or ambiguous
-    # cannot be told apart and goes to review instead of being linked.
-    proposed = normalize_nationality(nationality, strict=False)
-    if any(
-        normalize_nationality(candidate.nationality, strict=False) is None
-        for candidate in passport_candidates
-    ):
-        raise CrewIdentityConflict(
-            "This passport matches a crew account without a verifiable "
-            "nationality; Superadmin identity reconciliation is required"
-        )
-    passport_matches = [
-        candidate
-        for candidate in passport_candidates
-        if normalize_nationality(candidate.nationality, strict=False) == proposed
-    ]
     if len(passport_matches) > 1:
         raise CrewIdentityConflict(
             "This passport matches multiple crew accounts and requires "

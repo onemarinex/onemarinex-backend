@@ -7,11 +7,9 @@ included crew who walked out on a shore pass without booking a cab. Those people
 sat in the denominator and contributed nothing to the numerator, so any day
 mixing the two read low.
 
-Separately, trips were selected by `created_at`, so a cab booked at 23:50 and
+Separately, trips were selected by `created_at` while shore passes were selected
+by `out_time`. The two disagreed across midnight: a cab booked at 23:50 and
 driven after midnight was reported on the day it was booked.
-
-Shore passes are not movement (owner decision, 29 Nov 2026): their out_time /
-in_time are legacy app-verification stamps, so the report ignores them.
 
 Runs against the configured database inside a transaction that is always rolled
 back, so it leaves no rows behind.
@@ -31,7 +29,6 @@ from app.api.v1.routes_agents import shore_leave_report
 from app.db.models.agent_profile import AgentProfile
 from app.db.models.cab_booking import BookingStatus, CabBooking
 from app.db.models.crew_profile import CrewProfile
-from app.db.models.port_rule import PortRule
 from app.db.models.shore_pass import ShorePass
 from app.db.models.user import User
 from app.db.models.vessel import Vessel
@@ -41,8 +38,8 @@ from tests.context_fixtures import immutable_call
 
 REPORT_DATE = "2026-03-05"
 
-# The reporting window is a calendar day at the explicitly configured port.
-# Times here are therefore written
+# The reporting window is a calendar day *at the port*, and a vessel with no
+# configured port falls back to Asia/Kolkata. Times here are therefore written
 # on the port's clock: expressing them in UTC makes the midnight cases silently
 # vacuous, because 23:50 UTC on the 4th is already 05:20 on the 5th at the port.
 PORT_TZ = ZoneInfo("Asia/Kolkata")
@@ -72,9 +69,8 @@ class ShoreLeaveAverageTests(unittest.TestCase):
             user_id=self.agent_user.id,
             agency_name="Test Agency",
             location="Test Port",
-            assigned_port="test_report_harbour",
         )
-        self.db.add_all([self.agent_profile, PortRule(port_name="test_report_harbour", timezone="Asia/Kolkata")])
+        self.db.add(self.agent_profile)
         self.db.flush()
 
         # The report covers the whole port call, so the call needs dates that
@@ -91,9 +87,7 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         self.db.flush()
         # A report fixture represents a known historical call even when it
         # has no crew/activity; a GET must never manufacture a departed call.
-        call = immutable_call(self.db, self.vessel, self.agent_profile.id)
-        call.port_name = "test_report_harbour"
-        self.db.flush()
+        immutable_call(self.db, self.vessel, self.agent_profile.id)
 
         self.agent = SimpleNamespace(
             id=self.agent_user.id, role="agent",
@@ -221,10 +215,12 @@ class ShoreLeaveAverageTests(unittest.TestCase):
             vessel_id=self.vessel.id, db=self.db, current_user=self.agent,
         )
 
-    def test_a_legacy_pass_stamp_is_not_a_departure(self):
-        """Owner decision, 29 Nov 2026: shore-pass out_time/in_time were
-        stamped by app verification, so a pass-only crew member went nowhere
-        and adds nothing to the head count or the average."""
+    def test_pass_only_crew_are_in_the_average_not_just_the_denominator(self):
+        """The defect: cab minutes over a headcount that included pass-only crew.
+
+        One hour in a cab and four hours on a pass average to two and a half
+        hours. Dividing the cab hour alone by both people gave 30 minutes.
+        """
         rider = self.crew()
         walker = self.crew()
         self.trip_for(rider, started=_at(10), completed=_at(11))
@@ -232,10 +228,11 @@ class ShoreLeaveAverageTests(unittest.TestCase):
 
         result = self.report()
 
-        self.assertEqual(result.crew_went_ashore, 1)
-        self.assertEqual(result.average_duration_minutes, 60)
+        self.assertEqual(result.crew_went_ashore, 2)
+        self.assertEqual(result.average_duration_minutes, 150)
 
-    def test_a_cab_taken_inside_a_legacy_pass_counts_only_the_cab(self):
+    def test_a_cab_taken_during_a_pass_is_not_counted_twice(self):
+        """A cab ride happens during shore leave; it is not extra time ashore."""
         crew = self.crew()
         self.pass_for(crew, out=_at(9), back=_at(17))
         self.trip_for(crew, started=_at(11), completed=_at(12))
@@ -243,16 +240,7 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         result = self.report()
 
         self.assertEqual(result.crew_went_ashore, 1)
-        self.assertEqual(result.average_duration_minutes, 60)
-
-    def test_an_open_legacy_pass_is_not_still_ashore(self):
-        crew = self.crew()
-        self.pass_for(crew, out=_at(10), back=None)
-
-        result = self.report()
-
-        self.assertEqual(result.crew_went_ashore, 0)
-        self.assertEqual(result.still_ashore, 0)
+        self.assertEqual(result.average_duration_minutes, 480)
 
     def test_the_worked_example(self):
         """Two cabs of four, out two hours and three.
@@ -300,12 +288,8 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         """
         returned = self.crew()
         still_out = self.crew()
-        self.trip_for(returned, started=_at(10), completed=_at(12))
-        self.reach(
-            self.trip_for(still_out, started=_at(10), completed=None,
-                          status=BookingStatus.ON_TRIP),
-            "pickup",
-        )
+        self.pass_for(returned, out=_at(10), back=_at(12))
+        self.pass_for(still_out, out=_at(10), back=None)
 
         result = self.report()
 
@@ -437,8 +421,8 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         """
         eligible = self.crew()
         ineligible = self.crew(shore_pass_eligible=False)
-        self.trip_for(eligible, started=_at(10), completed=_at(12))
-        self.trip_for(ineligible, started=_at(9), completed=_at(17))
+        self.pass_for(eligible, out=_at(10), back=_at(12))
+        self.pass_for(ineligible, out=_at(9), back=_at(17))
 
         result = self.report()
 

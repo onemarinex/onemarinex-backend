@@ -211,9 +211,7 @@ class AdministrationHTTP(unittest.TestCase):
         self.assertEqual(invitation.role, "ADMIN")
         self.assertEqual(len(invitation.token_hash), 64)
 
-    def test_failed_onboarding_email_leaves_recoverable_completed_company(self):
-        # F13-02: onboarding commits before the email; a failed send revokes
-        # only the undelivered link and the first-admin resend recovers it.
+    def test_failed_onboarding_does_not_leave_verified_company(self):
         draft = self.draft()
         with (
             patch.object(mail, "is_configured", return_value=True),
@@ -227,16 +225,13 @@ class AdministrationHTTP(unittest.TestCase):
             )
         self.db.expire_all()
         self.assertEqual(
-            self.db.get(CompanyOnboardingDraft, draft["id"]).status, "COMPLETED"
+            self.db.get(CompanyOnboardingDraft, draft["id"]).status, "DRAFT"
         )
-        company = (
+        self.assertIsNone(
             self.db.query(ShippingCompany)
             .filter_by(normalized_name="NEW SHIPPING COMPANY")
-            .one()
+            .first()
         )
-        invitation = self.db.query(CompanyInvitation).filter_by(company_id=company.id).one()
-        self.assertEqual(invitation.delivery_status, "FAILED")
-        self.assertIsNotNone(invitation.revoked_at)
 
     def test_member_search_and_invitation_pages_are_admin_only(self):
         path = "/api/v1/shipping-company/administration"
@@ -278,57 +273,3 @@ class AdministrationHTTP(unittest.TestCase):
         self.assertTrue(response.content.startswith(b"%PDF"))
         self.assertIn(b"/Subtype /Image",response.content)
         self.request("GET","/api/v1/shipping-company/administration/profile/header-preview.pdf",self.agent,status=403)
-
-    def test_invitation_delivery_status_is_truthful(self):
-        path = "/api/v1/shipping-company/invitations"
-        with patch.object(mail, "is_configured", return_value=True), \
-                patch.object(mail, "send_email", return_value=False):
-            self.request("POST", path, self.admin, {"email": "Fail@Example.com"}, 503)
-        with patch.object(mail, "is_configured", return_value=True), \
-                patch.object(mail, "send_email", return_value=True):
-            sent = self.request("POST", path, self.admin, {"email": "ok@example.com"}, 201).json()
-        self.db.expire_all()
-        self.assertEqual(
-            [(r.email, r.delivery_status, r.revoked_at is None)
-             for r in self.db.query(CompanyInvitation).order_by(CompanyInvitation.id)],
-            [("fail@example.com", "FAILED", False), ("ok@example.com", "SENT", True)],
-        )
-        events = {
-            e.action: e.after_state
-            for e in self.db.query(CompanyAuditEvent).filter(
-                CompanyAuditEvent.action.like("invitation_%")
-            )
-        }
-        self.assertEqual(events["invitation_delivery_failed"],
-                         {"email": "fail@example.com", "role": "VIEWER"})
-        self.assertEqual(events["invitation_sent"], {"email": "ok@example.com", "role": "VIEWER"})
-        self.assertEqual(sent["email"], "ok@example.com")
-
-    def test_removed_member_loses_pending_invitation_and_viewer_cannot_escalate(self):
-        bodies = []
-        with patch.object(mail, "is_configured", return_value=True), \
-                patch.object(mail, "send_email", side_effect=lambda *a, **k: bodies.append(a[2]) or True):
-            self.request("POST", "/api/v1/shipping-company/invitations", self.admin,
-                         {"email": self.admin2.email, "role": "VIEWER"}, 201)
-        token = re.search(r"#(\S+) within", bodies[0]).group(1)
-        self.request("PATCH", f"/api/v1/shipping-company/members/{self.admin2.id}", self.admin,
-                     {"role": "ADMIN", "enabled": False})
-        self.request("POST", "/api/v1/shipping-company/invitations/accept", self.admin2,
-                     {"token": token}, 410)
-        self.db.expire_all()
-        self.assertFalse(self.db.query(CompanyUserMembership).filter_by(user_id=self.admin2.id).one().enabled)
-        self.request("GET", "/api/v1/shipping-company/administration/profile", self.admin2, status=403)
-        self.request("PATCH", f"/api/v1/shipping-company/members/{self.admin2.id}", self.admin2,
-                     {"role": "ADMIN", "enabled": True}, 403)
-        from app.db.models.user import User
-        viewer = User(email="viewer@example.com", name="viewer", role="shipping_company",
-                      hashed_password=fixture.FIXTURE_PASSWORD_HASH)
-        self.db.add(viewer)
-        self.db.flush()
-        self.db.add(CompanyUserMembership(company_id=self.company.id, user_id=viewer.id,
-                                          role="VIEWER", enabled=True))
-        self.db.commit()
-        self.request("PATCH", f"/api/v1/shipping-company/members/{viewer.id}", viewer,
-                     {"role": "ADMIN", "enabled": True}, 403)
-        self.db.expire_all()
-        self.assertEqual(self.db.query(CompanyUserMembership).filter_by(user_id=viewer.id).one().role, "VIEWER")

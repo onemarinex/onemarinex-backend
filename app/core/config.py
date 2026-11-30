@@ -60,7 +60,6 @@ class Settings:
     APP_NAME = "OneMarinex API"
     # Privacy floors cannot be configured below five distinct people.
     WELFARE_MIN_RESPONDENTS = max(5, int(os.getenv("WELFARE_MIN_RESPONDENTS", "5")))
-    WELFARE_VISITS_ENABLED = _env_flag("WELFARE_VISITS_ENABLED", "false")
 
     # --- WhatsApp Business Cloud API (Meta Graph API) ---
     WHATSAPP_ACCESS_TOKEN = os.getenv("WHATSAPP_ACCESS_TOKEN", "")

@@ -92,20 +92,10 @@ def record(db, t, actor, action, before=None, reason=None, driver=None):
     )
 
 
-def call_zone(row, call_id):
-    """TZ-01: the call's own port zone (additive field), never the viewer's."""
-    from sqlalchemy.orm import object_session
-    from app.services.port_time import call_port_timezone
-
-    db = object_session(row)
-    return call_port_timezone(db, db.get(VesselCall, call_id)) if db is not None else None
-
-
 def serialize(t):
     return {
         "id": t.id,
         "vessel_call_id": t.vessel_call_id,
-        "port_timezone": call_zone(t, t.vessel_call_id),
         "provider_id": t.provider_id,
         "assignment_ids": t.assignment_ids,
         "movement_type": t.movement_type,
@@ -225,18 +215,13 @@ def create(
         raise HTTPException(409, "Port call is closed")
     selected_provider(db, body.provider_id, call)
     ids = list(dict.fromkeys(body.assignment_ids))
-    passengers = (
+    count = (
         db.query(CrewAssignment)
         .filter(CrewAssignment.id.in_(ids), CrewAssignment.vessel_call_id == call.id)
-        .order_by(CrewAssignment.id)
-        .with_for_update()
-        .populate_existing()
-        .all()
+        .count()
     )
-    if len(passengers) != len(ids):
+    if count != len(ids):
         raise HTTPException(422, "Every passenger must belong to this port call")
-    if any(p.ended_at is not None or p.signed_off_at is not None for p in passengers):
-        raise HTTPException(422, "Ended crew assignments cannot be included in a new transfer")
     if body.travel_at.tzinfo is None:
         raise HTTPException(422, "Travel time must include a timezone")
     if not body.pickup.strip() or not body.destination.strip():
@@ -396,16 +381,9 @@ def driver_transfer(db, token, *, lock=False):
     t = query.first()
     if t is None or t.driver_id is None:
         raise HTTPException(404, "Trip link unavailable")
-    # F09-10: a started trip keeps its link until it completes, within the same bound as booking links.
-    from app.services.magic_link_service import MAGIC_LINK_ONGOING_TRIP_MAX_HOURS
-    ongoing = (
-        t.status == "ON_TRIP"
-        and t.started_at is not None
-        and aware(t.started_at) + timedelta(hours=MAGIC_LINK_ONGOING_TRIP_MAX_HOURS) > now()
-    )
     if (
         t.driver_link_expires_at is None
-        or (aware(t.driver_link_expires_at) <= now() and not ongoing)
+        or aware(t.driver_link_expires_at) <= now()
         or t.status in ("CANCELLED", "DECLINED", "COMPLETED")
     ):
         raise HTTPException(410, "Trip link expired or closed")
@@ -418,7 +396,6 @@ def driver_output(t):
         "pickup": t.pickup,
         "destination": t.destination,
         "travel_at": t.travel_at,
-        "port_timezone": call_zone(t, t.vessel_call_id),
         "passenger_count": len(t.assignment_ids),
         "status": t.status,
     }
@@ -452,9 +429,6 @@ def public_action(
     if t.status != required:
         raise HTTPException(409, "Trip is not ready for this action")
     if body.action == "start":
-        # F09-12: a suspended provider or retired driver cannot begin new work; a started trip may still finish.
-        from app.services.booking_service import ensure_may_start_new_trip
-        ensure_may_start_new_trip(db, db.query(Driver).filter_by(id=t.driver_id).first())
         t.status = "ON_TRIP"
         t.started_at = now()
     else:

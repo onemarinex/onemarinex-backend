@@ -138,8 +138,6 @@ class PricingRule(Base):
     included_km = Column(Float, nullable=True)
     price_per_extra_km = Column(Float, nullable=True)
     price_per_extra_minute = Column(Float, nullable=True)
-    # PD-05: configured charge per started extra package hour; NULL keeps 60 x per-minute.
-    price_per_extra_hour = Column(Float, nullable=True)
     price_per_extra_stop = Column(Float, nullable=True)
     platform_commission_pct = Column(Float, nullable=True)
     adjustments = Column(JSON, nullable=True)
