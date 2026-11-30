@@ -208,19 +208,14 @@ class AddCrewIdentityTests(unittest.TestCase):
         )
 
     def test_passport_with_conflicting_nationality_is_not_silently_linked(self):
-        """HP-12 / D07-R01: same number, another verified nationality, is a
-        different person -- added pending, never linked to that account."""
         passport = _uniq("NAT").replace("-", "")
-        other = self.add_profile(passport=passport, nationality="PH")
+        self.add_profile(passport=passport, nationality="PH")
 
-        crew = self.add(self.body(passport_number=passport, nationality="Indian"))
+        with self.assertRaises(HTTPException) as caught:
+            self.add(self.body(passport_number=passport, nationality="Indian"))
 
-        self.assertEqual(crew.status, "Pending")
-        self.assertNotEqual(crew.hp_id, other.hpid)
-        assignment = self.db.query(CrewAssignment).filter(
-            CrewAssignment.vessel_crew_id == crew.id
-        ).one()
-        self.assertIsNone(assignment.crew_profile_id)
+        self.assertEqual(caught.exception.status_code, 409)
+        self.assertIn("different nationality", caught.exception.detail["message"])
 
     def test_a_passport_links_its_account_whatever_the_name_says(self):
         """Crew register as one spelling and agents type another.
@@ -246,27 +241,16 @@ class AddCrewIdentityTests(unittest.TestCase):
         # One manifest row, not two, and no conflict raised.
         self.assertEqual(again.id, first.id)
 
-    def test_a_different_nationality_is_still_a_different_person(self):
-        """Only the name stopped being evidence; nationality still is (HP-12)."""
+    def test_a_different_nationality_is_still_a_conflict(self):
+        """Only the name stopped being evidence; the rest still is."""
         passport = _uniq("NAT").replace("-", "")
         self.add_profile(passport=passport, name="Ravi Kumar", nationality="PH")
-
-        crew = self.add(self.body(passport_number=passport, name="Ravi Kumar"))
-
-        self.assertEqual(crew.status, "Pending")
-
-    def test_two_accounts_on_one_identity_pair_queue_review(self):
-        """HP-06/HP-12: a shared (passport, nationality) is ambiguous; never
-        last-wins or first-wins."""
-        passport = _uniq("NAT").replace("-", "")
-        self.add_profile(passport=passport, name="Ravi Kumar")
-        self.add_profile(passport=passport, name="Ravi K")
 
         with self.assertRaises(HTTPException) as caught:
             self.add(self.body(passport_number=passport, name="Ravi Kumar"))
 
         self.assertEqual(caught.exception.status_code, 409)
-        self.assertIn("identity_conflict_id", caught.exception.detail)
+        self.assertIn("different nationality", caught.exception.detail["message"])
 
     def test_resolution_is_audited_and_only_authorizes_the_same_identity(self):
         from app.api.v1.routes_superadmin import (
@@ -279,7 +263,7 @@ class AddCrewIdentityTests(unittest.TestCase):
 
         passport = _uniq("QUEUE").replace("-", "")
         selected = self.add_profile(passport=passport, name="Ravi Kumar")
-        self.add_profile(passport=passport, nationality="IN", name="Other Person")
+        self.add_profile(passport=passport, nationality="PH", name="Other Person")
         superadmin = User(
             email=f"{_uniq('superadmin')}@example.com",
             hashed_password="x",
@@ -356,7 +340,7 @@ class AddCrewIdentityTests(unittest.TestCase):
 
         passport = _uniq("STALE").replace("-", "")
         selected = self.add_profile(passport=passport, name="Ravi Kumar")
-        self.add_profile(passport=passport, nationality="IN", name="Other Person")
+        self.add_profile(passport=passport, nationality="PH", name="Other Person")
         with self.assertRaises(HTTPException) as conflict:
             self.add(self.body(passport_number=passport))
         conflict_id = conflict.exception.detail["identity_conflict_id"]

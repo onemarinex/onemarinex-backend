@@ -1,12 +1,12 @@
 """Company-scoped previews, immutable report snapshots and PDF/CSV history."""
 
 from typing import Literal, Optional
-from datetime import date, datetime, timedelta, timezone
+from datetime import datetime, timezone
 import base64, csv, hashlib, io, json
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.encoders import jsonable_encoder
-from pydantic import BaseModel, Field, model_validator
-from sqlalchemy import or_, func, and_
+from pydantic import BaseModel, Field
+from sqlalchemy import or_, func
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.db.models.company_disclosure import CompanyManagementReport
@@ -15,8 +15,7 @@ from app.db.models.shipping_company import CompanyAuditEvent, VesselRoleClaim
 from app.services.company_claims import claim_intervals_cover
 from app.services.company_fleet_identity import claim_matches_vessel, operational_ids, claims_by_vessel
 from app.db.models.vessel_call import VesselCall
-from app.db.models.port import Port
-from app.db.models.welfare_publication import WelfarePublishedResponse
+from app.db.models.welfare_feedback import WelfareFeedback
 from app.api.v1.routes_auth import get_current_user
 from app.api.v1.routes_shipping_company import current_company_member
 from app.api.v1.routes_company_intelligence import (
@@ -36,8 +35,6 @@ from app.services.company_pdf_components import period as display_period
 from app.services.company_report_templates import REPORT_TYPES, SECTIONS, report_options, report_catalogue
 from app.services.welfare_scope import filter_country
 from app.services.welfare_analytics import operational, review_summary
-from app.services.port_time import strict_port_timezone
-from app.services.report_time import local_period, port_period_clause, stamp, report_zone, clock_rows, validate_local_dates
 
 router = APIRouter()
 TYPES = REPORT_TYPES
@@ -53,47 +50,6 @@ class ReportIn(BaseModel):
     call_id: Optional[int] = None
     country_code: Optional[str] = Field(default=None, max_length=7)
     configuration: Optional[dict] = None
-    local_start_date: Optional[date] = None
-    local_end_date: Optional[date] = None
-
-    @model_validator(mode="after")
-    def local_calendar_pair(self):
-        if (self.local_start_date is None) != (self.local_end_date is None):
-            raise ValueError("Provide both local report dates.")
-        if self.local_start_date is not None and (self.local_end_date <= self.local_start_date
-                or (self.local_end_date-self.local_start_date).days > 1096):
-            raise ValueError("Choose a local calendar interval of at most three years, with an exclusive end date.")
-        return self
-
-
-def report_port_periods(db, company_id, body):
-    if body.local_start_date is None:
-        return body, None, None
-    # Reviews can be submitted after a call closes; retain every authorized source port.
-    query = calls_query(db, company_id)
-    if body.port_id is not None:
-        query = query.filter(VesselCall.port_id == body.port_id)
-    if body.vessel_id is not None:
-        query = query.filter(VesselCall.vessel_id == body.vessel_id)
-    if body.call_id is not None:
-        selected_call(db, company_id, body.call_id)
-        query = query.filter(VesselCall.id == body.call_id)
-    query = filter_country(query, VesselCall.port_id, body.country_code)
-    ports = list(query.with_entities(VesselCall.port_id, VesselCall.port_name).distinct())
-    if not ports and body.port_id is not None:
-        ports = [(body.port_id, None)]
-    if not ports:
-        raise HTTPException(422, "Select a port with a recorded timezone for local-calendar reporting.")
-    windows, clocks = {}, {}
-    for port_id, port_name in ports:
-        zone = strict_port_timezone(db, port_id=port_id)
-        if port_id is None or zone is None:
-            raise HTTPException(422, "A port in this report has no reviewed timezone. Record its timezone before local-calendar reporting.")
-        windows[port_id] = local_period(body.local_start_date, body.local_end_date, zone)
-        clocks[port_id] = {"port_id": port_id, "port_name": db.get(Port, port_id).name, "timezone": zone}
-    body = body.model_copy(update={"start": min(window.start for window in windows.values()),
-                                   "end": max(window.end for window in windows.values())})
-    return body, windows, list(clocks.values())
 
 
 def prepare(db, company, body):
@@ -117,11 +73,9 @@ def prepare(db, company, body):
             422,
             "An exact call filter is available only for the Vessel / Port Call template.",
         )
-    body, per_port_periods, port_clocks = report_port_periods(db, company.id, body)
     query = calls_query(db, company.id).filter(
         VesselCall.started_at < min(body.end, datetime.now(timezone.utc)),
         func.coalesce(VesselCall.ended_at, func.now()) > body.start,
-        port_period_clause(VesselCall.port_id, VesselCall.started_at, body.start, body.end, per_port_periods, VesselCall.ended_at),
     )
     period_claims = db.query(VesselRoleClaim.id).filter(
         VesselRoleClaim.company_id == company.id,
@@ -134,11 +88,6 @@ def prepare(db, company, body):
             VesselRoleClaim.effective_end > body.start,
         ),
     )
-    if per_port_periods is not None:
-        period_claims = period_claims.filter(or_(*(and_(VesselCall.port_id == port,
-            VesselRoleClaim.effective_start < window.end,
-            or_(VesselRoleClaim.effective_end.is_(None), VesselRoleClaim.effective_end > window.start))
-            for port, window in per_port_periods.items())))
     query = query.filter(period_claims.exists())
     if body.vessel_id is not None:
         query = query.filter_by(vessel_id=body.vessel_id)
@@ -151,22 +100,10 @@ def prepare(db, company, body):
     calls = query.order_by(VesselCall.started_at, VesselCall.id).all()
     if len(calls) > 2000:
         raise HTTPException(422, "Narrow the report scope to at most 2,000 calls.")
-    analytics_periods = per_port_periods
-    if analytics_periods is None:
-        source_ports = calls_query(db, company.id)
-        if body.port_id is not None:
-            source_ports = source_ports.filter(VesselCall.port_id == body.port_id)
-        if body.vessel_id is not None:
-            source_ports = source_ports.filter(VesselCall.vessel_id == body.vessel_id)
-        if body.call_id is not None:
-            source_ports = source_ports.filter(VesselCall.id == body.call_id)
-        source_ports = filter_country(source_ports, VesselCall.port_id, body.country_code)
-        analytics_periods = {identifier: Period(body.start, body.end) for identifier, in source_ports.with_entities(VesselCall.port_id).distinct()}
     profile = db.get(CompanyProfile, company.id)
     payload = {
         "report_type": body.report_type,
         "data_mode": "LIVE",
-        "time_presentation_version": 1,
         "configuration": configuration,
         "title": TYPES[body.report_type],
         "company_id": company.id,
@@ -190,35 +127,20 @@ def prepare(db, company, body):
         "calls": [],
         "source_authorization": [],
     }
-    if per_port_periods is not None:
-        payload["local_calendar_period"] = {"start": body.local_start_date.isoformat(), "end": body.local_end_date.isoformat()}
-        payload["port_timezones"] = port_clocks
-        payload["port_periods"] = [{**clock, "start": per_port_periods[clock["port_id"]].start,
-                                    "end": per_port_periods[clock["port_id"]].end} for clock in port_clocks]
-    if "port_timezones" not in payload:
-        payload["port_timezones"] = [{"port_id": identifier, "port_name": (db.get(Port, identifier).name if identifier and db.get(Port, identifier) else "Port not recorded"),
-            "timezone": strict_port_timezone(db, port_id=identifier) if identifier else None} for identifier in analytics_periods]
     period = Period(body.start, body.end)
-    metrics_by_call = {}
-    groups = {}
-    for call in calls:
-        window = per_port_periods[call.port_id] if per_port_periods is not None else period
-        groups.setdefault(window, []).append(call)
-    for window, scoped_calls in groups.items():
-        metrics_by_call.update(call_metrics_many(db, company.id, scoped_calls, window))
+    metrics_by_call = call_metrics_many(db, company.id, calls, period)
     accepted_claims = claims_by_vessel(db, company.id, [c.vessel_id for c in calls])
     for call in calls:
-        call_period = per_port_periods[call.port_id] if per_port_periods is not None else period
         cutoff = min(
             aware(call.ended_at) if call.ended_at else datetime.now(timezone.utc),
-            call_period.end,
+            body.end,
         )
         claims = [claim for claim in accepted_claims.get(call.vessel_id, [])
                   if aware(claim.effective_start) < cutoff and (
-                      claim.effective_end is None or aware(claim.effective_end) > max(aware(call.started_at), call_period.start))]
+                      claim.effective_end is None or aware(claim.effective_end) > max(aware(call.started_at), body.start))]
         intervals = [
             {
-                "start": max(aware(claim.effective_start), aware(call.started_at), call_period.start),
+                "start": max(aware(claim.effective_start), aware(call.started_at), body.start),
                 "end": (
                     min(aware(claim.effective_end), cutoff)
                     if claim.effective_end
@@ -231,8 +153,6 @@ def prepare(db, company, body):
             {"vessel_id": call.vessel_id, "intervals": intervals}
         )
         row = call_out(db, company.id, call, metrics=False)
-        row["port_timezone"] = strict_port_timezone(db, port_id=call.port_id, port_name=row["port_name"])
-        row["timezone"] = row["port_timezone"]
         row["metrics"] = metrics_by_call[call.id]
         payload["calls"].append(row)
     payload["summary"] = {
@@ -317,30 +237,28 @@ def prepare(db, company, body):
                   }
                 )
         payload["operations"] = operational(
-            db, body.start, body.end, company.id, body.port_id, body.vessel_id, body.country_code, call_id=body.call_id, per_port_periods=analytics_periods
+            db, body.start, body.end, company.id, body.port_id, body.vessel_id, body.country_code, call_id=body.call_id
         )
         payload["operations"]["average_time_ashore_minutes"] = payload["operations"].get("average_journey_time_ashore_minutes")
         payload["operations"]["duration_coverage"] = payload["operations"].get("journey_duration_coverage")
         for display_key in ("calls", "calls_total", "call_offset", "call_limit"):
             payload["operations"].pop(display_key, None)
         payload["service_reviews"] = review_summary(
-            db, body.start, body.end, company.id, body.port_id, body.vessel_id, body.country_code, call_id=body.call_id, per_port_periods=analytics_periods
+            db, body.start, body.end, company.id, body.port_id, body.vessel_id, body.country_code, call_id=body.call_id
         )
     if needs_welfare:
         surveys = selected_rows(
-            db, body.start, body.end, company.id, body.port_id, body.vessel_id, body.country_code,
-            local_start_date=body.local_start_date, local_end_date=body.local_end_date
+            db, body.start, body.end, company.id, body.port_id, body.vessel_id, body.country_code
         )
         if body.call_id is not None:
-            surveys = surveys.filter(WelfarePublishedResponse.vessel_call_id == body.call_id)
-        survey_rows = list(surveys.yield_per(500))
-        payload["survey"] = statistics(survey_rows, True, publication_for_report(db, company.id, body))
-        from app.services.welfare_publication import published_month_period
-        payload["survey"]["port_periods"] = published_month_period(survey_rows)
-        payload["survey"]["period_note"] = "Survey figures use frozen closed calendar months at each port, with full-month company tenure. Latest answers use experience month then frozen within-month order. Older, open-month and exact-call survey results are withheld."
+            surveys = surveys.filter(WelfareFeedback.vessel_call_id == body.call_id)
+        payload["survey"] = statistics(list(surveys.yield_per(500)), True, publication_for_report(db, company.id, body))
+        survey_start, survey_end = month_window(body.start, body.end)
+        payload["survey"]["period"] = {"start": survey_start, "end": survey_end}
+        payload["survey"]["period_note"] = "Survey figures use complete UTC calendar months that intersect the report period."
     from app.services.company_report_data import enrich
 
-    enrich(db, company, body, payload, calls, per_port_periods=analytics_periods)
+    enrich(db, company, body, payload, calls)
     return jsonable_encoder(payload)
 
 
@@ -361,18 +279,9 @@ def options(db: Session = Depends(get_db), context=Depends(current_company_membe
 def call_options(country_code: Optional[str] = None, port_id: Optional[int] = None,
                  vessel_id: Optional[int] = None, start: Optional[datetime] = None,
                  end: Optional[datetime] = None, search: str = Query("", max_length=120),
-                 local_start_date: Optional[date] = None, local_end_date: Optional[date] = None,
                  offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100),
                  db: Session = Depends(get_db), context=Depends(current_company_member)):
     query = calls_query(db, context[0].id)
-    if validate_local_dates(local_start_date, local_end_date):
-        left = datetime.combine(local_start_date, datetime.min.time(), timezone.utc)
-        right = datetime.combine(local_end_date, datetime.min.time(), timezone.utc)
-        body = ReportIn(report_type="FLEET", start=left, end=right, port_id=port_id, vessel_id=vessel_id,
-            country_code=country_code, local_start_date=local_start_date, local_end_date=local_end_date)
-        body, windows, _ = report_port_periods(db, context[0].id, body)
-        start, end = body.start, body.end
-        query = query.filter(port_period_clause(VesselCall.port_id, VesselCall.started_at, start, end, windows, VesselCall.ended_at))
     if (start is None) != (end is None):
         raise HTTPException(422, "Supply both reporting period boundaries.")
     if start is not None:
@@ -457,9 +366,6 @@ def history(
                 "title": TYPES[r.report_type],
                 "created_at": r.created_at,
                 "period": r.payload["period"],
-                "local_calendar_period": r.payload.get("local_calendar_period"),
-                "port_timezones": r.payload.get("port_timezones", []),
-                "port_timezone": r.payload.get("port_timezone"),
             }
             for r in q.order_by(CompanyManagementReport.id.desc())
             .offset(offset)
@@ -487,11 +393,6 @@ def load(db, company_id, report_id):
         raise HTTPException(
             409, "The saved report failed its integrity check. Regenerate it."
         )
-    if row.payload.get("time_presentation_version") != 1 or "port_timezones" not in row.payload:
-        raise HTTPException(403, "Regenerate this report with recorded port-local timezones.")
-    for clock in row.payload.get("port_timezones", []):
-        if strict_port_timezone(db, port_id=clock.get("port_id"), port_name=clock.get("port_name")) != clock.get("timezone"):
-            raise HTTPException(403, "A report port timezone changed. Generate a new report.")
     # A snapshot cannot bypass a subsequent relationship revocation.
     call_ids = set(row.payload["call_ids"])
     authorized_calls = {r[0] for r in calls_query(db, company_id).filter(
@@ -527,14 +428,23 @@ def rows_for(payload):
     def show(value):
         return "Unavailable" if value is None else str(value)
 
+    def stamp(value):
+        if not value:
+            return "Not recorded"
+        return (
+            datetime.fromisoformat(value.replace("Z", "+00:00"))
+            .astimezone(timezone.utc)
+            .strftime("%d %b %Y %H:%M UTC")
+        )
+
     rows = [
         ("Company", payload["company_name"]),
-        ("Reporting dates (inclusive, port local)", display_period(payload)),
+        ("Reporting dates (inclusive, UTC)", display_period(payload)),
         (
             "Reporting period",
-            stamp(payload["period"]["start"], timezone_name=report_zone(payload))
+            stamp(payload["period"]["start"])
             + " to "
-            + stamp(payload["period"]["end"], timezone_name=report_zone(payload))
+            + stamp(payload["period"]["end"])
             + " (end excluded)",
         ),
         ("Metric version", payload["metric_version"]),
@@ -545,8 +455,6 @@ def rows_for(payload):
         ("Methodology", payload["methodology"]),
         ("Executive summary", payload.get("executive_summary", "Unavailable")),
     ]
-    for zone, dates, generated in clock_rows(payload):
-        rows += [("Port timezone", zone), ("Port-local reporting dates", dates), ("Generated at port", generated)]
     rows.extend((label(k), show(v)) for k, v in payload.get("summary", {}).items())
     comparison = payload.get("comparison")
     if comparison:
@@ -557,12 +465,12 @@ def rows_for(payload):
         rows += [
             ("Vessel / port", call["vessel_name"] + " / " + call["port_name"]),
             ("Handling agent", call["agent"]),
-            ("ETA", stamp(call["eta"], timezone_name=call.get("port_timezone") or call.get("timezone"))),
-            ("ETD", stamp(call["etd"], timezone_name=call.get("port_timezone") or call.get("timezone"))),
+            ("ETA", stamp(call["eta"])),
+            ("ETD", stamp(call["etd"])),
             ("Call status", call["status"]),
         ]
         rows.extend(
-            (label(k), stamp(v, timezone_name=call.get("port_timezone") or call.get("timezone")) if k == "as_of" else show(v))
+            (label(k), stamp(v) if k == "as_of" else show(v))
             for k, v in call["metrics"].items()
         )
     if "operations" in payload:
@@ -574,14 +482,12 @@ def rows_for(payload):
     if "survey" in payload:
         survey = payload["survey"]
         if survey.get("period"):
-            rows.append(("Survey coverage dates (port local)", display_period({"period": survey["period"], "port_timezone": report_zone(payload)})))
-        for coverage in survey.get("port_periods", []):
-            rows.append(("Survey coverage at port", str(coverage["port_id"]) + ": " + display_period({"period": coverage, "port_timezone": coverage["timezone"]})))
+            rows.append(("Survey coverage dates (UTC calendar months)", display_period({"period": survey["period"]})))
         if survey.get("status") == "no_responses":
             rows.append(("Crew survey", "No responses"))
         elif survey["suppressed"]:
             rows.append(
-                ("Crew survey", "Withheld under survey privacy rules.")
+                ("Crew survey", "Withheld. Fewer than five eligible respondents.")
             )
         else:
             rows.append(("Survey respondents", survey["respondents"]))
@@ -594,7 +500,7 @@ def rows_for(payload):
                 rate = survey.get(key) or {}
                 value = (
                     "No responses" if rate.get("status") == "no_responses" else
-                    "Withheld under survey privacy rules."
+                    "Withheld. Fewer than five answers."
                     if rate.get("suppressed")
                     else (
                         f"{rate['numerator']} / {rate['denominator']} ({rate['percent']}%)"
@@ -607,7 +513,7 @@ def rows_for(payload):
                 rows.append(
                     (
                         "Reported barrier: "
-                        + (barrier.get("label") or label(barrier.get("code", "not_recorded"))),
+                        + barrier.get("label", label(barrier["code"])),
                         barrier["respondents"],
                     )
                 )
@@ -657,14 +563,38 @@ def export(
     inline: bool = False,
 ):
     row = load(db, context[0].id, report_id)
-    try:
-        data, media = export_bytes(row.payload, format)
-    except Exception:
-        # Record only what happened: an attempted export that produced no file.
-        db.rollback()
-        record_export(db, context[0].id, actor.id, report_id, "report_export_failed", format, inline)
-        raise HTTPException(500, "The report export could not be produced. Try again.") from None
-    record_export(db, context[0].id, actor.id, row.id, "report_exported", format, inline)
+    payload = row.payload
+    rows = rows_for(payload)
+    db.add(
+        CompanyAuditEvent(
+            company_id=context[0].id,
+            actor_user_id=actor.id,
+            target_type="company_report",
+            target_id=row.id,
+            action="report_exported",
+            after_state={"format": format},
+        )
+    )
+    db.commit()
+    if format == "pdf":
+        data = render_report(payload)
+        media = "application/pdf"
+    else:
+
+        def safe(v):
+            value = str(v)
+            return (
+                "'" + value
+                if value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r"))
+                else value
+            )
+
+        text = io.StringIO()
+        writer = csv.writer(text)
+        writer.writerow(["Field", "Value"])
+        writer.writerows((safe(k), safe(v)) for k, v in rows)
+        data = text.getvalue().encode("utf-8-sig")
+        media = "text/csv"
     return Response(
         data,
         media_type=media,
@@ -673,39 +603,6 @@ def export(
             "Cache-Control": "no-store",
         },
     )
-
-
-def record_export(db, company_id, actor_id, report_id, action, format, inline):
-    db.add(
-        CompanyAuditEvent(
-            company_id=company_id,
-            actor_user_id=actor_id,
-            target_type="company_report",
-            target_id=report_id,
-            action=action,
-            after_state={"format": format, "inline": inline},
-        )
-    )
-    db.commit()
-
-
-def export_bytes(payload, format):
-    if format == "pdf":
-        return render_report(payload), "application/pdf"
-
-    def safe(v):
-        value = str(v)
-        return (
-            "'" + value
-            if value.lstrip().startswith(("=", "+", "-", "@", "\t", "\r"))
-            else value
-        )
-
-    text = io.StringIO()
-    writer = csv.writer(text)
-    writer.writerow(["Field", "Value"])
-    writer.writerows((safe(k), safe(v)) for k, v in rows_for(payload))
-    return text.getvalue().encode("utf-8-sig"), "text/csv"
 
 
 @router.get("/{report_id}/preview.pdf")

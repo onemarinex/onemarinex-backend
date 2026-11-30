@@ -2,14 +2,6 @@ from sqlalchemy import Column, Integer, String, Float, ForeignKey, DateTime, fun
 from sqlalchemy.orm import relationship
 from app.db.base import Base
 
-# PD-09: retirement is a sticky status, never a row delete, so trips and ratings keep their driver.
-RETIRED = "Retired"
-
-
-def driver_on_duty(driver) -> bool:
-    return (driver.status or "").strip().lower() not in ("offline", RETIRED.lower())
-
-
 class Driver(Base):
     __tablename__ = "drivers"
 
@@ -28,7 +20,7 @@ class Driver(Base):
     
     rating = Column(Float, default=5.0)
     profile_image = Column(String(512), nullable=True)
-    status = Column(String(32), server_default="Available")  # Available, Busy, Offline, Retired
+    status = Column(String(32), server_default="Available")  # Available, Busy, Offline
     
     hashed_password = Column(String(255), nullable=True) # Will be set by aggregator initially
     must_change_password = Column(DateTime(timezone=True), nullable=True, server_default=None) # Or boolean, user asked for update option

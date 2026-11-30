@@ -146,8 +146,6 @@ class VesselAttributionTests(unittest.TestCase):
 
     def test_the_same_holds_for_the_vessel_incident_list(self):
         old_sos = self._sos(self.old_ship)
-        old_sos.status = "CLOSED"
-        self.db.flush()
         new_sos = self._sos(self.new_ship)
 
         old_refs = [r["incident_id"] for r in self._list_for(self.old_ship)]

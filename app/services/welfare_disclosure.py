@@ -10,8 +10,6 @@ from datetime import datetime, timezone
 import json
 from app.core.config import settings
 
-SURVEY_PUBLICATION_POLICY_VERSION = 3
-
 QUESTIONS = ("went_ashore", "difficulty", "barriers", "facility_access", "outcome",
              "nonparticipation_reason", "satisfaction", "extra_charge")
 FIELD_MAP = {**{k: "aggregate and screened cohort explorer" for k in QUESTIONS},
@@ -70,26 +68,6 @@ def eligible_rows(rows, person=lambda r:r.user_id, cell=None, variant=None):
     # Exclude the whole cell if membership composition would remove a leaf.
     safe = {key for key in safe if all(who in safe_people for people in cells[key].values() for who in people)}
     return [r for r in rows if cell(r) in safe]
-
-
-def shared_publication_rows(universe, authorized_ids, variant=None, cell=None, person=lambda r:r.user_id):
-    """Publish whole authorized cells after screening the common source universe.
-
-    The caller must supply all source rows, before workspace or display filters.
-    This static check does not protect historical releases or changing scopes;
-    those require a separate publication-history policy before release.
-    """
-    universe = list(universe)
-    if cell is None:
-        def cell(row):
-            instant = row.experience_at
-            if instant.tzinfo is None:
-                instant = instant.replace(tzinfo=timezone.utc)
-            return (instant.astimezone(timezone.utc).strftime("%Y-%m"), row.port_id, row.vessel_id)
-    excluded_cells = {cell(row) for row in universe if row.id not in authorized_ids}
-    return [row for row in eligible_rows(universe, person=person, cell=cell, variant=variant)
-            if cell(row) not in excluded_cells]
-
 
 def status(value=None, *, suppressed=False, empty=False):
     return "insufficient_sample" if suppressed else "no_responses" if empty else "unavailable" if value is None else "zero" if value == 0 else "available"

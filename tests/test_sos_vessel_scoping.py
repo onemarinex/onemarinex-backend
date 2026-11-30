@@ -11,11 +11,10 @@ back, so it leaves no rows behind.
 
 import unittest
 import uuid
-from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import app.db.base  # noqa: F401 — registers every model on Base
-from fastapi import HTTPException, Response
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.api.v1.routes_sos import (
@@ -30,15 +29,12 @@ from app.api.v1.routes_sos import (
     edit_sos_note,
     edit_sos_timeline_entry,
     get_sos_timeline,
-    get_sos_delivery_status,
-    retry_sos_delivery,
     list_sos_requests,
     update_sos_status,
 )
 from app.db.models.agent_profile import AgentProfile
 from app.db.models.crew_profile import CrewProfile
 from app.db.models.crew_sos import CrewSos, CrewSosNote, CrewSosTimelineEvent
-from app.db.models.sos_delivery import SosDelivery
 from app.db.models.user import User
 from app.db.models.vessel import Vessel
 from app.db.models.vessel_crew import VesselCrew
@@ -128,46 +124,6 @@ class SosVesselScopingTests(unittest.TestCase):
         self.assertIsNone(agent_detail.crew_details["email"])
         self.assertIsNone(agent_detail.sos_email)
 
-    def test_delivery_status_is_scoped_and_does_not_expose_destinations(self):
-        self.db.add(SosDelivery(sos_id=self.sos_a.id, channel="EMAIL", recipient_key="ship",
-                                destination="private-ship@example.test", message_kind="SHIP",
-                                status="UNKNOWN", attempt_count=1, created_at=datetime.now(timezone.utc)))
-        self.db.flush()
-        response = Response()
-        result = get_sos_delivery_status(self.sos_a.id, response, db=self.db, current_user=self.agent_a)
-        self.assertEqual(result["counts"]["UNKNOWN"], 1)
-        self.assertTrue(result["recorded"])
-        self.assertNotIn("private-ship", str(result))
-        self.assertEqual(response.headers["Cache-Control"], "no-store")
-        crew = self.db.get(User, self.sos_a.user_id)
-        self.assertEqual(get_sos_delivery_status(self.sos_a.id, Response(), db=self.db, current_user=crew)["counts"]["UNKNOWN"], 1)
-        with self.assertRaises(HTTPException) as error:
-            get_sos_delivery_status(self.sos_a.id, Response(), db=self.db, current_user=self.agent_b)
-        self.assertEqual(error.exception.status_code, 404)
-
-    def test_only_superadmin_can_retry_a_proven_unsent_alert(self):
-        delivery = SosDelivery(sos_id=self.sos_a.id, channel="EMAIL", recipient_key="ship",
-                               destination="private-ship@example.test", message_kind="SHIP",
-                               status="NOT_SENT", outcome_code="NOT_CONFIGURED", attempt_count=1,
-                               created_at=datetime.now(timezone.utc))
-        self.db.add(delivery)
-        self.db.flush()
-        with self.assertRaises(HTTPException) as error:
-            retry_sos_delivery(self.sos_a.id, delivery.id, db=self.db, current_user=self.agent_a)
-        self.assertEqual(error.exception.status_code, 403)
-        admin = SimpleNamespace(id=0, role="superadmin", name="Fixture admin")
-        retry_sos_delivery(self.sos_a.id, delivery.id, db=self.db, current_user=admin)
-        self.db.refresh(delivery)
-        self.assertEqual(delivery.status, "PENDING")
-        with self.assertRaises(HTTPException) as error:
-            retry_sos_delivery(self.sos_a.id, delivery.id, db=self.db, current_user=admin)
-        self.assertEqual(error.exception.status_code, 409)
-        delivery.status, delivery.outcome_code = "UNKNOWN", "PROVIDER_UNCONFIRMED"
-        self.db.flush()
-        with self.assertRaises(HTTPException) as error:
-            retry_sos_delivery(self.sos_a.id, delivery.id, db=self.db, current_user=admin)
-        self.assertEqual(error.exception.status_code, 409)
-
     def test_agent_cannot_open_another_agencys_alert(self):
         with self.assertRaises(HTTPException) as ctx:
             get_sos_timeline(sos_id=self.sos_b.id, db=self.db, current_user=self.agent_a)
@@ -179,7 +135,7 @@ class SosVesselScopingTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as ctx:
             update_sos_status(
                 sos_id=self.sos_b.id,
-                body=SosStatusUpdateIn(status="CLOSED", status_version=1),
+                body=SosStatusUpdateIn(status="CLOSED"),
                 db=self.db, current_user=self.agent_a,
             )
 
@@ -200,7 +156,7 @@ class SosVesselScopingTests(unittest.TestCase):
     def test_agent_can_still_handle_their_own_alert(self):
         result = update_sos_status(
             sos_id=self.sos_a.id,
-            body=SosStatusUpdateIn(status="ACKNOWLEDGED", status_version=1),
+            body=SosStatusUpdateIn(status="ACKNOWLEDGED"),
             db=self.db, current_user=self.agent_a,
         )
 
@@ -211,12 +167,12 @@ class SosVesselScopingTests(unittest.TestCase):
     def test_status_changes_create_one_persisted_timeline_event_and_are_idempotent(self):
         update_sos_status(
             sos_id=self.sos_a.id,
-            body=SosStatusUpdateIn(status="ACKNOWLEDGED", status_version=1),
+            body=SosStatusUpdateIn(status="ACKNOWLEDGED"),
             db=self.db, current_user=self.agent_a,
         )
         update_sos_status(
             sos_id=self.sos_a.id,
-            body=SosStatusUpdateIn(status="ACKNOWLEDGED", status_version=2),
+            body=SosStatusUpdateIn(status="ACKNOWLEDGED"),
             db=self.db, current_user=self.agent_a,
         )
 
@@ -229,13 +185,13 @@ class SosVesselScopingTests(unittest.TestCase):
     def test_terminal_alert_cannot_be_reopened_or_receive_activity(self):
         update_sos_status(
             sos_id=self.sos_a.id,
-            body=SosStatusUpdateIn(status="CLOSED", status_version=1, resolution_summary="Crew confirmed safe"),
+            body=SosStatusUpdateIn(status="CLOSED"),
             db=self.db, current_user=self.agent_a,
         )
         with self.assertRaises(HTTPException) as status_error:
             update_sos_status(
                 sos_id=self.sos_a.id,
-                body=SosStatusUpdateIn(status="ACTIVE", status_version=2),
+                body=SosStatusUpdateIn(status="ACTIVE"),
                 db=self.db, current_user=self.agent_a,
             )
         with self.assertRaises(HTTPException) as update_error:
@@ -246,10 +202,6 @@ class SosVesselScopingTests(unittest.TestCase):
             )
         self.assertEqual(status_error.exception.status_code, 409)
         self.assertEqual(update_error.exception.status_code, 409)
-        with self.assertRaises(HTTPException) as note_error:
-            add_sos_note(self.sos_a.id, SosNoteIn(note="Late note"), self.db, self.agent_a)
-        self.assertEqual(note_error.exception.status_code, 409)
-        self.assertEqual(self.db.query(CrewSosNote).filter_by(sos_id=self.sos_a.id).count(), 0)
 
     def test_superadmin_still_sees_everything(self):
         superadmin = SimpleNamespace(id=0, role="superadmin", agent_profile=None)

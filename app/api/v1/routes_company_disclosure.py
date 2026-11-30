@@ -1,7 +1,7 @@
 """Explicit safety escalation and exact field/item disclosure. Fail closed."""
 
 from typing import Literal, Optional
-from datetime import date, datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta
 import hashlib
 import json
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
@@ -41,8 +41,6 @@ from app.services.event_origin import resolved_origin
 from app.services.company_access import covering_claim
 from app.services.event_origin import classify, CONFIRMED
 from app.services.company_pdf import render
-from app.services.port_time import strict_port_timezone
-from app.services.report_time import local_period, validate_local_dates
 
 company_router = APIRouter()
 admin_router = APIRouter()
@@ -237,12 +235,10 @@ def escalations(
     search: str = Query("", max_length=120), port_name: str = Query("", max_length=120), status: Optional[str] = Query(None, max_length=32),
     severity: Optional[str] = Query(None, max_length=32), vessel_id: Optional[int] = Query(None, gt=0),
     port_id: Optional[int] = Query(None, gt=0), start: Optional[datetime] = None, end: Optional[datetime] = None,
-    local_start_date: Optional[date] = None, local_end_date: Optional[date] = None,
     offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
     db: Session = Depends(get_db), context=Depends(current_company_member),
 ):
     from app.services.company_safety_oversight import progress
-    has_local_dates = validate_local_dates(local_start_date, local_end_date)
     if (start and start.tzinfo is None) or (end and end.tzinfo is None) or (start and end and end <= start):
         raise HTTPException(422, "Use a valid reporting period with time zones.")
     company, _ = context
@@ -258,16 +254,9 @@ def escalations(
         if port_name and port_name.casefold() not in (call.port_name or "").casefold():
             continue
         at = case_time(source)
-        zone = strict_port_timezone(db, port_id=call.port_id, port_name=call.port_name)
-        record_start, record_end = start, end
-        if has_local_dates:
-            if zone is None:
-                raise HTTPException(422, "A case port has no reviewed timezone. Record it before filtering local calendar dates.")
-            window = local_period(local_start_date, local_end_date, zone)
-            record_start, record_end = window.start, window.end
-        if record_start and at < record_start or record_end and at >= record_end:
+        if start and at < start or end and at >= end:
             continue
-        item = dict(progress(db, e, source, call), port_timezone=zone)
+        item = progress(db, e, source, call)
         if status and item["status"] != status.upper() or severity and (item["severity"] or "").lower() != severity.lower():
             continue
         if search and search.casefold() not in " ".join(str(item.get(k) or "") for k in ("reference", "vessel_name", "imo_number", "port_name", "category")).casefold():
@@ -282,7 +271,7 @@ def summary(escalation_id: int, db: Session = Depends(get_db), context=Depends(c
     from app.services.company_safety_oversight import progress
     company, _ = context
     e, source, call = escalation_for(db, company.id, escalation_id)
-    return dict(progress(db, e, source, call, detail=True), port_timezone=strict_port_timezone(db, port_id=call.port_id, port_name=call.port_name), request_end=call.ended_at or now()+timedelta(days=6), available_fields=sorted(CASE_FIELDS))
+    return dict(progress(db, e, source, call, detail=True), request_end=call.ended_at or now()+timedelta(days=6), available_fields=sorted(CASE_FIELDS))
 
 
 class OversightIn(BaseModel):
@@ -600,8 +589,6 @@ def scope_for(db, row, body):
         scope["reviews"] = {
             str(i): digest(review_signature(r)) for i, r in reviews.items()
         }
-    if row.source_kind == "CALL" and any(f.startswith("rides.") for f in body.fields):
-        scope["rides"] = reviewed_rides(db, row, scope)
     initial = permitted_data(db, row, scope)
     scope["approved_values"] = {
         k: v
@@ -652,39 +639,6 @@ def review_signature(review):
     )
 
 
-def reviewed_rides(db, row, scope):
-    start = datetime.fromisoformat(scope["event_start"])
-    end = datetime.fromisoformat(scope["event_end"])
-    call = selected_call(db, row.company_id, row.source_id)
-    query = booking_query(db, row.company_id, call, CabBooking.created_at).filter(
-        CabBooking.created_at >= start, CabBooking.created_at < end
-    )
-    if "rides" in scope:
-        query = query.filter(CabBooking.id.in_([int(i) for i in scope["rides"]]))
-    names = {
-        "rides.reference": "booking_id",
-        "rides.pickup": "pickup_address",
-        "rides.destination": "drop_address",
-        "rides.status": "status",
-        "rides.started_at": "trip_started_at",
-        "rides.completed_at": "trip_completed_at",
-    }
-    result = {}
-    for booking in query.order_by(CabBooking.id):
-        values = {}
-        for field in scope["fields"]:
-            if field not in names:
-                continue
-            value = getattr(booking, names[field])
-            if isinstance(value, datetime) and not (start <= aware(value) < end and covering_claim(
-                db, company_id=row.company_id, vessel_id=call.vessel_id, occurred_at=value
-            )):
-                value = None
-            values[field.split(".")[1]] = scalar(value)
-        result[str(booking.id)] = values
-    return result
-
-
 def permitted_data(db, row, scope):
     start = datetime.fromisoformat(scope["event_start"])
     end = datetime.fromisoformat(scope["event_end"])
@@ -692,23 +646,38 @@ def permitted_data(db, row, scope):
     data = {}
     if row.source_kind == "CALL":
         call = selected_call(db, row.company_id, row.source_id)
-        if any(f.startswith("rides.") for f in fields):
-            # PD-11 Option A: release only reviewed ride IDs with their reviewed values.
-            # Current tenure/call scope decides which of them are still visible.
-            approved = scope.get("rides", {})
-            current = reviewed_rides(db, row, scope) if approved else {}
-
-            def covered(name, value):
-                if name not in ("started_at", "completed_at") or value is None:
-                    return value
-                return value if covering_claim(
-                    db, company_id=row.company_id, vessel_id=call.vessel_id,
-                    occurred_at=datetime.fromisoformat(value),
-                ) else None
-
+        query = booking_query(db, row.company_id, call, CabBooking.created_at).filter(
+            CabBooking.created_at >= start, CabBooking.created_at < end
+        )
+        names = {
+            "rides.reference": "booking_id",
+            "rides.pickup": "pickup_address",
+            "rides.destination": "drop_address",
+            "rides.status": "status",
+            "rides.started_at": "trip_started_at",
+            "rides.completed_at": "trip_completed_at",
+        }
+        if fields.intersection(names):
             data["rides"] = [
-                {name: covered(name, value) for name, value in approved[key].items()}
-                for key in current
+                {
+                    key.split(".")[1]: (
+                        scalar(getattr(b, attr))
+                        if not isinstance(getattr(b, attr), datetime)
+                        or (
+                            start <= aware(getattr(b, attr)) < end
+                            and covering_claim(
+                                db,
+                                company_id=row.company_id,
+                                vessel_id=call.vessel_id,
+                                occurred_at=getattr(b, attr),
+                            )
+                        )
+                        else None
+                    )
+                    for key, attr in names.items()
+                    if key in fields
+                }
+                for b in query.order_by(CabBooking.id).all()
             ]
         if any(f.startswith("reviews.") for f in fields):
             data["reviews"] = []
@@ -965,28 +934,6 @@ def read(
             403, "Approved access is expired, revoked or not available."
         )
     data = permitted_data(db, row, row.approved_scope)
-    if row.source_kind == "CASE":
-        _, _, source_call = escalation_for(db, company.id, row.source_id)
-    else:
-        source_call = selected_call(db, company.id, row.source_id)
-    port_zone = strict_port_timezone(db, port_id=source_call.port_id, port_name=source_call.port_name)
-    generated = now().isoformat()
-    # Render before auditing so a download is recorded only when bytes exist.
-    try:
-        pdf = render(
-            "Approved case information",
-            company.legal_name,
-            [(k, v) for k, v in data.items()],
-            f"Generated {generated} · Request {row.id}",
-            port_timezone=port_zone,
-        ) if format == "pdf" else None
-    except Exception:
-        # F13-04: record the attempt that produced no file, never a download.
-        db.rollback()
-        audit(db, actor, company.id, row.id, "disclosure_download_failed",
-              {"fields": row.approved_scope["fields"]})
-        db.commit()
-        raise HTTPException(500, "The PDF could not be produced. Try again.") from None
     audit(
         db,
         actor,
@@ -996,9 +943,15 @@ def read(
         {"fields": row.approved_scope["fields"]},
     )
     db.commit()
+    generated = now().isoformat()
     if format == "pdf":
         return Response(
-            pdf,
+            render(
+                "Approved case information",
+                company.legal_name,
+                [(k, v) for k, v in data.items()],
+                f"Generated {generated} · Request {row.id}",
+            ),
             media_type="application/pdf",
             headers={
                 "Content-Disposition": f'attachment; filename="approved-information-{row.id}.pdf"',
@@ -1009,7 +962,6 @@ def read(
         jsonable_encoder(
             {
                 "request_id": row.id,
-                "port_timezone": port_zone,
                 "request": request_out(row, db),
                 "generated_at": generated,
                 "expires_at": row.access_expires_at,

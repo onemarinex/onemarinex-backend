@@ -2,94 +2,23 @@ from fastapi import Response
 from app.services.result_limits import capped_response
 from fastapi import APIRouter, Depends, HTTPException, status, Header
 from sqlalchemy.orm import Session
-from sqlalchemy import func, or_, text
+from sqlalchemy import or_
 from typing import List, Optional
 from datetime import datetime
 import logging
 import uuid
 from app.db.session import get_db
-from app.db.models.driver import Driver, RETIRED
-from app.db.models.cab_booking import CabBooking, BookingStatus
-from app.db.models.agency_transfer import AgencyTransfer
+from app.db.models.driver import Driver
 from app.db.models.aggregator_profile import AggregatorProfile
 from app.db.models.pricing_controls import PricingVehicleCategory
 from app.api.v1.routes_auth import get_current_user
 from app.api.v1.deps import get_current_driver
-from app.services.booking_service import CompleteRideIn
-from app.services.auth import get_password_hash, verify_password
-from app.services.auth_sessions import create_session, resolve_session, revoke_all_sessions, revoke_other_sessions, revoke_session, rotate_session
-from pydantic import BaseModel, Field
-import secrets
-from datetime import timedelta
-from app.api.v1.deps import get_provisional_driver
-from app.db.models.password_reset import PasswordReset
-from app.services.email import send_driver_setup_code
+from app.services.auth import decode_subject, get_password_hash, verify_password
+from pydantic import BaseModel
+import uuid
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-
-SETUP_CODE_TTL_HOURS = 24
-ENDED_BOOKING_STATUSES = [BookingStatus.COMPLETED, BookingStatus.CANCELLED, BookingStatus.PROVIDER_REJECTED]
-ENDED_TRANSFER_STATUSES = ["COMPLETED", "CANCELLED", "DECLINED"]
-
-
-def _issue_setup_code(db: Session, driver: Driver) -> bool:
-    """Replace any earlier code with a fresh single-use one and email it.
-    The code is stored hashed and never returned in a response."""
-    db.query(PasswordReset).filter(PasswordReset.driver_id == driver.id).delete()
-    code = f"{secrets.randbelow(1_000_000):06d}"
-    db.add(PasswordReset(
-        driver_id=driver.id,
-        token=get_password_hash(code),
-        expires_at=datetime.utcnow() + timedelta(hours=SETUP_CODE_TTL_HOURS),
-    ))
-    db.commit()
-    sent = send_driver_setup_code(to=driver.email, name=driver.name, code=code, hours=SETUP_CODE_TTL_HOURS)
-    if not sent:
-        # Nobody holds an undelivered code; with none outstanding the provider sees "email_failed".
-        db.query(PasswordReset).filter(PasswordReset.driver_id == driver.id).delete()
-        db.commit()
-    return sent
-
-
-def _active_provider(db: Session, current_user) -> AggregatorProfile:
-    """Provisioning and access resets are new work: only an Active provider may do them."""
-    aggregator = db.query(AggregatorProfile).filter(AggregatorProfile.user_id == current_user.id).first()
-    if not aggregator:
-        raise HTTPException(status_code=403, detail="Not an aggregator")
-    if (aggregator.status or "").strip().lower() != "active":
-        raise HTTPException(status_code=403, detail="Provider account is not active")
-    return aggregator
-
-
-def _claim_driver_email(db: Session, email: str, exclude_id: Optional[int] = None) -> str:
-    """Driver emails are sign-in names, so unique case-insensitively across all providers.
-    shortcut: enforced in code (existing rows may hold duplicates); a DB unique index is an owner decision."""
-    email = email.strip().lower()
-    if db.bind.dialect.name == "postgresql":
-        # Serialises concurrent claims of the same address until commit.
-        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:e))"), {"e": "driver-email:" + email})
-    query = db.query(Driver.id).filter(func.lower(Driver.email) == email)
-    if exclude_id is not None:
-        query = query.filter(Driver.id != exclude_id)
-    if query.first():
-        raise HTTPException(status_code=409, detail="A driver with this email already exists")
-    return email
-
-
-def _with_setup_status(db: Session, drivers: List[Driver]) -> List[Driver]:
-    """Provider-visible onboarding state; None once the driver has their own password."""
-    pending = [d.id for d in drivers if d.is_temp_password == 1 and d.status != RETIRED]
-    codes = {r.driver_id: r.expires_at for r in db.query(PasswordReset).filter(PasswordReset.driver_id.in_(pending))} if pending else {}
-    now = datetime.utcnow()
-    for d in drivers:
-        if d.id not in pending:
-            d.setup_status = None
-        elif d.id in codes:
-            d.setup_status = "code_sent" if codes[d.id] >= now else "code_expired"
-        else:
-            d.setup_status = "email_failed" if d.hashed_password is None else "temporary_password"
-    return drivers
 
 class DriverBase(BaseModel):
     name: str
@@ -102,8 +31,7 @@ class DriverBase(BaseModel):
     profile_image: Optional[str] = None
 
 class DriverCreate(DriverBase):
-    # No password: the driver chooses one with an emailed single-use code (F09-04 / PD-02).
-    email: str = Field(..., min_length=3, pattern=r"^[^@\s]+@[^@\s]+$")
+    password: str
 
 class DriverResponse(DriverBase):
     id: int
@@ -112,9 +40,7 @@ class DriverResponse(DriverBase):
     rating: float
     total_rides: int = 0
     today_rides: int = 0
-    today_rides_timezone: Optional[str] = None
     is_reset_requested: int = 0
-    setup_status: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -128,22 +54,22 @@ async def get_drivers(
     if not aggregator:
         raise HTTPException(status_code=403, detail="Not an aggregator")
     
-    return _with_setup_status(db, db.query(Driver).filter(Driver.aggregator_id == aggregator.id).all())
+    return db.query(Driver).filter(Driver.aggregator_id == aggregator.id).all()
 
-class DriverCreated(DriverResponse):
-    email_sent: bool
-
-
-@router.post("/", response_model=DriverCreated)
+@router.post("/", response_model=DriverResponse)
 async def create_driver(
     driver_in: DriverCreate,
     db: Session = Depends(get_db),
     current_user = Depends(get_current_user)
 ):
-    aggregator = _active_provider(db, current_user)
-
+    aggregator = db.query(AggregatorProfile).filter(AggregatorProfile.user_id == current_user.id).first()
+    if not aggregator:
+        raise HTTPException(status_code=403, detail="Not an aggregator")
+    
+    from app.services.auth import get_password_hash
+    
     driver_data = driver_in.model_dump()
-    driver_data["email"] = _claim_driver_email(db, driver_data["email"])
+    password = driver_data.pop('password')
 
     if driver_data.get("vehicle_type"):
         vehicle_category = (
@@ -166,20 +92,19 @@ async def create_driver(
     
     driver = Driver(
         **driver_data,
-        hashed_password=None,  # no usable password until the driver enrolls
+        hashed_password=get_password_hash(password),
         aggregator_id=aggregator.id,
         is_temp_password=1
     )
-
+    
     # Generate HPID if not provided
     if not driver.hpid:
         driver.hpid = f"HPID-D-{uuid.uuid4().hex[:6].upper()}"
-
+        
     db.add(driver)
-    db.flush()
-    email_sent = _issue_setup_code(db, driver)
-    _with_setup_status(db, [driver])
-    return DriverCreated(**DriverResponse.model_validate(driver).model_dump(), email_sent=email_sent)
+    db.commit()
+    db.refresh(driver)
+    return driver
 
 class DriverLoginIn(BaseModel):
     email: str
@@ -187,17 +112,25 @@ class DriverLoginIn(BaseModel):
 
 @router.post("/login")
 async def driver_login(body: DriverLoginIn, db: Session = Depends(get_db)):
+    from app.services.auth import verify_password, create_access_token, create_refresh_token
+    from datetime import timedelta
+    from app.core.config import settings
+
     from app.api.v1.routes_auth import _check_credential
 
-    driver = db.query(Driver).filter(Driver.email == body.email).with_for_update().first()
+    driver = db.query(Driver).filter(Driver.email == body.email).first()
     if not _check_credential(db, driver, body.password,
                              driver.hashed_password if driver else ""):
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    if driver.status == RETIRED:
-        raise HTTPException(status_code=403, detail="Driver account retired")
 
-    token, refresh_token = create_session(db, driver, "driver")
-    db.commit()
+    token = create_access_token(
+        subject=driver.email,
+        expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+    )
+    refresh_token = create_refresh_token(
+        subject=driver.email,
+        expires_delta=timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES),
+    )
     return {
         "access_token": token,
         "refresh_token": refresh_token,
@@ -211,28 +144,28 @@ async def driver_login(body: DriverLoginIn, db: Session = Depends(get_db)):
 class DriverRefreshIn(BaseModel):
     refresh_token: str
 
-
-class DriverLogoutIn(BaseModel):
-    refresh_token: Optional[str] = None
-
-
-@router.post("/logout", status_code=204)
-async def driver_logout(body: DriverLogoutIn, db: Session = Depends(get_db), authorization: Optional[str] = Header(None)):
-    resolved = resolve_session(db, body.refresh_token, "driver", "refresh", lock=True, allow_rotated_refresh=True) if body.refresh_token else None
-    if not resolved and authorization and authorization.lower().startswith("bearer "):
-        resolved = resolve_session(db, authorization.split(" ", 1)[1].strip(), "driver", lock=True)
-    if resolved:
-        revoke_session(resolved[1])
-        db.commit()
-    return Response(status_code=204)
-
 @router.post("/refresh")
 async def driver_refresh(body: DriverRefreshIn, db: Session = Depends(get_db)):
-    result = rotate_session(db, body.refresh_token, "driver")
-    if not result:
+    from app.services.auth import verify_refresh_token, create_access_token, create_refresh_token
+    from datetime import timedelta
+    from app.core.config import settings
+
+    email = verify_refresh_token(body.refresh_token)
+    if not email:
         raise HTTPException(status_code=401, detail="Invalid refresh token")
-    driver, (access_token, refresh_token) = result
-    db.commit()
+
+    driver = db.query(Driver).filter(Driver.email == email).first()
+    if not driver:
+        raise HTTPException(status_code=401, detail="Driver not found")
+
+    access_token = create_access_token(
+        subject=driver.email,
+        expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
+    )
+    refresh_token = create_refresh_token(
+        subject=driver.email,
+        expires_delta=timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES),
+    )
 
     return {
         "access_token": access_token,
@@ -249,21 +182,13 @@ class UpdatePasswordIn(BaseModel):
 async def update_password(
     body: UpdatePasswordIn,
     db: Session = Depends(get_db),
-    # The one route a provisional driver may call: choosing an own password is enrollment.
-    current_driver: Driver = Depends(get_provisional_driver),
-    authorization: Optional[str] = Header(None),
+    current_driver: Driver = Depends(get_current_driver)
 ):
-    current_driver = db.query(Driver).filter(Driver.id == current_driver.id).populate_existing().with_for_update().first()
-    if current_driver is None:
-        raise HTTPException(status_code=401, detail="Invalid session")
-    if not current_driver.hashed_password or not verify_password(body.old_password, current_driver.hashed_password):
+    if not verify_password(body.old_password, current_driver.hashed_password):
         raise HTTPException(status_code=400, detail="Incorrect old password")
-    if len(body.new_password) < 8 or body.new_password == body.old_password:
-        raise HTTPException(status_code=400, detail="Choose a new password of at least 8 characters")
-
+        
     current_driver.hashed_password = get_password_hash(body.new_password)
     current_driver.is_temp_password = 0
-    revoke_other_sessions(db, current_driver.id, "driver", authorization)
     db.commit()
     return {"message": "Password updated successfully"}
 
@@ -282,56 +207,50 @@ async def get_driver_profile(current_driver: Driver = Depends(get_current_driver
 async def update_driver_profile(
     body: ProfileUpdateIn,
     db: Session = Depends(get_db),
-    current_driver: Driver = Depends(get_current_driver),
-    authorization: Optional[str] = Header(None),
+    current_driver: Driver = Depends(get_current_driver)
 ):
-    current_driver = db.query(Driver).filter(Driver.id == current_driver.id).populate_existing().with_for_update().first()
-    if current_driver is None:
-        raise HTTPException(status_code=401, detail="Invalid session")
-    new_email = _claim_driver_email(db, body.email, exclude_id=current_driver.id) if body.email else None
-    email_changes = bool(new_email and new_email != (current_driver.email or "").lower())
+    if body.name:
+        current_driver.name = body.name
+    if body.email:
+        # Check if email is already taken by another driver
+        existing = db.query(Driver).filter(Driver.email == body.email, Driver.id != current_driver.id).first()
+        if existing:
+            raise HTTPException(status_code=400, detail="Email already taken")
+        current_driver.email = body.email
+    if body.phone:
+        current_driver.phone = body.phone
+        
     if body.new_password:
         if not body.old_password:
             raise HTTPException(status_code=400, detail="Old password required to set new password")
-        if not current_driver.hashed_password or not verify_password(body.old_password, current_driver.hashed_password):
+        if not verify_password(body.old_password, current_driver.hashed_password):
             raise HTTPException(status_code=400, detail="Incorrect old password")
-        if len(body.new_password) < 8:
-            raise HTTPException(status_code=400, detail="Choose a new password of at least 8 characters")
         current_driver.hashed_password = get_password_hash(body.new_password)
         current_driver.is_temp_password = 0
-    # A sign-in name change ends every session; a password change ends all but this one.
-    if email_changes:
-        revoke_all_sessions(db, current_driver.id, "driver")
-    elif body.new_password:
-        revoke_other_sessions(db, current_driver.id, "driver", authorization)
-    if body.name:
-        current_driver.name = body.name
-    if new_email:
-        current_driver.email = new_email
-    if body.phone:
-        current_driver.phone = body.phone
 
     db.commit()
     db.refresh(current_driver)
     return current_driver
 
-def _driver_ride(ride):
-    result = {field: getattr(ride, field) for field in (
-        "id", "booking_id", "pickup_address", "pickup_lat", "pickup_lng",
-        "drop_address", "drop_lat", "drop_lng", "vehicle_name", "estimated_price",
-        "num_passengers", "agent_number", "port", "status", "scheduled_time",
-        "arrived_at", "created_at", "trip_started_at", "trip_completed_at", "final_return_at",
-    )}
-    result["crew"] = {"full_name": ride.crew.full_name} if ride.crew else None
-    return result
-
-
 @router.get("/assigned-rides")
 async def get_assigned_rides(
     db: Session = Depends(get_db),
-    driver: Driver = Depends(get_current_driver),
+    # For now, we'll use a hack or implement a proper get_current_driver
+    authorization: Optional[str] = Header(None)
 ):
+    from app.services.auth import decode_subject
     from app.db.models.cab_booking import CabBooking
+    
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing token")
+    
+    token = authorization.split(" ")[1]
+    email = decode_subject(token)
+    
+    driver = db.query(Driver).filter(Driver.email == email).first()
+    if not driver:
+        raise HTTPException(status_code=401, detail="Invalid driver token")
+        
     from sqlalchemy.orm import joinedload
     from app.db.models.cab_booking import BookingStatus
     rides = db.query(CabBooking).options(joinedload(CabBooking.crew)).filter(
@@ -346,21 +265,32 @@ async def get_assigned_rides(
         ])
     ).all()
     
-    return [_driver_ride(ride) for ride in rides]
+    return rides
 
 @router.get("/rides")
 async def get_driver_rides(
     response: Response,
     limit: Optional[int] = None,
     db: Session = Depends(get_db),
-    driver: Driver = Depends(get_current_driver),
+    authorization: Optional[str] = Header(None)
 ):
+    from app.services.auth import decode_subject
     from app.db.models.cab_booking import CabBooking
     from sqlalchemy.orm import joinedload
-
+    
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing token")
+    
+    token = authorization.split(" ")[1]
+    email = decode_subject(token)
+    
+    driver = db.query(Driver).filter(Driver.email == email).first()
+    if not driver:
+        raise HTTPException(status_code=401, detail="Invalid driver token")
+        
     # Every ride this driver has ever done, newest first. Ordered already, so
     # a ceiling loses the oldest -- the right end to lose.
-    rides = capped_response(
+    return capped_response(
         response,
         db.query(CabBooking).options(joinedload(CabBooking.crew)).filter(
             or_(CabBooking.driver_id == driver.id,
@@ -368,7 +298,6 @@ async def get_driver_rides(
         ).order_by(CabBooking.created_at.desc(), CabBooking.id.desc()),
         limit=limit,
     )
-    return [_driver_ride(ride) for ride in rides]
 
 @router.post("/rides/{ride_id}/accept")
 async def accept_ride(
@@ -389,6 +318,7 @@ async def accept_ride(
     updated = driver_accept_booking(db, ride, current_driver)
     return {
         "message": "Ride accepted",
+        "otp": ride.crew.ride_otp if ride.crew else ride.otp or "1234",
         "booking": serialize_booking(updated),
     }
 
@@ -396,28 +326,32 @@ async def accept_ride(
 async def driver_arrived(
     ride_id: int,
     db: Session = Depends(get_db),
-    driver: Driver = Depends(get_current_driver),
+    authorization: Optional[str] = Header(None)
 ):
-    from app.db.models.cab_booking import BookingStatus, CabBooking
-
-    # F07-05: locked so a crew cancellation and this arrival cannot both win.
-    ride = (db.query(CabBooking).filter(CabBooking.id == ride_id, CabBooking.driver_id == driver.id)
-            .with_for_update().populate_existing().first())
+    from app.db.models.cab_booking import CabBooking
+    from app.services.auth import decode_subject
+    
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing token")
+    
+    token = authorization.split(" ")[1]
+    email = decode_subject(token)
+    driver = db.query(Driver).filter(Driver.email == email).first()
+    
+    ride = db.query(CabBooking).filter(CabBooking.id == ride_id, CabBooking.driver_id == driver.id).first()
     if not ride:
         raise HTTPException(status_code=404, detail="Ride not found")
-    # F09-06: arrival may only follow assignment; it must never rewrite a started or terminal trip.
-    if ride.status == BookingStatus.ARRIVED:
-        return {"message": "Arrival recorded"}
-    if ride.status not in {BookingStatus.DRIVER_ASSIGNED, BookingStatus.DRIVER_ACCEPTED}:
-        raise HTTPException(status_code=400, detail="Arrival cannot be recorded in current status")
-
+        
     ride.arrived_at = datetime.utcnow()
     ride.status = BookingStatus.ARRIVED
-    # F11-03: durable intent commits with the arrival; sent after commit.
-    from app.services.booking_notices import add_notice, deliver
-    add_notice(db, ride.id, "driver_arrived", "crew", ride.crew_id, "crew_driver_arrival", [ride.booking_id])
     db.commit()
-    deliver(db, booking_id=ride.id)
+
+    try:
+        from app.services.whatsapp import notify_driver_arrival
+        crew_user = ride.crew.user if ride.crew else None
+        notify_driver_arrival(crew_user.mobile_number if crew_user else None, ride.booking_id)
+    except Exception:
+        logger.exception("WhatsApp driver_arrival notify failed for ride %s", ride.booking_id)
 
     return {"message": "Arrival recorded"}
 
@@ -434,22 +368,42 @@ async def start_ride(
     from app.db.models.cab_booking import CabBooking
     from app.services.booking_service import serialize_booking, start_trip
 
+    from datetime import datetime, timezone
+
+    from app.services import attempt_limits
+
+    # Locked for the duration, so parallel guesses cannot each read a stale
+    # counter and slip past the threshold together.
     ride = db.query(CabBooking).filter(
         CabBooking.id == ride_id,
         or_(CabBooking.driver_id == current_driver.id, CabBooking.assigned_driver_id == current_driver.id),
-    ).first()
+    ).with_for_update().first()
     if not ride:
         raise HTTPException(status_code=404, detail="Ride not found")
 
-    # OTP check, attempt limits and the row lock live in start_trip so every
-    # start path (this one and /bookings/{id}/start-trip) shares them.
-    updated = start_trip(db, ride, current_driver, body.otp)
+    # This route compared the OTP and returned 400 with no counter and no
+    # cooldown, while the magic-link route next to it had both. The code is
+    # four digits and CrewProfile.ride_otp never rotates, so unlimited guesses
+    # here yielded that crew member's OTP for every trip they ever take.
+    now = datetime.now(timezone.utc)
+    attempt_limits.assert_attempt_allowed(ride, now=now)
+
+    crew_otp = ride.crew.ride_otp if ride.crew else None
+    booking_otp = ride.otp
+    if crew_otp != body.otp and booking_otp != body.otp:
+        locked = attempt_limits.record_failure(ride, now=now)
+        db.commit()
+        if locked:
+            raise attempt_limits.locked_out_error()
+        raise HTTPException(status_code=400, detail="Invalid OTP")
+
+    attempt_limits.record_success(ride)
+    updated = start_trip(db, ride, current_driver)
     return {"message": "Ride started", "booking": serialize_booking(updated)}
 
 @router.post("/rides/{ride_id}/complete")
 async def complete_ride(
     ride_id: int,
-    body: CompleteRideIn = CompleteRideIn(),
     db: Session = Depends(get_db),
     current_driver: Driver = Depends(get_current_driver)
 ):
@@ -463,7 +417,7 @@ async def complete_ride(
     if not ride:
         raise HTTPException(status_code=404, detail="Ride not found")
 
-    updated = complete_trip(db, ride, current_driver, **body.model_dump())
+    updated = complete_trip(db, ride, current_driver)
     return {"message": "Ride completed", "booking": serialize_booking(updated)}
 
 @router.get("/{driver_id}", response_model=DriverResponse)
@@ -485,21 +439,15 @@ async def get_driver_details(
     from app.db.models.cab_booking import CabBooking
     
     total_rides = db.query(CabBooking).filter(CabBooking.driver_id == driver.id).count()
-    # TZ-08: "today" is the operating port's calendar day; an unverified port
-    # counts in UTC and says so rather than guessing a zone.
-    from app.services.port_time import port_day_bounds, strict_port_timezone
-    zone = strict_port_timezone(db, port_id=aggregator.operating_port_id) or "UTC"
-    today_start, today_end, _ = port_day_bounds(None, zone)
+    today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
     today_rides = db.query(CabBooking).filter(
         CabBooking.driver_id == driver.id,
-        CabBooking.created_at >= today_start,
-        CabBooking.created_at < today_end,
+        CabBooking.created_at >= today_start
     ).count()
     
     driver.total_rides = total_rides
     driver.today_rides = today_rides
-    driver.today_rides_timezone = zone
-    _with_setup_status(db, [driver])
+    
     return driver
 
 @router.delete("/{driver_id}")
@@ -512,111 +460,55 @@ async def delete_driver(
     if not aggregator:
         raise HTTPException(status_code=403, detail="Not an aggregator")
     
-    # Locked so a concurrent assignment (which locks the same row) cannot slip in.
-    driver = db.query(Driver).filter(Driver.id == driver_id, Driver.aggregator_id == aggregator.id).with_for_update().first()
+    driver = db.query(Driver).filter(Driver.id == driver_id, Driver.aggregator_id == aggregator.id).first()
     if not driver:
         raise HTTPException(status_code=404, detail="Driver not found")
-    if driver.status == RETIRED:
-        return {"message": "Driver already retired", "id": driver.id, "status": driver.status}
-
-    # PD-09 / F08-09: no mid-trip retirement; the driver must finish (or be reassigned off) current work first.
-    active_bookings = db.query(CabBooking.id).filter(
-        or_(CabBooking.assigned_driver_id == driver.id, CabBooking.driver_id == driver.id),
-        CabBooking.status.notin_(ENDED_BOOKING_STATUSES),
-    ).count()
-    active_transfers = db.query(AgencyTransfer.id).filter(
-        AgencyTransfer.driver_id == driver.id,
-        AgencyTransfer.status.notin_(ENDED_TRANSFER_STATUSES),
-    ).count()
-    if active_bookings or active_transfers:
-        raise HTTPException(
-            status_code=409,
-            detail="Driver has a trip in progress or assigned. Complete or reassign it before retiring the driver.",
-        )
-
-    # Soft retirement: row, ID, trips and ratings stay; access and new work stop.
-    driver.status = RETIRED
-    revoke_all_sessions(db, driver.id, "driver")
-    db.query(PasswordReset).filter(PasswordReset.driver_id == driver.id).delete()
+    
+    db.delete(driver)
     db.commit()
-    return {"message": "Driver retired", "id": driver.id, "status": driver.status}
+    return {"message": "Driver deleted"}
 
 class ResetRequestIn(BaseModel):
     email: str
 
-RESET_REQUEST_MESSAGE = "If that email belongs to a driver, the request has been sent to their transport provider."
-
-
 @router.post("/request-reset")
 async def request_password_reset(body: ResetRequestIn, db: Session = Depends(get_db)):
-    # Same answer for known and unknown emails, so this cannot probe membership.
-    driver = db.query(Driver).filter(func.lower(Driver.email) == body.email.strip().lower()).first()
-    if driver:
-        driver.is_reset_requested = 1
-        db.commit()
-    return {"message": RESET_REQUEST_MESSAGE}
-
-
-class SetupPasswordIn(BaseModel):
-    email: str
-    code: str
-    new_password: str = Field(..., min_length=8)
-
-
-@router.post("/setup-password")
-async def setup_driver_password(body: SetupPasswordIn, db: Session = Depends(get_db)):
-    """Redeem the single-use setup/reset code a provider issued."""
-    from app.api.v1.routes_auth import _check_credential
-
-    generic_error = HTTPException(status_code=400, detail="Invalid or expired setup code")
-    # Existing rows may share an email; only a driver holding a code can redeem one.
-    driver = (
-        db.query(Driver).filter(func.lower(Driver.email) == body.email.strip().lower(),
-                                Driver.id.in_(db.query(PasswordReset.driver_id)))
-        .order_by(Driver.id.desc()).with_for_update().first()
-    )
-    reset = (
-        db.query(PasswordReset).filter(PasswordReset.driver_id == driver.id)
-        .order_by(PasswordReset.id.desc()).with_for_update().first()
-    ) if driver else None
-    if not reset or reset.expires_at < datetime.utcnow():
-        raise generic_error
-    # Shared attempt counters: wrong codes lock out like wrong passwords.
-    if not _check_credential(db, driver, body.code, reset.token):
-        raise generic_error
-
-    driver.hashed_password = get_password_hash(body.new_password)
-    driver.is_temp_password = 0
-    driver.is_reset_requested = 0
-    revoke_all_sessions(db, driver.id, "driver")
-    db.query(PasswordReset).filter(PasswordReset.driver_id == driver.id).delete()
+    driver = db.query(Driver).filter(Driver.email == body.email).first()
+    if not driver:
+        # For security, we might not want to disclose if email exists, 
+        # but the user asks to "keep a forgout password option near login" 
+        # and "this request should go to the aggregator".
+        raise HTTPException(status_code=404, detail="Driver with this email not found")
+    
+    driver.is_reset_requested = 1
     db.commit()
-    return {"message": "Password set. You can now sign in."}
+    return {"message": "Reset request sent to your aggregator"}
 
+class ResetPasswordIn(BaseModel):
+    new_password: Optional[str] = None
 
 @router.post("/{driver_id}/reset-password")
 async def reset_driver_password(
     driver_id: int,
+    body: Optional[ResetPasswordIn] = None,
     db: Session = Depends(get_db),
     current_user = Depends(get_current_user)
 ):
-    aggregator = _active_provider(db, current_user)
-
-    driver = db.query(Driver).filter(Driver.id == driver_id, Driver.aggregator_id == aggregator.id).with_for_update().first()
+    aggregator = db.query(AggregatorProfile).filter(AggregatorProfile.user_id == current_user.id).first()
+    if not aggregator:
+        raise HTTPException(status_code=403, detail="Not an aggregator")
+    
+    driver = db.query(Driver).filter(Driver.id == driver_id, Driver.aggregator_id == aggregator.id).first()
     if not driver:
         raise HTTPException(status_code=404, detail="Driver not found")
-    if driver.status == RETIRED:
-        raise HTTPException(status_code=409, detail="Driver is retired")
-
-    if not driver.email:
-        raise HTTPException(status_code=400, detail="Add the driver's email before resetting access")
-
-    # Any provider-chosen value in the body is ignored; the old password and every session stop working.
-    driver.hashed_password = None
-    revoke_all_sessions(db, driver.id, "driver")
+    
+    from app.services.auth import get_password_hash
+    
+    reset_password = body.new_password if body and body.new_password else "driver123"
+    driver.hashed_password = get_password_hash(reset_password)
     driver.is_temp_password = 1
     driver.is_reset_requested = 0
-
-    email_sent = _issue_setup_code(db, driver)
-    message = "A one-time setup code was emailed to the driver." if email_sent else "Access reset, but the setup email could not be sent. Try again shortly."
-    return {"message": message, "email_sent": email_sent}
+    db.commit()
+    
+    msg = f"Password updated to '{reset_password}'" if body and body.new_password else f"Password reset to '{reset_password}'"
+    return {"message": msg, "temp_password": reset_password}

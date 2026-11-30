@@ -18,7 +18,7 @@ from sqlalchemy import String, cast, func, literal, or_, select, union_all
 from typing import Any, Dict, List, Literal, Optional
 
 from app.services.result_limits import capped_response
-from datetime import datetime, timezone
+from datetime import datetime
 from pydantic import BaseModel, Field, field_validator
 import logging
 import re
@@ -31,7 +31,6 @@ from app.db.models.pub import Pub
 from app.db.models.vendors import Vendors
 from app.db.models.sightseeing import Sightseeing
 from app.db.models.crew_profile import CrewProfile
-from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.cab_booking import CabBooking, BookingStatus
 from app.db.models.driver import Driver
 from app.db.models.port import Port
@@ -784,6 +783,7 @@ def track_cab_bookings(
         CabBooking.started_at,
         CabBooking.trip_completed_at,
         CabBooking.completed_at,
+        CabBooking.otp,
         CabBooking.helpline_number,
         CabBooking.agent_number,
         CabBooking.scheduled_time,
@@ -791,8 +791,7 @@ def track_cab_bookings(
         CabBooking.updated_at,
         CrewProfile.id.label("crew_id"),
         CrewProfile.full_name.label("crew_name"),
-        # HP-02: the booking's opaque assignment reference, not the legacy alias.
-        CrewAssignment.public_ref.label("crew_hpid"),
+        CrewProfile.hpid.label("crew_hpid"),
         CrewProfile.vessel.label("crew_vessel"),
         # The crew's contact number lives on the linked user row.
         User.mobile_number.label("crew_mobile_number"),
@@ -803,9 +802,6 @@ def track_cab_bookings(
         Driver.vehicle_number.label("assigned_driver_vehicle_number"),
     )
     query = query.outerjoin(CrewProfile, CabBooking.crew_id == CrewProfile.id)
-    query = query.outerjoin(
-        CrewAssignment, CabBooking.crew_assignment_id == CrewAssignment.id
-    )
     query = query.outerjoin(User, CrewProfile.user_id == User.id)
     query = query.outerjoin(
         AggregatorProfile,
@@ -841,9 +837,6 @@ def track_cab_bookings(
         collection="routes_superadmin.track_cab_bookings.0",
         label="Cab bookings",
     )
-    from app.services.port_time import strict_port_timezone
-    # TZ-01: one lookup per distinct port, not per row.
-    port_clocks = {name: strict_port_timezone(db, port_name=name) for name in {b.port for b in bookings if b.port}}
     response: List[Dict[str, Any]] = []
     for booking in bookings:
         status_value = (booking.status or "").lower() if booking.status else None
@@ -855,7 +848,6 @@ def track_cab_bookings(
                 "ride_type": ride_type_value,
                 "ride_type_label": ride_type_labels.get(ride_type_value),
                 "port": booking.port,
-                "port_timezone": port_clocks.get(booking.port),
                 "crew": {
                     "id": booking.crew_id,
                     "name": booking.crew_name,
@@ -885,6 +877,7 @@ def track_cab_bookings(
                 "driver_accepted_at": booking.driver_accepted_at,
                 "trip_started_at": booking.trip_started_at or booking.started_at,
                 "trip_completed_at": booking.trip_completed_at or booking.completed_at,
+                "otp": booking.otp,
                 "helpline_number": booking.helpline_number or booking.agent_number,
                 "scheduled_time": booking.scheduled_time,
                 "created_at": booking.created_at,
@@ -910,18 +903,15 @@ def track_magic_links(
             DriverMagicLink.updated_at,
             CabBooking.id.label("cab_booking_id"),
             CabBooking.booking_id,
-            CabBooking.port.label("booking_port"),
             CabBooking.aggregator_name,
             CabBooking.driver_name,
             CabBooking.pickup_address,
             CabBooking.drop_address,
             CrewProfile.full_name.label("crew_name"),
-            # HP-02: opaque assignment reference, not the legacy alias.
-            CrewAssignment.public_ref.label("crew_hpid"),
+            CrewProfile.hpid.label("crew_hpid"),
         )
         .join(CabBooking, DriverMagicLink.booking_id == CabBooking.id)
         .outerjoin(CrewProfile, CabBooking.crew_id == CrewProfile.id)
-        .outerjoin(CrewAssignment, CabBooking.crew_assignment_id == CrewAssignment.id)
         .outerjoin(Driver, CabBooking.assigned_driver_id == Driver.id)
         .outerjoin(
             AggregatorProfile,
@@ -983,8 +973,6 @@ def track_magic_links(
             if event.magic_link_id not in latest_event_by_link:
                 latest_event_by_link[event.magic_link_id] = event
 
-    from app.services.port_time import strict_port_timezone
-    port_clocks = {name: strict_port_timezone(db, port_name=name) for name in {r.booking_port for r in link_rows if r.booking_port}}
     response: List[Dict[str, Any]] = []
     for row in link_rows:
         itinerary = row.itinerary_stops or []
@@ -995,7 +983,6 @@ def track_magic_links(
                 "token": row.token,
                 "magic_path": f"/magic-link/{row.token}",
                 "booking_id": row.booking_id,
-                "port_timezone": port_clocks.get(row.booking_port),
                 "aggregator_name": row.aggregator_name,
                 "driver_name": row.driver_name,
                 "crew_name": row.crew_name,
@@ -1509,7 +1496,6 @@ def list_agents_superadmin(
         prof = db.query(AgentProfile).filter(AgentProfile.user_id == u.id).first()
         out.append({
             "id": u.id,
-            "agency_id": prof.id if prof else None,  # agent profile id (call agency correction)
             "name": u.name or u.email,
             "email": u.email,
             "mobile_number": u.mobile_number,
@@ -1665,7 +1651,6 @@ def create_agent_superadmin(
     }
 
 class SuperAdminVesselCreate(BaseModel):
-    expected_revision: Optional[datetime] = None
     name: str
     imo_number: str
     vessel_type: str
@@ -1689,7 +1674,7 @@ def list_all_vessels_superadmin(
     response: Response = None,
     search: str = "",
     vessel_type: Optional[str] = None,
-    lifecycle: Optional[Literal["Active", "Scheduled", "Departing", "History"]] = None,
+    lifecycle: Optional[Literal["Active", "Departing", "History"]] = None,
 ):
     verify_superadmin(current_user)
     from app.services.superadmin_vessel_search import display_status_expression, searchable_agency_expression
@@ -1712,80 +1697,13 @@ def list_all_vessels_superadmin(
         collection="routes_superadmin.list_all_vessels_superadmin.0",
         label="All vessels superadmin",
     )
-    from app.db.models.vessel_call import VesselCallActual
-    latest = {v.id: max(v.calls, key=lambda c: c.id, default=None) for v in vessels}
-    confirmed = [c.id for c in latest.values() if c and c.status in {"ARRIVED", "SAILED"}]
-    recorded = {}
-    if confirmed:
-        for event in db.query(VesselCallActual).filter(VesselCallActual.call_id.in_(confirmed)):
-            fields = recorded.setdefault(event.call_id, {})
-            if event.event == "ATA":
-                fields.update(actual_arrival=event.occurred_at, arrival_timezone=event.port_timezone)
-            elif event.event == "ATD":
-                fields.update(actual_departure=event.occurred_at, departure_timezone=event.port_timezone)
     output = []
     for vessel in vessels:
         serialized = vessel_out(vessel)
-        call = latest[vessel.id]
-        if call is not None and call.id in recorded:
-            serialized = serialized.model_copy(update=recorded[call.id])
-        # vessel_out already carries the call's own zone (snapshot first, TZ-07).
         if not serialized.agency_name:
             serialized = serialized.model_copy(update={"agency_name": "Other"})
         output.append(serialized)
     return output
-
-class CallActualIn(BaseModel):
-    event: Literal["ATA", "ATD"]
-    occurred_at: datetime
-    evidence_reference: str = Field(min_length=1, max_length=255)
-    expected_revision: int = Field(ge=0, le=2)
-
-
-@router.post("/vessel-calls/{call_id}/actuals")
-def record_call_actual(call_id: int, body: CallActualIn, db: Session = Depends(get_db),
-                       current_user: User = Depends(get_current_user)):
-    from app.db.models.vessel_call import VesselCall, VesselCallActual
-    from app.services.vessel_lifecycle import _aware_utc
-
-    verify_superadmin(current_user)
-    if body.occurred_at.utcoffset() is None or not body.evidence_reference.strip():
-        raise HTTPException(422, "Provide a time with its UTC offset and an evidence reference.")
-    occurred_at = body.occurred_at.astimezone(timezone.utc)
-    if occurred_at > datetime.now(timezone.utc):
-        raise HTTPException(422, "Actual events cannot be in the future.")
-    # Lock the master before its call, in the same order as return admission.
-    vessel_id = db.query(VesselCall.vessel_id).filter_by(id=call_id).scalar()
-    if vessel_id is None:
-        raise HTTPException(404, "Vessel call not found.")
-    vessel = db.query(Vessel).filter_by(id=vessel_id).with_for_update().populate_existing().one()
-    call = db.query(VesselCall).filter_by(id=call_id, vessel_id=vessel_id).with_for_update().populate_existing().one()
-    actuals = {entry.event: entry for entry in db.query(VesselCallActual).filter_by(call_id=call_id)}
-    if body.expected_revision != len(actuals) or call.ended_at is not None or vessel.status == "Archived":
-        raise HTTPException(409, "The call has changed. Reload its current state.")
-    if body.event == "ATA":
-        if actuals or call.status not in {"SCHEDULED", "ACTIVE", "IN_PORT", "DEPARTING"}:
-            raise HTTPException(409, "Arrival cannot be recorded for this call.")
-        previous = db.query(func.max(VesselCall.ended_at)).filter(
-            VesselCall.vessel_id == vessel_id, VesselCall.id != call_id,
-        ).scalar()
-        if previous and occurred_at < _aware_utc(previous):
-            raise HTTPException(422, "Arrival precedes the end of an earlier call.")
-        call.status, call.started_at, vessel.status = "ARRIVED", occurred_at, "Active"
-    else:
-        arrival = actuals.get("ATA")
-        if arrival is None or "ATD" in actuals:
-            raise HTTPException(409, "Record arrival before departure.")
-        if occurred_at < _aware_utc(arrival.occurred_at):
-            raise HTTPException(422, "Departure precedes arrival.")
-        call.status, call.ended_at, vessel.status = "SAILED", occurred_at, "Departed"
-    from app.services.port_time import call_port_timezone
-    zone = call_port_timezone(db, call)
-    db.add(VesselCallActual(port_timezone=zone, call_id=call.id, event=body.event, occurred_at=occurred_at,
-                            actor_id=current_user.id, evidence_reference=body.evidence_reference.strip()))
-    db.commit()
-    return {"call_id": call_id, "revision": len(actuals) + 1, "event": body.event, "occurred_at": occurred_at}
-
 
 def _agency_key(name) -> str:
     """Agency names compared the way a person reads them."""
@@ -1861,9 +1779,8 @@ def create_vessel_superadmin(
     # rejected the insert and the handler below reported "Vessel IMO possibly
     # already exists" — which named no vessel, offered no next step, and left
     # the superadmin unable to record the new call at all.
-    from app.api.v1.routes_vessels import _canonical_master_imo, _start_return_call, _vessel_by_imo
+    from app.api.v1.routes_vessels import _start_return_call, _vessel_by_imo
 
-    body.imo_number = _canonical_master_imo(body.imo_number)
     returning = _vessel_by_imo(db, body.imo_number)
     if returning is not None:
         return _start_return_call(
@@ -1888,8 +1805,10 @@ def create_vessel_superadmin(
     try:
         db.flush()
         from app.services.historical_context import active_vessel_call
+        from app.services.vessel_lifecycle import synchronize_vessel_lifecycle
 
-        active_vessel_call(db, vessel, scheduled=True)
+        active_vessel_call(db, vessel)
+        synchronize_vessel_lifecycle(db, [vessel])
         db.commit()
         db.refresh(vessel)
     except Exception as e:
@@ -1909,16 +1828,12 @@ def update_vessel_superadmin(
     current_user: User = Depends(get_current_user)
 ):
     verify_superadmin(current_user)
-    vessel = db.query(Vessel).filter(Vessel.id == vessel_id).with_for_update().populate_existing().first()
+    vessel = db.query(Vessel).filter(Vessel.id == vessel_id).first()
     if not vessel:
         raise HTTPException(status_code=404, detail="Vessel not found")
 
-    from app.api.v1.routes_vessels import _canonical_master_imo, _check_edit_revision
-
-    _check_edit_revision(vessel, body.expected_revision)
     vessel.name = body.name
-
-    vessel.imo_number = _canonical_master_imo(body.imo_number, vessel.imo_number)
+    vessel.imo_number = body.imo_number
     vessel.vessel_type = body.vessel_type
     vessel.berth_assignment = body.berth_assignment
     vessel.flag = body.flag
@@ -1934,31 +1849,21 @@ def update_vessel_superadmin(
     # Comparing against the stored name is what keeps the earlier fix intact —
     # an unchanged name resubmitted while correcting an ETD is not a
     # reassignment and must not be read as one.
-    target_agent_id = vessel.agent_id
     if body.agent_id:
-        # G04: same Agent-role check as the create resolver.
-        if not db.query(User.id).filter(User.id == body.agent_id, User.role == "agent").first():
-            raise HTTPException(status_code=404, detail="Agent user not found")
-        target_agent_id = body.agent_id
-    elif body.agency_name is not None and _agency_key(body.agency_name) != _agency_key(vessel.agency_name):
-        target_agent_id = _agent_for_new_vessel(db, body, current_user)
-
-    from app.services.historical_context import raw_open_vessel_call
-    if target_agent_id != vessel.agent_id and raw_open_vessel_call(db, vessel) is not None:
-        # G04/D05: a routine edit must not move an open call (and its bookings,
-        # SOS and reports) to another agency. That is an audited correction.
-        raise HTTPException(
-            status_code=409,
-            detail="This vessel has an open port call. Its agency cannot be changed by editing the vessel; use the call agency correction.",
-        )
-    vessel.agent_id = target_agent_id
-    if body.agency_name is not None:
+        vessel.agent_id = body.agent_id
+        if body.agency_name is not None:
+            vessel.agency_name = body.agency_name
+    elif body.agency_name is not None:
+        renamed = _agency_key(body.agency_name) != _agency_key(vessel.agency_name)
         vessel.agency_name = body.agency_name
+        if renamed:
+            vessel.agent_id = _agent_for_new_vessel(db, body, current_user)
 
     vessel.eta = body.eta
     vessel.etd = body.etd
 
     from app.services.historical_context import refresh_active_vessel_call
+    from app.services.vessel_lifecycle import synchronize_vessel_lifecycle
 
     # Editing never opens or closes a port call.
     #
@@ -1973,6 +1878,7 @@ def update_vessel_superadmin(
     # call, but it is a deliberate transition, not a side effect of saving a
     # form.
     refresh_active_vessel_call(db, vessel)
+    synchronize_vessel_lifecycle(db, [vessel])
 
     try:
         db.commit()
@@ -1985,45 +1891,6 @@ def update_vessel_superadmin(
         vessel.agency_name = vessel.agent.agent_profile.agency_name
 
     return vessel
-
-class CallAgencyCorrectionIn(BaseModel):
-    agency_id: int  # agent profile id of the correct agency
-    port_id: Optional[int] = None  # omit: the call's port, else the agency's assigned port
-    reason: str = Field(min_length=10, max_length=2000)
-
-
-@router.post("/vessel-calls/{call_id}/agency-correction", status_code=201)
-def correct_vessel_call_agency(
-    call_id: int,
-    body: CallAgencyCorrectionIn,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """G04/D05: the one way to move a call (and its records' access) to another agency."""
-    verify_superadmin(current_user)
-    from app.services.call_agency_correction import correct_call_agency, serialize_correction
-
-    audit = correct_call_agency(
-        db, call_id=call_id, to_agency_id=body.agency_id, to_port_id=body.port_id,
-        reason=body.reason, actor=current_user,
-    )
-    return serialize_correction(audit)
-
-
-@router.get("/vessel-calls/{call_id}/agency-corrections")
-def list_vessel_call_agency_corrections(
-    call_id: int,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    verify_superadmin(current_user)
-    from app.db.models.call_agency_correction import CallAgencyCorrection
-    from app.services.call_agency_correction import serialize_correction
-
-    rows = (db.query(CallAgencyCorrection).filter(CallAgencyCorrection.vessel_call_id == call_id)
-            .order_by(CallAgencyCorrection.id).all())
-    return [serialize_correction(r) for r in rows]
-
 
 def _archive_vessel(db: Session, vessel: Vessel) -> VesselOut:
     """Remove a vessel from current operations without destroying history."""
@@ -2084,9 +1951,8 @@ def create_vessel_under_agent(
     # this one still built a second Vessel unconditionally, so a return visit
     # hit the unique IMO index and came back as "Vessel IMO possibly already
     # exists" — with no vessel created and nothing said about why.
-    from app.api.v1.routes_vessels import _canonical_master_imo, _start_return_call, _vessel_by_imo
+    from app.api.v1.routes_vessels import _start_return_call, _vessel_by_imo
 
-    body.imo_number = _canonical_master_imo(body.imo_number)
     returning = _vessel_by_imo(db, body.imo_number)
     if returning is not None:
         return _start_return_call(
@@ -2112,8 +1978,10 @@ def create_vessel_under_agent(
     try:
         db.flush()
         from app.services.historical_context import active_vessel_call
+        from app.services.vessel_lifecycle import synchronize_vessel_lifecycle
 
-        active_vessel_call(db, vessel, scheduled=True)
+        active_vessel_call(db, vessel)
+        synchronize_vessel_lifecycle(db, [vessel])
         db.commit()
         db.refresh(vessel)
     except Exception as e:
@@ -2156,10 +2024,7 @@ def list_agent_vessels_superadmin(
         updates = {"agency_mapping_context": "current" if current else "historical",
             "agency_mapping_call_id": mapped_call.id if mapped_call else None}
         if mapped_call is not None:
-            from app.services.port_time import call_port_timezone
-            # TZ-01: the ETA shown is the mapped call's, so its zone must be too.
-            updates.update(eta=mapped_call.eta, etd=mapped_call.etd, agency_name=mapped_call.agency_name,
-                port_name=mapped_call.port_name, call_port_timezone=call_port_timezone(db, mapped_call))
+            updates.update(eta=mapped_call.eta, etd=mapped_call.etd, agency_name=mapped_call.agency_name)
             if not current:
                 updates["status"] = "Archived" if str(mapped_call.status).upper() == "ARCHIVED" else "Departed"
         output.append(vessel_out(vessel).model_copy(update=updates))
@@ -2604,7 +2469,6 @@ def list_unresolved_historical_context(
     vessel_call_total = calls_query.count()
     calls = calls_query.offset(vessel_call_offset).limit(vessel_call_limit).all()
 
-    from app.services.port_time import call_port_timezone as _call_zone
     agencies = {
         row.id: row.agency_name for row in db.query(AgentProfile.id, AgentProfile.agency_name).all()
     }
@@ -2640,7 +2504,6 @@ def list_unresolved_historical_context(
                 "imo_number": call.imo_number,
                 "agency_id": call.agency_id,
                 "agency_name": call.agency_name or agencies.get(call.agency_id),
-                "port_timezone": _call_zone(db, call),
                 "port_name": call.port_name,
                 "started_at": call.started_at,
                 "ended_at": call.ended_at,

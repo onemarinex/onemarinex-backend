@@ -415,7 +415,7 @@ class ManifestSaveTests(unittest.TestCase):
                 user_id=users[1].id,
                 full_name="Second Person",
                 rank="master",
-                nationality="IN",
+                nationality="PH",
                 passport_number="SHARED999",
                 hpid=f"HP-SECOND-{suffix}",
             ),
@@ -468,7 +468,7 @@ class ManifestSaveTests(unittest.TestCase):
             ),
             CrewProfile(
                 user_id=users[1].id, full_name="Second Candidate", rank="master",
-                nationality="IN", passport_number="LATE999",
+                nationality="PH", passport_number="LATE999",
                 hpid=f"HP-LATE-B-{suffix}",
             ),
         ])

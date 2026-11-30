@@ -10,9 +10,6 @@ class Port(Base):
     code = Column(String(100), unique=True, index=True, nullable=False) # e.g. port_vishakapatnam
     canonical_key = Column(String(255), unique=True, index=True, nullable=False)
     is_active = Column(Boolean, default=True)
-    # PM-04/PM-06: crew discovery, separate from is_active. New ports start
-    # hidden; NULL marks a pre-registry row whose publication is undecided.
-    crew_visible = Column(Boolean, nullable=True, default=False)
     
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())

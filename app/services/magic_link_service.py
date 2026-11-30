@@ -143,10 +143,6 @@ def _normalize_itinerary_stops(
 # trip scheduled a day or two ahead, so three days is generous rather than
 # tight. Configurable because the right answer is operational, not structural.
 MAGIC_LINK_TTL_HOURS = int(os.getenv("MAGIC_LINK_TTL_HOURS", "72"))
-# F09-10: a started trip keeps its link past the TTL until it ends, but never
-# longer than this many hours after the trip started.
-MAGIC_LINK_ONGOING_TRIP_MAX_HOURS = int(os.getenv("MAGIC_LINK_ONGOING_TRIP_MAX_HOURS", "24"))
-_ONGOING_TRIP_STATUSES = {"on_trip", "in_progress"}
 
 
 def _utc_now() -> datetime:
@@ -174,18 +170,6 @@ def link_expires_at(magic_link: DriverMagicLink) -> datetime:
     return created + timedelta(hours=MAGIC_LINK_TTL_HOURS)
 
 
-def _ongoing_trip_grace(magic_link: DriverMagicLink) -> bool:
-    """True while the link's trip is started, not ended, and inside the bound."""
-    booking = getattr(magic_link, "booking", None)
-    started = _aware(getattr(booking, "trip_started_at", None))
-    if booking is None or started is None:
-        return False
-    status = str(getattr(booking.status, "value", booking.status)).lower()
-    return status in _ONGOING_TRIP_STATUSES and _utc_now() < started + timedelta(
-        hours=MAGIC_LINK_ONGOING_TRIP_MAX_HOURS
-    )
-
-
 def assert_link_usable(magic_link: DriverMagicLink) -> None:
     """Expiry and revocation, checked on every read and every write.
 
@@ -199,7 +183,7 @@ def assert_link_usable(magic_link: DriverMagicLink) -> None:
             status_code=410,
             detail="This trip link has been revoked. Ask the provider for a new one.",
         )
-    if _utc_now() >= link_expires_at(magic_link) and not _ongoing_trip_grace(magic_link):
+    if _utc_now() >= link_expires_at(magic_link):
         raise HTTPException(
             status_code=410,
             detail="This trip link has expired. Ask the provider for a new one.",
@@ -243,9 +227,8 @@ def rotate_magic_link(db: Session, booking: CabBooking) -> Optional[DriverMagicL
     magic_link.otp_locked_until = None
     magic_link.revoked_at = None
     magic_link.expires_at = _utc_now() + timedelta(hours=MAGIC_LINK_TTL_HOURS)
-    # F09-08: flushed, not committed, so the caller commits it together with
-    # the driver assignment it belongs to.
-    db.flush()
+    db.commit()
+    db.refresh(magic_link)
     return magic_link
 
 
@@ -281,34 +264,32 @@ def create_or_refresh_magic_link(
         # A refresh means the trip is live again, so the clock restarts rather
         # than the link quietly ageing out mid-trip.
         magic_link.expires_at = _utc_now() + timedelta(hours=MAGIC_LINK_TTL_HOURS)
-        db.flush()
-        return magic_link
+    else:
+        magic_link = DriverMagicLink(
+            booking_id=booking.id,
+            token=secrets.token_urlsafe(24),
+            created_by_aggregator_id=aggregator_id,
+            itinerary_stops=stops,
+            expires_at=_utc_now() + timedelta(hours=MAGIC_LINK_TTL_HOURS),
+        )
+        db.add(magic_link)
 
-    # F09-08: no commit here. The caller commits the link in the same
-    # transaction as the assignment; a savepoint keeps a lost insert race from
-    # rolling the caller's work back.
-    magic_link = DriverMagicLink(
-        booking_id=booking.id,
-        token=secrets.token_urlsafe(24),
-        created_by_aggregator_id=aggregator_id,
-        itinerary_stops=stops,
-        expires_at=_utc_now() + timedelta(hours=MAGIC_LINK_TTL_HOURS),
-    )
     try:
-        with db.begin_nested():
-            db.add(magic_link)
-    except IntegrityError:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
         magic_link = (
             db.query(DriverMagicLink)
             .filter(DriverMagicLink.booking_id == booking.id)
             .first()
         )
         if magic_link is None:
-            raise
+            raise exc
         magic_link.itinerary_stops = stops
         if magic_link.created_by_aggregator_id is None:
             magic_link.created_by_aggregator_id = aggregator_id
-        db.flush()
+        db.commit()
+    db.refresh(magic_link)
     return magic_link
 
 
@@ -354,8 +335,6 @@ def _stop_reach_lookup(magic_link: DriverMagicLink) -> Dict[str, DriverMagicLink
 
 
 def serialize_magic_link_public_payload(magic_link: DriverMagicLink) -> Dict[str, Any]:
-    from app.services.booking_service import _booking_port_timezone
-
     booking = magic_link.booking
     if not booking:
         raise HTTPException(status_code=404, detail="Linked booking not found")
@@ -392,12 +371,9 @@ def serialize_magic_link_public_payload(magic_link: DriverMagicLink) -> Dict[str
         "booking_id": booking.booking_id,
         "booking_status": enum_or_value(booking.status),
         "otp_verified": magic_link.otp_verified_at is not None,
-        # TZ-01: the booking port's own zone (additive; withheld before OTP with the rest).
-        "port_timezone": _booking_port_timezone(booking),
+        "magic_token": magic_link.token,
         "fare": {
             "estimated_price": float(booking.estimated_price) if booking.estimated_price else None,
-            # PD-05 Final Fare to Collect, set once at the first port return.
-            "final_fare": float(booking.final_fare) if getattr(booking, "final_fare", None) is not None else None,
             "distance_km": float(booking.distance_km) if booking.distance_km else None,
             "vehicle_type": enum_or_value(booking.vehicle_type),
             "vehicle_name": booking.vehicle_name,
@@ -453,29 +429,6 @@ def serialize_magic_link_public_payload(magic_link: DriverMagicLink) -> Dict[str
     }
 
 
-def serialize_magic_link_bearer_payload(magic_link: DriverMagicLink) -> Dict[str, Any]:
-    """What a token holder sees (F09-10).
-
-    The token alone is a bearer credential, so before the crew's OTP is
-    verified it gets only what the driver needs to reach the pickup and ask
-    for the code. Crew, vessel, driver contact, fare and the rest of the
-    itinerary stay behind OTP. The port zone is not about the crew, so it is
-    sent before OTP too and the pickup time shows in port time (owner decision).
-    Staff views use the full payload directly.
-    """
-    full = serialize_magic_link_public_payload(magic_link)
-    if full["otp_verified"]:
-        return full
-    return {
-        "booking_id": full["booking_id"],
-        "booking_status": full["booking_status"],
-        "otp_verified": False,
-        "port_timezone": full["port_timezone"],
-        "pickup": full["pickup"],
-        "itinerary": [s for s in full["itinerary"] if s["type"] == "pickup" or s["id"] == "pickup"],
-    }
-
-
 def mark_stop_reached(
     db: Session,
     magic_link: DriverMagicLink,
@@ -483,7 +436,6 @@ def mark_stop_reached(
     latitude: float,
     longitude: float,
     notes: Optional[str] = None,
-    on_new_event=None,
 ) -> Tuple[DriverMagicLinkReachEvent, bool]:
     matching_stop = None
     for stop in magic_link.itinerary_stops or []:
@@ -514,8 +466,6 @@ def mark_stop_reached(
         notes=notes,
     )
     db.add(event)
-    if on_new_event:
-        on_new_event()  # F11-03: rows added here commit (or roll back) with the event
     try:
         db.commit()
     except IntegrityError:
@@ -547,9 +497,8 @@ def add_stop_to_magic_link(
     longitude: Optional[float] = None,
     stop_type: str = "facility",
 ) -> DriverMagicLink:
-    existing = _normalize_itinerary_stops(magic_link.booking, magic_link.itinerary_stops)
-    used = {str(stop.get("id")) for stop in existing}
-    stop_id = next(f"stop_{n}" for n in range(len(existing) + 1, len(existing) + 1000) if f"stop_{n}" not in used)
+    existing = list(magic_link.itinerary_stops or [])
+    stop_id = f"stop_{len(existing) + 1}"
     new_stop = {
         "id": stop_id,
         "name": name.strip(),
@@ -558,9 +507,7 @@ def add_stop_to_magic_link(
         "lng": longitude,
         "type": (stop_type or "facility").strip().lower(),
     }
-    # The final port return stays last (F09-09).
-    end = next((i for i, stop in enumerate(existing) if str(stop.get("type") or "").lower() == "trip_end"), len(existing))
-    existing.insert(end, new_stop)
+    existing.append(new_stop)
     magic_link.itinerary_stops = _normalize_itinerary_stops(magic_link.booking, existing)
     db.commit()
     db.refresh(magic_link)

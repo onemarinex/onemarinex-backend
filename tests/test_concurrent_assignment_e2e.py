@@ -2,7 +2,6 @@
 
 import asyncio
 import uuid
-from datetime import datetime, timezone
 from unittest.mock import patch
 
 import pytest
@@ -34,7 +33,6 @@ from app.db.models.cab_booking import BookingStatus, CabBooking
 from app.db.models.crew_profile import CrewProfile
 from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.crew_sos import CrewSos
-from app.db.models.sos_delivery import SosDelivery
 from app.db.models.incident import Incident, IncidentType
 from app.db.models.user import User
 from app.db.models.vessel import Vessel
@@ -186,7 +184,7 @@ def test_two_active_vessels_keep_sos_and_history_with_the_selected_trip(db):
 
     with patch("app.services.email.send_sos_alert"):
         first_result = trigger_sos(
-            SOSTriggerIn(trip_id=trip_a.booking_id, lat=17.7, lng=83.3, location_captured_at=datetime.now(timezone.utc)),
+            SOSTriggerIn(trip_id=trip_a.booking_id, lat=17.7, lng=83.3),
             db=db,
             current_user=crew_user,
         )
@@ -195,16 +193,6 @@ def test_two_active_vessels_keep_sos_and_history_with_the_selected_trip(db):
         vessel_a.id, assignment_a.vessel_call_id, agency_a.id, assignment_a.id,
     )
     assert first.sos_email == assignment_a.emergency_email
-    deliveries = db.query(SosDelivery).filter(SosDelivery.sos_id == first.id).all()
-    ship = next(item for item in deliveries if item.recipient_key == "ship")
-    assert ship.destination == assignment_a.emergency_email
-    assert all(item.status == "PENDING" for item in deliveries)
-    assert not any(item.destination == assignment_b.emergency_email for item in deliveries)
-    with patch("app.services.email.is_configured", return_value=True), \
-         patch("app.services.email.send_sos_alert", return_value=True) as send:
-        from app.services.sos_delivery_worker import send_delivery
-        assert send_delivery(db, ship) == ("ACCEPTED", "PROVIDER_ACCEPTED")
-        assert send.call_args.kwargs["recipient"] == assignment_a.emergency_email
     assert [row["id"] for row in list_sos_requests(db=db, current_user=agent_a)] == [first.id]
     assert list_sos_requests(db=db, current_user=agent_b) == []
 
@@ -212,7 +200,7 @@ def test_two_active_vessels_keep_sos_and_history_with_the_selected_trip(db):
     db.flush()
     with patch("app.services.email.send_sos_alert"):
         second_result = trigger_sos(
-            SOSTriggerIn(trip_id=trip_b.booking_id, lat=18.0, lng=84.0, location_captured_at=datetime.now(timezone.utc)),
+            SOSTriggerIn(trip_id=trip_b.booking_id, lat=18.0, lng=84.0),
             db=db,
             current_user=crew_user,
         )
@@ -312,7 +300,7 @@ def test_exact_trip_sos_does_not_reveal_or_accept_another_crews_booking(db):
 
     with pytest.raises(HTTPException) as denied:
         trigger_sos(
-            SOSTriggerIn(trip_id=foreign_trip.booking_id, lat=17.7, lng=83.3, location_captured_at=datetime.now(timezone.utc)),
+            SOSTriggerIn(trip_id=foreign_trip.booking_id, lat=17.7, lng=83.3),
             db=db,
             current_user=requester,
         )

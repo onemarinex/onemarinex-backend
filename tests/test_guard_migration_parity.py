@@ -120,17 +120,6 @@ class GuardMigrationParityTests(unittest.TestCase):
             "startup and no migration does the same.",
         )
 
-    def test_every_migration_trigger_has_a_startup_guard(self):
-        """A trigger only Alembic installs is missing from startup-built databases."""
-        startup = "".join(
-            path.read_text() for path in [BACKEND / "app/main.py", *(BACKEND / "app/db").glob("*.py")]
-        )
-        triggers = set()
-        for path in (BACKEND / "alembic/versions").glob("*.py"):
-            triggers.update(re.findall(r"CREATE TRIGGER (\w+)", path.read_text()))
-        self.assertTrue(triggers)
-        self.assertEqual(sorted(t for t in triggers if t not in startup), [])
-
 
 if __name__ == "__main__":
     unittest.main()

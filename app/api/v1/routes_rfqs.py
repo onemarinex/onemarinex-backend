@@ -12,7 +12,7 @@ from app.db.session import get_db
 from app.db.models.rfq import RFQ
 from app.db.models.user import User
 from app.db.models.vendor_profile import VendorProfile
-from app.services.auth_sessions import resolve_session
+from app.services.auth import decode_subject
 
 router = APIRouter()
 
@@ -28,10 +28,20 @@ def get_current_user(
             detail="Missing bearer token",
         )
     token = authorization.split(" ", 1)[1].strip()
-    resolved = resolve_session(db, token, "user")
-    if not resolved:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-    return resolved[0]
+    email = decode_subject(token)
+    if not email:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid token",
+        )
+
+    user = db.query(User).filter(User.email == email).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found",
+        )
+    return user
 
 
 # ------------- Schemas -------------

@@ -76,23 +76,14 @@ class AgainstTheRealSchemaTests(unittest.TestCase):
         guards the next step -- if another table gains one, that family should
         be upgraded from RECORDED_NOT_OCCURRED rather than left as it is.
 
-        shore_pass_exit and shore_pass_return are not waiting for it: they are
-        legacy app verification (owner decision, 29 Nov 2026), not movement.
-
-        vessel_call_actuals.occurred_at (29 Nov 2026) is reviewed and stays out
-        of the dictionary: it is Super Admin call evidence (actor, evidence
-        reference) read only by Super Admin routes, never disclosed to a
-        company. Its confirmed ATA/ATD is mirrored into vessel_calls
-        started_at/ended_at in the same transaction, which is what the
-        `port_call` family already displays -- and section 7 forbids using the
-        call range to attribute events, so no family is upgraded by it."""
+        shore_pass_exit and shore_pass_return are the two waiting for it."""
         with engine.connect() as c:
             found = sorted(r[0] for r in c.execute(text(
                 "SELECT table_name FROM information_schema.columns "
                 "WHERE table_schema='public' AND column_name LIKE '%occur%'")))
         self.assertEqual(
             found,
-            ["crew_movement_events", "incidents", "vessel_call_actuals"],
+            ["crew_movement_events", "incidents"],
             f"occurrence columns changed: {found} — review the dictionary",
         )
 
@@ -107,19 +98,11 @@ class AgainstTheRealSchemaTests(unittest.TestCase):
 
 
 class ConsequenceTests(unittest.TestCase):
-    def test_the_families_this_schema_cannot_attribute(self):
+    def test_the_two_families_this_schema_cannot_attribute(self):
         self.assertEqual(
             families_with_no_usable_time(),
-            ("shore_pass_approved", "shore_pass_exit", "shore_pass_return"),
+            ("shore_pass_approved",),
         )
-
-    def test_shore_pass_times_are_legacy_app_verification_not_movement(self):
-        for family in ("shore_pass_exit", "shore_pass_return"):
-            with self.subTest(family=family):
-                entry = event_time(family)
-                self.assertEqual(entry.quality, Quality.UNAVAILABLE)
-                self.assertIn("legacy app", entry.caveat.lower())
-                self.assertIn("zero movement evidence", entry.caveat.lower())
 
     def test_shore_pass_approval_is_unavailable_not_approximated(self):
         entry = event_time("shore_pass_approved")
@@ -144,7 +127,7 @@ class ConsequenceTests(unittest.TestCase):
     def test_the_families_that_misattribute_across_a_handover_are_named(self):
         self.assertEqual(
             families_reporting_rather_than_occurrence(),
-            ("incident_reported",),
+            ("incident_reported", "shore_pass_exit", "shore_pass_return"),
         )
 
 

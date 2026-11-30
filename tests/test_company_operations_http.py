@@ -25,7 +25,6 @@ from app.db.models.shipping_company import (
 )
 from app.db.models.company_invitation import CompanyInvitation
 from app.services.auth import create_access_token, get_password_hash
-from app.services.auth_sessions import create_session
 from app.services.collection_pages import collection_paging
 from app.services.event_origin import (
     classify,
@@ -179,10 +178,6 @@ class OperationsHTTP(unittest.TestCase):
             )
         )
         self.db.commit()
-        self.tokens = {}
-        for actor in (self.agent, self.other_agent, self.provider_user, self.other_provider_user, self.admin, self.admin2, self.sa):
-            self.tokens[actor.id] = create_session(self.db, actor, "user")[0]
-        self.db.commit()
         app = FastAPI()
         from app.services.company_private_responses import company_private_responses
         app.middleware("http")(company_private_responses)
@@ -205,10 +200,7 @@ class OperationsHTTP(unittest.TestCase):
             self.client.close()
 
     def headers(self, u):
-        if u.id not in self.tokens:
-            self.tokens[u.id] = create_session(self.db, u, "user")[0]
-            self.db.commit()
-        return {"Authorization": "Bearer " + self.tokens[u.id]}
+        return {"Authorization": "Bearer " + create_access_token(u.email)}
 
     def request(self, method, path, actor=None, body=None, status=200):
         headers = self.headers(actor) if actor else {}
@@ -290,7 +282,7 @@ class OperationsHTTP(unittest.TestCase):
         public = self.request("GET", "/api/v1/agency-transfer-trip/" + token).json()
         self.assertEqual(
             set(public),
-            {"id", "pickup", "destination", "travel_at", "passenger_count", "status", "port_timezone"},
+            {"id", "pickup", "destination", "travel_at", "passenger_count", "status"},
         )
         self.request(
             "POST",
@@ -681,10 +673,14 @@ class OperationsHTTP(unittest.TestCase):
         for i in range(5):
             self.booking()
         # Company request list is a paged SQL query; a different target does not page it.
-        self.request(
-            "POST", "/api/v1/shipping-company/members", self.admin,
-            {"email": self.admin2.email, "role": "ADMIN"}, 410,
-        )
+        for i in range(4):
+            self.request(
+                "POST",
+                "/api/v1/shipping-company/members",
+                self.admin,
+                {"email": self.admin2.email, "role": "ADMIN"},
+                201,
+            )
         base = "/api/v1/shipping-company/members?collection=routes_shipping_company.list_members.0&collection_limit=1"
         first = self.request("GET", base, self.admin)
         import json
@@ -1084,12 +1080,6 @@ class OperationsHTTP(unittest.TestCase):
                 migration.upgrade()
                 migration.upgrade()
                 migration.downgrade()
-        # The old migration recreates these tables without later guarded
-        # columns; rebuild them the way production boots so later tests see
-        # the current schema.
-        import app.main as main
-        with patch.object(main.scheduler, "start"), patch.object(main.scheduler, "add_job"):
-            main.on_startup()
         after = self.db.execute(
             text("SELECT id, email, hashed_password FROM users ORDER BY id")
         ).all()
