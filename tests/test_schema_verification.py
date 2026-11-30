@@ -202,6 +202,7 @@ class StartupWiringTests(unittest.TestCase):
 
     def test_on_startup_resolves_every_name_it_calls(self):
         import ast
+        import builtins
         import pathlib
 
         import app.main as main
@@ -219,7 +220,7 @@ class StartupWiringTests(unittest.TestCase):
         for name in sorted(called):
             with self.subTest(name=name):
                 self.assertTrue(
-                    hasattr(main, name) or name in dir(__builtins__),
+                    hasattr(main, name) or hasattr(builtins, name),
                     f"on_startup calls {name}(), which app.main does not define or import",
                 )
 

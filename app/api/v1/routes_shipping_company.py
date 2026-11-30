@@ -512,70 +512,9 @@ def add_member(
     context=Depends(current_company_member),
     current_user: User = Depends(get_current_user),
 ):
-    """Invite an existing account to this company.
-
-    Section 21: "Invitation cannot attach an unrelated email to company without
-    verification." So the account must already exist -- this attaches a known
-    user rather than creating one from an address anyone could type.
-    """
     company, membership = context
-    from app.api.v1.routes_company_staff import lock_admin
-
-    lock_admin(db, company, membership)
-    if body.role not in ("ADMIN", "ANALYST", "VIEWER"):
-        raise HTTPException(
-            status_code=400, detail="role must be ADMIN, ANALYST or VIEWER"
-        )
-
-    user = (
-        db.query(User)
-        .filter(User.email == body.email.strip().lower())
-        .with_for_update()
-        .first()
-    )
-    if user is None:
-        raise HTTPException(
-            status_code=404,
-            detail="No account with that address. The person must register first.",
-        )
-    if (
-        db.query(CompanyUserMembership)
-        .filter(
-            CompanyUserMembership.user_id == user.id,
-            CompanyUserMembership.enabled.is_(True),
-            CompanyUserMembership.company_id != company.id,
-        )
-        .first()
-        is not None
-    ):
-        raise HTTPException(409, "Account already belongs to another company")
-    existing = (
-        db.query(CompanyUserMembership)
-        .filter(
-            CompanyUserMembership.company_id == company.id,
-            CompanyUserMembership.user_id == user.id,
-        )
-        .first()
-    )
-    if existing is not None:
-        from app.api.v1.routes_company_staff import change_member
-
-        change_member(db, company, current_user, existing, body.role, True)
-        db.commit()
-        return MemberOut(
-            user_id=user.id,
-            email=user.email,
-            role=existing.role,
-            enabled=existing.enabled,
-        )
-
-    created = CompanyUserMembership(
-        company_id=company.id, user_id=user.id, role=body.role,
-        enabled=True, invited_by_user_id=current_user.id,
-    )
-    db.add(created)
-    db.commit()
-    return MemberOut(user_id=user.id, email=user.email, role=created.role, enabled=True)
+    _require_company_admin(membership)
+    raise HTTPException(410, "Use a company invitation to add a member.")
 
 
 # --- fleet CSV preview -------------------------------------------------------
@@ -884,6 +823,7 @@ def register_company(
     whole point of section 21's prohibition. The dashboard stays closed until
     a Super Admin decides.
     """
+    db.query(User.id).filter_by(id=current_user.id).with_for_update().one()
     existing = (
         db.query(CompanyUserMembership)
         .filter(

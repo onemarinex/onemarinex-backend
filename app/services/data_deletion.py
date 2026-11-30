@@ -6,13 +6,12 @@ identity/profile data, legally retained operational/safety/financial records,
 third-party data and backup retention". That classification is the honest part
 of this feature, because it is what the requester is actually told.
 
-It is a description, not an eraser. Nothing in this module writes to the
-tables it names. Approving a request records that erasure was authorised; a
-person carries it out and records what they did. The owner's answer is
-explicit that deadlines and notices need privacy counsel before launch and
-that nobody should "claim full compliance merely because the button exists",
-and the standing instruction on production data rules out a deliverable that
-rewrites existing rows on its own.
+Requests and approvals do not erase data. On approved fulfilment the survey
+service transactionally removes personal survey records and publication links,
+embargoes the affected publication cohort, and records a minimal account opt-out.
+Other approved categories still require the privacy operator's manual procedure.
+Previously disclosed aggregate totals remain unchanged; this is not a legal
+anonymity or full-compliance claim.
 """
 
 from __future__ import annotations
@@ -59,6 +58,8 @@ RETAINED = [
      "the journey as well as yours."),
     ("Financial records",
      "Payments and invoices are kept for the period the law requires."),
+    ("Published survey totals and publication preference",
+     "Previously published aggregate totals may remain. Personal survey records and publication links are removed on approved fulfilment. A minimal account preference prevents reuse in future survey publications; downloaded reports cannot be recalled."),
     ("Audit trail",
      "Who approved what, and when. An audit that can be edited is not one."),
 ]
@@ -186,14 +187,14 @@ def refuse(db: Session, *, request: DataDeletionRequest, actor,
 
 
 def mark_fulfilled(db: Session, *, request: DataDeletionRequest, actor, note: str):
-    """Record an erasure a person has already carried out.
-
-    Deliberately a record rather than an action. Nothing here touches the data
-    it describes.
-    """
+    """Erase personal survey links atomically and record the remaining manual work."""
     _require_superadmin(actor)
     if not (note or "").strip():
         raise DeletionError("Record what was erased or anonymised")
+    if request.status != "APPROVED":
+        raise DeletionError(f"A request cannot go from {request.status} to FULFILLED.")
+    from app.services.welfare_publication import erase_publication_links
+    erase_publication_links(db, request.user_id)
     _transition(request, "FULFILLED")
     request.fulfilled_at = _utc_now()
     request.fulfilled_by_user_id = getattr(actor, "id", None)

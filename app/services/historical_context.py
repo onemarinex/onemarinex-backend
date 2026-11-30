@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Optional
 
+from fastapi import HTTPException
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -65,6 +66,7 @@ def active_vessel_call(
     *,
     create: bool = True,
     allow_new_call: bool = False,
+    scheduled: bool = False,
 ) -> Optional[VesselCall]:
     if vessel is None:
         return None
@@ -82,11 +84,14 @@ def active_vessel_call(
     # manufacture a new one while a vessel is outside current operations. The
     # lifecycle transition which reassigns/reopens a vessel must first make it
     # active and assign an agent explicitly.
-    if vessel.agent_id is None or effective_vessel_status(vessel) not in {"Active", "Departing"}:
+    if vessel.agent_id is None or (not scheduled and effective_vessel_status(vessel) not in {"Active", "Departing"}):
         return None
 
+    if scheduled:
+        vessel.status = "Scheduled"
     agent = agent_profile_for_vessel(db, vessel)
     port = port_for_reference(db, agent.assigned_port if agent else None)
+    from app.services.port_time import strict_port_timezone
     call = VesselCall(
         vessel_id=vessel.id,
         agency_id=agent.id if agent else None,
@@ -96,10 +101,12 @@ def active_vessel_call(
         flag=vessel.flag,
         agency_name=(agent.agency_name if agent else None) or vessel.agency_name,
         port_name=(port.code if port else None) or (agent.assigned_port if agent else None),
+        # TZ-07: later registry zone corrections do not move this call's times.
+        port_timezone=strict_port_timezone(db, port_id=port.id) if port else None,
         eta=vessel.eta,
         etd=vessel.etd,
         started_at=vessel.eta or vessel.created_at or _utcnow(),
-        status="ACTIVE",
+        status="SCHEDULED" if scheduled else "ACTIVE",
     )
     # The select above and this insert are not atomic, so two writers can both
     # find no open call. uq_vessel_calls_active_vessel keeps the data correct;
@@ -150,9 +157,15 @@ def finish_vessel_call(
     status: str = "ARCHIVED",
     ended_at: Optional[datetime] = None,
 ) -> None:
-    call = raw_open_vessel_call(db, vessel)
+    # Serialize archive and unlink with the confirmed arrival/departure action.
+    db.query(Vessel.id).filter(Vessel.id == vessel.id).with_for_update().one()
+    call = (db.query(VesselCall)
+            .filter(VesselCall.vessel_id == vessel.id, VesselCall.ended_at.is_(None))
+            .populate_existing().with_for_update().one_or_none())
     if call is None:
         return
+    if call.status == "ARRIVED":
+        raise HTTPException(status_code=409, detail="Record the confirmed departure first.")
     ended_at = ended_at or _utcnow()
     call.ended_at = ended_at
     call.status = status
@@ -170,16 +183,12 @@ def refresh_active_vessel_call(db: Session, vessel: Vessel) -> Optional[VesselCa
     if call is None:
         return None
     agent = agent_profile_for_vessel(db, vessel)
-    port = port_for_reference(db, agent.assigned_port if agent else call.port_name)
     call.vessel_name = vessel.name
     call.imo_number = vessel.imo_number
     call.flag = vessel.flag
     call.agency_id = agent.id if agent else call.agency_id
     call.agency_name = (agent.agency_name if agent else None) or vessel.agency_name
-    call.port_id = port.id if port else call.port_id
-    call.port_name = (port.code if port else None) or (
-        agent.assigned_port if agent else call.port_name
-    )
+    # The port belongs to this call even after the agent moves to another port.
     call.eta = vessel.eta
     call.etd = vessel.etd
     return call
@@ -263,6 +272,38 @@ def _open_assignment_for_passport(
     )
 
 
+def adoptable_for_manifest(
+    assignment: CrewAssignment,
+    manifest: VesselCrew,
+    profile: Optional[CrewProfile] = None,
+) -> bool:
+    """Whether a manifest row may adopt this open sign-on assignment (G01, D07).
+
+    Same normalised passport, no manifest row of its own, no different linked
+    account, and no nationality disagreement. A recorded nationality the alias
+    table cannot resolve counts as disagreement: it is not evidence of the same
+    person. A sign-on recorded without nationality is adopted, because the
+    (call, passport) unique index leaves no room for a second row anyway.
+    """
+    if assignment.vessel_crew_id is not None:
+        return False
+    if normalize_passport_number(assignment.passport_number) != normalize_passport_number(
+        manifest.passport_number
+    ):
+        return False
+    if (
+        profile is not None
+        and assignment.crew_profile_id is not None
+        and assignment.crew_profile_id != profile.id
+    ):
+        return False
+    recorded = (assignment.nationality or "").strip()
+    if not recorded:
+        return True
+    expected = normalize_nationality(manifest.nationality)
+    return expected is not None and normalize_nationality(recorded) == expected
+
+
 def assignment_for_manifest(
     db: Session,
     vessel: Vessel,
@@ -294,6 +335,10 @@ def assignment_for_manifest(
     adopted = _open_assignment_for_passport(
         db, vessel_call_id=call.id, passport_number=manifest.passport_number
     )
+    if adopted is not None and not adoptable_for_manifest(adopted, manifest, profile):
+        # A different person on the same passport. Not adopted; the (call,
+        # passport) index then refuses a second row and the caller reviews it.
+        adopted = None
     if adopted is not None:
         adopted.vessel_crew_id = manifest.id
         if adopted.crew_profile_id is None:

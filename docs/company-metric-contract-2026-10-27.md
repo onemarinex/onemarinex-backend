@@ -1,6 +1,6 @@
 # Company metric contract — 27 October 2026
 
-Definition version: `2026.10.27.1`. Prepared engineering contract; owner G6 sign-off remains unrecorded.
+Definition version: `2026.11.29.1`. Prepared engineering contract; owner G6 sign-off remains unrecorded.
 
 Operational totals use threshold 0. Sensitive incident/SOS metrics use five distinct registered crew profiles, rather than five repeated events from one person. Missing identity is conservative. Planned transport never confirms vessel movement.
 
@@ -18,7 +18,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## qualifying_calls — Qualifying port calls
 
@@ -34,7 +34,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## eligible_crew — Crew marked eligible
 
@@ -50,7 +50,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## passes_approved — Agent-confirmed shore-leave eligible (operational approval proxy)
 
@@ -66,23 +66,23 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
-## actually_ashore — Crew who went ashore
+## actually_ashore — Crew who went ashore (no movement source)
 
 - **section:** crew_shore_leave
-- **numerator:** shore_passes with out_time recorded on a qualifying call
+- **numerator:** none: shore_passes out_time is legacy app verification, not a gate exit
 - **denominator:** passes approved on that call
 - **unique_key:** shore_pass_id
-- **event_time:** shore_pass_exit
-- **eligible_status:** out_time is not null
-- **missing_data:** a missing in_time is not a crew member who stayed ashore; it is a return nobody wrote down. Report returns separately as unknown.
-- **availability:** labelled
-- **caveat:** Written by a person at the gate, so this is a recording of an exit rather than a measurement of one. No manifest inference.
+- **event_time:** shore_pass_exit (event-dictionary quality `unavailable`: legacy app verification, zero movement evidence)
+- **eligible_status:** no shore-pass row is movement evidence
+- **missing_data:** Not computed. Shore-pass out_time/in_time were stamped by the old app-verify endpoint (out_time=now, in_time=expires_at), so a set value is not an exit and a missing one is not a crew member still ashore.
+- **availability:** unavailable
+- **caveat:** Legacy app verification with zero movement evidence (owner decision, 29 Nov 2026). Shown as not available rather than as a count; no other source is substituted. Where a stored value is displayed it is labelled "App pass verified (legacy, not movement)". Nothing is deleted or rewritten.
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## booking_activity — Cab bookings placed
 
@@ -98,7 +98,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## trips_started — Trips started
 
@@ -114,7 +114,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## trips_completed — Trips completed
 
@@ -130,7 +130,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## sign_on_off — Confirmed sign-on and sign-off events
 
@@ -146,7 +146,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## sos_raised — SOS raised
 
@@ -162,7 +162,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 5
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## incidents_reported — Incidents
 
@@ -178,7 +178,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 5
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## incidents_resolved — Incidents resolved
 
@@ -194,7 +194,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 5
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## welfare_engagement — Welfare engagement
 
@@ -210,7 +210,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 5
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## sign_ons — Confirmed sign-ons
 
@@ -226,7 +226,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## sign_offs — Confirmed sign-offs
 
@@ -242,7 +242,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## booked_seats — Booked passenger seats
 
@@ -258,7 +258,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## returned_seats — Returned-to-vessel passenger seats (operational proxy)
 
@@ -274,7 +274,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## estimated_ashore_seats — Current ashore passenger seats (operational estimate)
 
@@ -290,7 +290,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## ashore_uncertain_seats — Seats with incomplete or conflicting tracking
 
@@ -306,7 +306,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 
 ## pending_transfers — Planned transfers (not confirmed movement)
 
@@ -322,5 +322,5 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
-- **source_version:** 2026.10.27.1
+- **source_version:** 2026.11.29.1
 

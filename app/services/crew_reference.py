@@ -77,6 +77,22 @@ _COUNTRY_SPELLINGS = {
     "ZA": ("SOUTH AFRICA", "SOUTH AFRICAN"),
 }
 
+# ISO 3166-1 alpha-2 officially assigned codes, plus XK (Kosovo, issued on
+# passports). Strict writes use this so "XX" is a correctable 422 (M04-06).
+ISO_ALPHA2 = frozenset("""
+AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL
+BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV
+CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD
+GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM
+IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK
+LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW
+MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR
+PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS
+ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY
+UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW XK
+""".split())
+assert len(ISO_ALPHA2) == 250
+
 COUNTRY_ALIASES = {
     spelling: code
     for code, spellings in _COUNTRY_SPELLINGS.items()
@@ -96,7 +112,7 @@ def normalize_nationality(value: Optional[str], *, strict: bool = False) -> Opti
     cleaned = " ".join(cleaned.split())
     if not cleaned:
         return None
-    if len(cleaned) == 2 and cleaned.isalpha():
+    if len(cleaned) == 2 and cleaned.isalpha() and (not strict or cleaned in ISO_ALPHA2):
         return cleaned
     result = COUNTRY_ALIASES.get(cleaned)
     if result:

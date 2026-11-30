@@ -87,6 +87,7 @@ class IncidentCreate(IncidentBase):
 class IncidentResponse(IncidentBase):
     id: int
     incident_id: str
+    port_timezone: Optional[str] = None
     status: IncidentStatus
     vessel_id: Optional[int] = None
     vessel_name: Optional[str] = None
@@ -136,6 +137,7 @@ def _record_timeline(db: Session, incident: Incident, event_type: str, label: st
 
 
 def _serialize_incident(db: Session, incident: Incident) -> dict:
+    from app.services.port_time import strict_port_timezone
     from app.services import incident_taxonomy as tax
     from app.db.models.agent_profile import AgentProfile
     from app.db.models.vessel import Vessel
@@ -181,6 +183,8 @@ def _serialize_incident(db: Session, incident: Incident) -> dict:
         "reporter_id": incident.reporter_id,
         "trip_id": incident.trip_id,
         "port_name": incident.port_name,
+        # TZ-01: the incident's own port clock for every viewer.
+        "port_timezone": strict_port_timezone(db, port_id=incident.port_id, port_name=incident.port_name),
         "vessel_id": incident.vessel_id,
         "vessel_name": vessel_name,
         "resolved_at": incident.resolved_at,
@@ -523,7 +527,9 @@ async def update_incident_status(
     current_user = Depends(get_current_user)
 ):
     incident = await get_incident(id, db, current_user)
-    incident = db.query(Incident).filter(Incident.id == incident.id).with_for_update().first()
+    # populate_existing: the authorization read above left this row in the
+    # identity map; without a refresh a waiter would validate pre-lock state (F12-06).
+    incident = db.query(Incident).filter(Incident.id == incident.id).with_for_update().populate_existing().first()
     previous = incident.status
     if previous == status_update.status:
         return _serialize_incident(db, incident)
@@ -571,10 +577,13 @@ async def add_incident_note(
 ):
     incident = await get_incident(id, db, current_user)
     
+    # The author is the authenticated caller; a client-sent author_name is
+    # ignored so a note cannot be displayed under someone else's name (F12-05).
     note = IncidentNote(
         incident_id=incident.id,
         note=note_in.note,
-        author_name=note_in.author_name or current_user.name
+        author_user_id=current_user.id,
+        author_name=getattr(current_user, "name", None),
     )
     
     db.add(note)
@@ -901,6 +910,7 @@ def agent_safety_report_records(
     current_user = Depends(get_current_user),
 ):
     """Newest-first safety records for a current vessel or historical call."""
+    from app.services.port_time import call_port_timezone
     if current_user.role != "agent":
         raise HTTPException(status_code=403, detail="Only agents can view reports")
     from app.db.models.crew_sos import CrewSos
@@ -949,6 +959,7 @@ def agent_safety_report_records(
             "etd": call.etd,
             "berth": None,
             "port_name": call.port_name,
+            "port_timezone": call_port_timezone(db, call),
         }
     else:
         assert vessel is not None
@@ -1007,11 +1018,20 @@ def agent_safety_report_records(
         CrewSos.id.in_([k["id"] for k in selected if k["kind"] == "sos"])
     ).all()
 
+    from functools import lru_cache
+    from app.services.port_time import strict_port_timezone
+
+    @lru_cache(maxsize=None)
+    def record_zone(port_id, port_name):
+        # TZ-01: each safety record keeps its own port clock.
+        return strict_port_timezone(db, port_id=port_id, port_name=port_name)
+
     records = [
         {
             "kind": "incident",
             "id": item.id,
             "reference": item.incident_id,
+            "port_timezone": record_zone(item.port_id, item.port_name),
             "title": item.title,
             "status": item.status.value,
             "severity": item.severity,
@@ -1025,6 +1045,7 @@ def agent_safety_report_records(
             "kind": "sos",
             "id": item.id,
             "reference": f"SOS-{item.id}",
+            "port_timezone": record_zone(item.port_id, item.port_name),
             "title": "SOS Alert",
             "status": item.status,
             "severity": "high",

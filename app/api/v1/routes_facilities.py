@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from app.db.session import get_db
 from app.db.models.vendors import Vendors
 from app.api.v1.routes_auth import get_current_user
-from app.services.port_time import normalize_working_days
+from app.services.port_time import normalize_working_days, strict_port_timezone
 from app.services.vendor_ranking import (
     apply_vendor_commission_ranking,
     vendor_category_text,
@@ -39,12 +39,33 @@ class FacilityOut(BaseModel):
     menu_items: Optional[List[str]] = None
     best_for: Optional[str] = None
     category: Optional[str] = None
+    # F06-06: open/close times are the port's wall clock in this IANA zone.
+    port_id: Optional[int] = None
+    port_timezone: Optional[str] = None
 
     class Config:
         from_attributes = True
 
 
-def _vendor_to_facility(v: Vendors) -> FacilityOut:
+def _scope_port(db: Session, current_user, port_id: Optional[int]) -> Optional[int]:
+    """F06-05: crew lists need a crew-available port; staff keep the optional filter."""
+    if getattr(current_user, "role", None) == "crew":
+        from app.api.v1.routes_ports import require_crew_port
+        return require_crew_port(db, port_id=port_id).id
+    return port_id
+
+
+def _facilities(db: Session, vendors) -> List[FacilityOut]:
+    zones: dict = {}
+    out = []
+    for v in vendors:
+        if v.port_id not in zones:
+            zones[v.port_id] = strict_port_timezone(db, port_id=v.port_id) if v.port_id else None
+        out.append(_vendor_to_facility(v, zones[v.port_id]))
+    return out
+
+
+def _vendor_to_facility(v: Vendors, port_timezone: Optional[str] = None) -> FacilityOut:
     other = v.other_information or {}
     images = (
         v.images
@@ -74,6 +95,8 @@ def _vendor_to_facility(v: Vendors) -> FacilityOut:
         menu_items=v.menu_items or [],
         best_for=other.get("best_for", ""),
         category=other.get("category", v.category),
+        port_id=v.port_id,
+        port_timezone=port_timezone,
     )
 
 
@@ -87,6 +110,7 @@ def get_massage_wellness(
         Vendors.status == "Active",
         vendor_category_text().in_(["massage", "wellness"]),
     )
+    port_id = _scope_port(db, current_user, port_id)
     if port_id:
         query = query.filter(Vendors.port_id == port_id)
     vendors = page_all(
@@ -94,7 +118,7 @@ def get_massage_wellness(
         collection="routes_facilities.get_massage_wellness.0",
         label="Massage wellness",
     )
-    return [_vendor_to_facility(v) for v in vendors]
+    return _facilities(db, vendors)
 
 
 @router.get("/shopping-utility", response_model=List[FacilityOut])
@@ -107,6 +131,7 @@ def get_shopping_utility(
         Vendors.status == "Active",
         vendor_category_text().in_(["shopping", "utility"]),
     )
+    port_id = _scope_port(db, current_user, port_id)
     if port_id:
         query = query.filter(Vendors.port_id == port_id)
     vendors = page_all(
@@ -114,7 +139,7 @@ def get_shopping_utility(
         collection="routes_facilities.get_shopping_utility.0",
         label="Shopping utility",
     )
-    return [_vendor_to_facility(v) for v in vendors]
+    return _facilities(db, vendors)
 
 
 @router.get("/{facility_id}", response_model=FacilityOut)
@@ -130,4 +155,10 @@ def get_facility_by_id(
     ).first()
     if not vendor:
         raise HTTPException(status_code=404, detail="Facility not found")
-    return _vendor_to_facility(vendor)
+    if getattr(current_user, "role", None) == "crew":
+        # A hidden or unpublished port's venue is not a crew destination.
+        try:
+            _scope_port(db, current_user, vendor.port_id)
+        except HTTPException:
+            raise HTTPException(status_code=404, detail="Facility not found")
+    return _facilities(db, [vendor])[0]

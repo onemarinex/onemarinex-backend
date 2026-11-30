@@ -120,6 +120,7 @@ def _post_template_message(
     template_name: str,
     body_params: List[str],
     button_params: Optional[List[str]] = None,
+    *, on_reference=None, on_rejected=None,
 ) -> bool:
     url = f"{GRAPH_BASE}/{settings.WHATSAPP_API_VERSION}/{settings.WHATSAPP_PHONE_NUMBER_ID}/messages"
     payload = {
@@ -169,9 +170,13 @@ def _post_template_message(
             timeout=10.0,
         )
         if response.status_code >= 400:
+            # A 4xx is Meta definitively refusing the message, so a retry
+            # cannot duplicate it; a 5xx may have been processed and is not.
+            if on_rejected and response.status_code < 500:
+                on_rejected()
             logger.warning(
-                "WhatsApp send failed template=%s status=%s body=%s",
-                template_name, response.status_code, response.text,
+                "WhatsApp send failed template=%s status=%s",
+                template_name, response.status_code,
             )
             return False
         # Log successes too — otherwise a delivered send leaves no trace and
@@ -186,13 +191,17 @@ def _post_template_message(
             message_id = (response.json().get("messages") or [{}])[0].get("id", "")
         except Exception:
             pass
+        if not isinstance(message_id, str) or not re.fullmatch(r"[A-Za-z0-9._:+/=-]{1,255}", message_id):
+            message_id = ""
+        if on_reference and message_id:
+            on_reference(message_id)
         logger.info(
             "WhatsApp send accepted template=%s to=***%s message_id=%s",
             template_name, to[-4:], message_id or "<none>",
         )
         return True
-    except Exception:
-        logger.exception("WhatsApp send raised template=%s", template_name)
+    except Exception as exc:
+        logger.error("WhatsApp send raised template=%s error_type=%s", template_name, type(exc).__name__)
         return False
 
 
@@ -201,6 +210,7 @@ def send_whatsapp_template(
     template_name: str,
     body_params: List[str],
     button_params: Optional[List[str]] = None,
+    *, on_reference=None, on_rejected=None,
 ) -> bool:
     if not settings.WHATSAPP_ENABLED:
         # Used to return silently. A disabled flag and a broken integration
@@ -226,7 +236,10 @@ def send_whatsapp_template(
             template_name, len(raw_phone or ""),
         )
         return False
-    return _post_template_message(to, template_name, body_params, button_params)
+    if on_reference is None and on_rejected is None:
+        return _post_template_message(to, template_name, body_params, button_params)
+    return _post_template_message(to, template_name, body_params, button_params,
+                                  on_reference=on_reference, on_rejected=on_rejected)
 
 
 # Translates booking_service.STATUS_LABELS' internal/operational wording
@@ -253,57 +266,57 @@ def _status(value) -> str:
 # --- One wrapper per approved template. Param order must match the exact
 # order the template was approved with in Meta Business Manager. ---
 
-def notify_crew_package_trip_state(phone, status, trip_id, trip_type, pickup, passengers, duration) -> bool:
+def notify_crew_package_trip_state(phone, status, trip_id, trip_type, pickup, passengers, duration, **options) -> bool:
     return send_whatsapp_template(
         phone, "crew_package_trip_state",
-        [_status(status), trip_id, trip_type, pickup, passengers, duration],
+        [_status(status), trip_id, trip_type, pickup, passengers, duration], **options,
     )
 
 
-def notify_crew_coordinated_transfer_trip_state(phone, status, trip_id, trip_type, pickup, drop, passengers) -> bool:
+def notify_crew_coordinated_transfer_trip_state(phone, status, trip_id, trip_type, pickup, drop, passengers, **options) -> bool:
     return send_whatsapp_template(
         phone, "crew_coordinated_transfer_trip_state",
-        [_status(status), trip_id, trip_type, pickup, drop, passengers],
+        [_status(status), trip_id, trip_type, pickup, drop, passengers], **options,
     )
 
 
-def notify_aggregator_trip_request(phone, trip_id, trip_type, pickup, passengers, duration) -> bool:
+def notify_aggregator_trip_request(phone, trip_id, trip_type, pickup, passengers, duration, **options) -> bool:
     return send_whatsapp_template(
         phone, "aggregator_trip_request",
-        [trip_id, trip_type, pickup, passengers, duration],
+        [trip_id, trip_type, pickup, passengers, duration], **options,
     )
 
 
-def notify_aggregator_coordinated_transfer_trip_request(phone, trip_id, trip_type, pickup, drop, passengers) -> bool:
+def notify_aggregator_coordinated_transfer_trip_request(phone, trip_id, trip_type, pickup, drop, passengers, **options) -> bool:
     # Approved template name is spelled "transer" (not "transfer") — verbatim per Meta Business Manager.
     return send_whatsapp_template(
         phone, "aggregator_coordinated_transer_trip_request",
-        [trip_id, trip_type, pickup, drop, passengers],
+        [trip_id, trip_type, pickup, drop, passengers], **options,
     )
 
 
-def notify_driver_alloted(phone, trip_id, driver_name, vehicle, pickup_address, contact) -> bool:
+def notify_driver_alloted(phone, trip_id, driver_name, vehicle, pickup_address, contact, **options) -> bool:
     # 4th field relabeled "Pickup" (was "Pickup Time") in Meta Business
     # Manager — now sends the pickup address/location, not the scheduled time.
     return send_whatsapp_template(
         phone, "driver_alloted_state",
-        [trip_id, driver_name, vehicle, pickup_address, contact],
+        [trip_id, driver_name, vehicle, pickup_address, contact], **options,
     )
 
 
-def notify_driver_arrival(phone, trip_id) -> bool:
-    return send_whatsapp_template(phone, "driver_arrival", [trip_id])
+def notify_driver_arrival(phone, trip_id, **options) -> bool:
+    return send_whatsapp_template(phone, "driver_arrival", [trip_id], **options)
 
 
-def notify_facility_reached(phone, trip_id, passengers, facility) -> bool:
-    return send_whatsapp_template(phone, "facility_reached", [trip_id, passengers, facility])
+def notify_facility_reached(phone, trip_id, passengers, facility, **options) -> bool:
+    return send_whatsapp_template(phone, "facility_reached", [trip_id, passengers, facility], **options)
 
 
-def notify_trip_rejection(phone) -> bool:
-    return send_whatsapp_template(phone, "trip_rejection", [])
+def notify_trip_rejection(phone, **options) -> bool:
+    return send_whatsapp_template(phone, "trip_rejection", [], **options)
 
 
-def notify_submit_review(phone, review_url: Optional[str] = None) -> bool:
+def notify_submit_review(phone, review_url: Optional[str] = None, **options) -> bool:
     """Send the post-trip review prompt.
 
     `review_url` is accepted from the caller, but this template's only
@@ -328,21 +341,21 @@ def notify_submit_review(phone, review_url: Optional[str] = None) -> bool:
         )
         url = default_url
 
-    return send_whatsapp_template(phone, "submit_review", [url])
+    return send_whatsapp_template(phone, "submit_review", [url], **options)
 
 
-def notify_sos_crew_in_danger(phone) -> bool:
-    return send_whatsapp_template(phone, "sos_message_to_crew_in_danger", [])
+def notify_sos_crew_in_danger(phone, **options) -> bool:
+    return send_whatsapp_template(phone, "sos_message_to_crew_in_danger", [], **options)
 
 
-def notify_sos_crew_and_admin(phone, trip_id, crew_name, vessel, location) -> bool:
+def notify_sos_crew_and_admin(phone, trip_id, crew_name, vessel, location, **options) -> bool:
     return send_whatsapp_template(
         phone, "sos_message_to_crew_and_admin",
-        [trip_id, crew_name, vessel, location],
+        [trip_id, crew_name, vessel, location], **options,
     )
 
 
-def notify_sos_aggregator(phone, trip_id, location, time_str, lat=None, lng=None) -> bool:
+def notify_sos_aggregator(phone, trip_id, location, time_str, lat=None, lng=None, **options) -> bool:
     # The approved template has a "Navigate to location" URL button (index 0)
     # that Meta rejects the send without a dynamic parameter for — confirmed
     # via a live test send: "(#131008) Button at index 0 of type Url requires
@@ -352,13 +365,13 @@ def notify_sos_aggregator(phone, trip_id, location, time_str, lat=None, lng=None
     return send_whatsapp_template(
         phone, "sos_message_to_aggregator",
         [trip_id, location, time_str],
-        button_params=[button_value],
+        button_params=[button_value], **options,
     )
 
 
-def notify_return_reminder(phone) -> bool:
-    return send_whatsapp_template(phone, "return_reminder", [])
+def notify_return_reminder(phone, **outcome) -> bool:
+    return send_whatsapp_template(phone, "return_reminder", [], **outcome)
 
 
-def notify_critical_return_reminder(phone) -> bool:
-    return send_whatsapp_template(phone, "critical_return_reminder", [])
+def notify_critical_return_reminder(phone, **outcome) -> bool:
+    return send_whatsapp_template(phone, "critical_return_reminder", [], **outcome)

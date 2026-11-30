@@ -4,10 +4,10 @@ from __future__ import annotations
 import base64
 import io
 import math
-from datetime import datetime, timezone, timedelta
 from html import escape
 from pathlib import Path
 import reportlab
+from app.services.report_time import stamp, period
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle
@@ -96,30 +96,6 @@ def number(value, suffix="", digits=0):
     return f"{value:,.{digits}f}{separator}{suffix}"
 
 
-def stamp(value, date_only=False):
-    if not value:
-        return "Not recorded"
-    try:
-        dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
-        if dt.tzinfo is None:
-            return "Not recorded"
-        return dt.astimezone(timezone.utc).strftime("%d %b %Y" if date_only else "%d %b %Y %H:%M UTC")
-    except (TypeError, ValueError):
-        return "Not recorded"
-
-
-def period(payload):
-    window = payload.get("period") or {}
-    if not window:
-        return "Period not provided"
-    end = window.get("end")
-    try:
-        end = end if isinstance(end, datetime) else datetime.fromisoformat(str(end).replace("Z", "+00:00"))
-        end -= timedelta(microseconds=1)
-    except (TypeError, ValueError):
-        pass
-    return f"{stamp(window.get('start'), True)} - {stamp(end, True)}"
-
 
 def safe_logo(value):
     if not isinstance(value, str) or not value.startswith(("data:image/png;base64,", "data:image/jpeg;base64,")) or len(value) > 7_000_000:
@@ -190,7 +166,7 @@ class ReportCanvas(Canvas):
         self.line(MARGIN, 48, PAGE_W - MARGIN, 48)
         if self.report_identity.get("fictional"):
             draw_text(self, "Illustrative Demo Data - Not Actual Fleet Records", MARGIN, 55, WIDTH, size=7, bold=True, color=NAVY)
-        suffix = " (inclusive dates, UTC)" if self.report_identity.get("period_has_end", True) else ""
+        suffix = " (inclusive port-local dates)" if self.report_identity.get("period_has_end", True) else ""
         draw_text(self, self.report_identity["period"] + suffix, MARGIN, 35, WIDTH * .7, size=6.2, max_lines=1)
         self.setFont(FONT, 6.6)
         self.setFillColor(MUTED)

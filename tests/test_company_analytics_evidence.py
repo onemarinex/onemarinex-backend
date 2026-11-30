@@ -9,8 +9,8 @@ dictionary**, recording assignment-linked passengers, verified exit/return
 events, and unknown counts separately.
 
 That holds today, but by construction rather than by rule, and construction is
-the kind of thing a later metric quietly breaks. `actually_ashore` counts
-distinct `ShorePass` rows -- one per person, each a recorded exit -- and the
+the kind of thing a later metric quietly breaks. `actually_ashore` is not
+computed (shore-pass out_time is legacy app verification, not an exit), and the
 company aggregates never read `num_passengers`, `crew_ashore`, or any
 cab-derived estimate. These tests fail if that changes.
 
@@ -53,11 +53,13 @@ class CompanyAnalyticsEvidenceTests(unittest.TestCase):
                         "verified per-person evidence, not seats -- see audit R05.",
                     )
 
-    def test_the_ashore_figure_counts_shore_passes_one_per_person(self):
+    def test_shore_pass_stamps_are_not_counted_as_anyone_ashore(self):
+        """Owner decision, 29 Nov 2026: out_time is legacy app verification."""
+        from app.services import company_aggregates
+
+        self.assertNotIn("actually_ashore", company_aggregates.COMPUTABLE_FIGURES)
         source = (BACKEND / "app/services/company_aggregates.py").read_text()
-        block = source[source.index("def _shore_pass_figure"):]
-        block = block[:block.index("def ", 10)]
-        self.assertIn("func.count(func.distinct(ShorePass.id))", block)
+        self.assertNotIn("ShorePass.out_time", source)
 
     def test_company_analytics_has_its_own_event_dictionary(self):
         """R05 asks for a *separate* approved dictionary, not the agent's."""
