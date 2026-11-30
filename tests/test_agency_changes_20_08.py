@@ -81,7 +81,7 @@ class _Base(unittest.TestCase):
         base = dict(name=_uniq("MV"), imo_number=_uniq("IMO"),
                     vessel_type="Bulk Carrier", berth_assignment=None,
                     flag="India", agency_name=None, agent_id=None,
-                    eta=NOW, etd=NOW + timedelta(days=2))
+                    eta=NOW, etd=NOW + timedelta(days=2), expected_revision=None)
         base.update(kw)
         return SimpleNamespace(**base)
 

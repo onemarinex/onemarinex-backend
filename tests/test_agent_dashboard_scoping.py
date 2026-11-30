@@ -34,6 +34,24 @@ def _uniq(prefix):
     return f"{prefix}-{uuid.uuid4().hex[:10]}"
 
 
+def _reach_pickup(db, booking):
+    from app.db.models.driver_magic_link import DriverMagicLink, DriverMagicLinkReachEvent
+    from app.services.magic_link_service import _default_itinerary_stops
+
+    stops = _default_itinerary_stops(booking)
+    link = DriverMagicLink(booking_id=booking.id, token=_uniq("tok"), itinerary_stops=stops)
+    db.add(link)
+    db.flush()
+    for stop in stops:
+        if stop["type"] == "pickup":
+            db.add(DriverMagicLinkReachEvent(
+                magic_link_id=link.id, stop_id=stop["id"], stop_name=stop["name"],
+                latitude=stop.get("lat") or 0, longitude=stop.get("lng") or 0,
+            ))
+    db.flush()
+    db.expire(booking)
+
+
 class AgentDashboardScopingTests(unittest.TestCase):
     def setUp(self):
         self.connection = engine.connect()
@@ -73,17 +91,16 @@ class AgentDashboardScopingTests(unittest.TestCase):
 
         self.db.add(VesselCrew(vessel_id=vessel.id, name="Test Crew", rank="AB", hp_id=hpid))
 
-        for _ in range(crew_ashore):
-            # Ashore means signed out and not signed back in. A pass with no
-            # out_time was issued but never used, and must not be counted --
-            # that is what made the live tile read 112.
-            self.db.add(ShorePass(
-                crew_profile_id=crew.id, shore_pass_id=_uniq("SP"),
-                out_time=datetime.utcnow() - timedelta(hours=2),
-            ))
+        # A legacy app-verification stamp (out_time set, no in_time) on every
+        # agent: it is not movement, so it must never add to crew ashore.
+        self.db.add(ShorePass(
+            crew_profile_id=crew.id, shore_pass_id=_uniq("SP"),
+            out_time=datetime.utcnow() - timedelta(hours=2),
+        ))
 
+        bookings = []
         for _ in range(live_trips):
-            self.db.add(
+            bookings.append(
                 CabBooking(
                     booking_id=_uniq("CAB"),
                     crew_id=crew.id,
@@ -104,6 +121,12 @@ class AgentDashboardScopingTests(unittest.TestCase):
                     status=BookingStatus.ON_TRIP,
                 )
             )
+        self.db.add_all(bookings)
+        self.db.flush()
+        # Ashore evidence is a reached pickup stop. All trips carry the same
+        # crew member, so crew_ashore is 0 or 1 person.
+        for booking in bookings[:crew_ashore]:
+            _reach_pickup(self.db, booking)
 
         self.db.flush()
         return SimpleNamespace(id=agent.id, role="agent", agent_profile=agent_profile), vessel
@@ -207,11 +230,11 @@ if __name__ == "__main__":
 
 
 class CrewAshoreDefinitionTests(unittest.TestCase):
-    """A pass that was issued but never used is not a crew member on the quay.
+    """No shore pass is a crew member on the quay.
 
     The live tile read 112 because it counted every shore pass without an
-    in_time, including pending ones nobody signed out on, so the number only
-    ever grew.
+    in_time. Owner decision, 29 Nov 2026: out_time/in_time are legacy
+    app-verification stamps, so none of them count, used or not.
     """
 
     def setUp(self):
@@ -251,10 +274,10 @@ class CrewAshoreDefinitionTests(unittest.TestCase):
 
         self.assertEqual(self.ashore_for(agent), 0)
 
-    def test_signed_out_and_not_back_is_counted(self):
+    def test_a_legacy_out_time_stamp_is_not_counted(self):
         agent = self.make(out=datetime.utcnow() - timedelta(hours=3), back=None)
 
-        self.assertEqual(self.ashore_for(agent), 1)
+        self.assertEqual(self.ashore_for(agent), 0)
 
     def test_returned_crew_is_not_counted(self):
         agent = self.make(out=datetime.utcnow() - timedelta(hours=3),

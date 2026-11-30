@@ -37,32 +37,17 @@ class ReviewOut(BaseModel):
 
 # ── Endpoints ─────────────────────────────────────────────────────────────────
 
-@router.post("/", response_model=ReviewOut)
+@router.post("/", status_code=410)
 def submit_review(
     payload: ReviewCreate,
-    db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Submit a crew review for a hotel or restaurant."""
-    review = VenueReview(
-        venue_type=payload.venue_type,
-        venue_id=payload.venue_id,
-        user_id=current_user.id,
-        rating=payload.rating,
-        review_text=payload.review_text,
-    )
-    db.add(review)
-    db.commit()
-    db.refresh(review)
-
-    return ReviewOut(
-        id=review.id,
-        venue_type=review.venue_type,
-        venue_id=review.venue_id,
-        rating=review.rating,
-        review_text=review.review_text,
-        reviewer_name=current_user.name or current_user.email,
-        created_at=review.created_at,
+    """PD-04 / F06-03: new standalone QR/manual venue reviews are disabled.
+    Facilities are rated from a completed ride (owner-only booking review);
+    historical venue_reviews rows are kept untouched."""
+    raise HTTPException(
+        status_code=410,
+        detail="Venue reviews are no longer accepted here. Rate the facilities you visited from Ride History after a completed trip.",
     )
 
 
@@ -71,8 +56,12 @@ def get_reviews(
     venue_type: str = Query(..., pattern="^(hotel|restaurant|sightseeing|pub)$"),
     venue_id: int = Query(...),
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Get all reviews for a specific hotel or restaurant."""
+    """Historical venue reviews: Super Admin only (PD-04 — public, crew,
+    aggregator and facility browsing is not a feature)."""
+    if current_user.role != "superadmin":
+        raise HTTPException(status_code=403, detail="Venue reviews are not publicly available")
     reviews = page_all(
         db.query(VenueReview)
         .filter(
@@ -94,7 +83,8 @@ def get_reviews(
                 venue_id=r.venue_id,
                 rating=r.rating,
                 review_text=r.review_text,
-                reviewer_name=user.name or user.email if user else "Crew Member",
+                # F06-03: never fall back to the reviewer's email.
+                reviewer_name=(user.name if user else None) or "Crew Member",
                 created_at=r.created_at,
             )
         )

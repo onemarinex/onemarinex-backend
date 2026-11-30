@@ -5,8 +5,7 @@ Configured via environment:
     SMTP_FROM (default no-reply@heyports.com), SMTP_USE_TLS (default true),
     SUPPORT_EMAIL (default support@heyports.com)
 
-When SMTP_HOST is unset (local dev), messages are logged instead of sent so
-flows remain testable without a mail server.
+When SMTP_HOST is unset, delivery fails without logging message contents.
 """
 import logging
 import os
@@ -37,7 +36,7 @@ def send_email(
     html_body: Optional[str] = None,
     reply_to: Optional[str] = None,
 ) -> bool:
-    """Send an email; returns True on success.
+    """Send an email; returns True only if SMTP accepts all recipients.
 
     Never raises — callers (SOS, contact, resets) must not fail because the
     mail server is down; failures are logged for ops follow-up.
@@ -48,12 +47,7 @@ def send_email(
         return False
 
     if not is_configured():
-        logger.warning(
-            "SMTP not configured — email not sent.\n  To: %s\n  Subject: %s\n  Body:\n%s",
-            ", ".join(recipients), subject, body,
-        )
-        # Dev convenience: also echo to stdout so local flows are visible.
-        print(f"[EMAIL:DEV] to={recipients} subject={subject!r}\n{body}")
+        logger.warning("SMTP not configured — email not sent")
         return False
 
     msg = EmailMessage()
@@ -72,11 +66,14 @@ def send_email(
                 server.starttls()
             if SMTP_USER:
                 server.login(SMTP_USER, SMTP_PASSWORD)
-            server.send_message(msg)
-        logger.info("Email sent to %s: %s", recipients, subject)
+            refused = server.send_message(msg)
+        if refused:
+            logger.warning("SMTP refused one or more email recipients")
+            return False
+        logger.info("Email accepted by SMTP")
         return True
-    except Exception:
-        logger.exception("Failed to send email to %s (%s)", recipients, subject)
+    except Exception as exc:
+        logger.error("Email send failed (%s)", type(exc).__name__)
         return False
 
 
@@ -91,6 +88,7 @@ def send_sos_alert(
     port_name: Optional[str],
     lat: Optional[float],
     lng: Optional[float],
+    recipient: Optional[str] = None,
 ) -> bool:
     """SOS alert to the ship's configured email + HeyPorts support."""
     location = "Location not available"
@@ -110,7 +108,7 @@ def send_sos_alert(
         "— HeyPorts Safety"
     )
     return send_email(
-        [ship_email, SUPPORT_EMAIL],
+        [recipient] if recipient is not None else [ship_email, SUPPORT_EMAIL],
         f"SOS ALERT — {crew_name}{f' ({vessel})' if vessel else ''}",
         body,
         reply_to=crew_email,
@@ -156,3 +154,15 @@ def send_password_reset_code(*, to: str, name: Optional[str], code: str) -> bool
         "— HeyPorts"
     )
     return send_email(to, "HeyPorts password reset code", body)
+
+
+def send_driver_setup_code(*, to: str, name: Optional[str], code: str, hours: int) -> bool:
+    body = (
+        f"Hi {name or 'there'},\n\n"
+        "Your transport provider has set up (or reset) your HeyPorts driver account.\n\n"
+        f"Your one-time setup code is: {code}\n\n"
+        "Open the HeyPorts driver login, choose \"Have a setup code?\", and "
+        f"choose your own password. The code works once and expires in {hours} hours.\n\n"
+        "— HeyPorts"
+    )
+    return send_email(to, "Set up your HeyPorts driver account", body)

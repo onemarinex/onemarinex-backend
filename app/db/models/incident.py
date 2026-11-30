@@ -132,6 +132,9 @@ class IncidentNote(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     incident_id = Column(Integer, ForeignKey("incidents.id", ondelete="CASCADE"))
+    # Authenticated writer (F12-05). Null for legacy notes, whose provenance is
+    # unknown. No FK on purpose: the identity must outlive the user row.
+    author_user_id = Column(Integer, nullable=True)
     author_name = Column(String(255), nullable=True)
     note = Column(Text, nullable=False)
     created_at = Column(UTCDateTime, default=datetime.utcnow)

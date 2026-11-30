@@ -11,6 +11,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException, UploadFile
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
 from starlette.datastructures import Headers
 
 from app.api.v1.routes_files import MAX_UPLOAD_BYTES, read_private_file, upload_file
@@ -58,6 +61,28 @@ class FileUploadTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as error:
             self.run_upload(file)
         self.assertEqual(error.exception.status_code, 415)
+
+    def test_file_contents_must_match_the_declared_type(self):
+        file = UploadFile(filename="report.pdf", file=io.BytesIO(b"not a PDF"), headers=Headers({"content-type": "application/pdf"}))
+        with patch("app.api.v1.routes_files.save_fileobj") as save:
+            with self.assertRaises(HTTPException) as error:
+                self.run_upload(file)
+        self.assertEqual(error.exception.status_code, 415)
+        save.assert_not_called()
+
+    def test_supported_signatures_are_accepted(self):
+        for content_type, image_format in (
+            ("application/pdf", "PDF"),
+            ("image/jpeg", "JPEG"),
+            ("image/png", "PNG"),
+            ("image/webp", "WEBP"),
+        ):
+            with self.subTest(content_type=content_type), patch("app.api.v1.routes_files.save_fileobj", return_value="stored"):
+                buffer = io.BytesIO()
+                Image.new("RGB", (2, 2), "white").save(buffer, format=image_format)
+                data = buffer.getvalue()
+                file = UploadFile(filename="test", file=io.BytesIO(data), headers=Headers({"content-type": content_type}))
+                self.assertEqual(self.run_upload(file)["size"], len(data))
 
     def test_oversize_upload_is_rejected(self):
         file = UploadFile(filename="huge.pdf", file=io.BytesIO(b"x" * (MAX_UPLOAD_BYTES + 1)), headers=Headers({"content-type": "application/pdf"}))
@@ -168,6 +193,19 @@ class PrivateStorageTests(unittest.TestCase):
 
 
 class PrivateFileRouteTests(unittest.TestCase):
+    def test_generated_private_url_resolves_through_the_mounted_router(self):
+        from app.api.v1.routes_files import router
+
+        app = FastAPI()
+        app.include_router(router, prefix="/api/v1/files")
+        with patch.object(storage, "read_bytes", return_value=(b"synthetic", "application/pdf")):
+            url = storage.resolve("private://docs/test.pdf")
+            response = TestClient(app).get(url)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b"synthetic")
+        self.assertEqual(response.headers["cache-control"], "private, no-store")
+        self.assertEqual(response.headers["x-content-type-options"], "nosniff")
+
     def test_a_forged_token_is_a_404_and_not_a_hint(self):
         with self.assertRaises(HTTPException) as error:
             read_private_file("not-a-token")

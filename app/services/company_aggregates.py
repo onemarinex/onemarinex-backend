@@ -308,36 +308,9 @@ def eligible_crew(db: Session, *, company_id: int, period: Optional['Period'] = 
     return _suppressed(definition, query.scalar() or 0)
 
 
-def _shore_pass_figure(db, *, metric_key, company_id, time_column, period=None):
-    from app.db.models.shore_pass import ShorePass
-    from app.db.models.vessel_call import VesselCall
-
-    definition = metric(metric_key)
-    query = (
-        db.query(func.count(func.distinct(ShorePass.id)))
-        .join(VesselCall, VesselCall.id == ShorePass.vessel_call_id)
-    )
-    query = tenure_scoped(
-        db, query, company_id=company_id,
-        vessel_column=VesselCall.vessel_id, occurred_column=time_column,
-        period=period,
-    )
-    return _suppressed(definition, query.scalar() or 0)
-
-
-def actually_ashore(db: Session, *, company_id: int, period: Optional['Period'] = None) -> Figure:
-    """Crew whose exit was written down at the gate.
-
-    A recording of an exit, not a measurement of one. A missing return is not
-    a crew member still ashore; it is a return nobody recorded, which is why
-    the return figure is separate rather than subtracted from this.
-    """
-    from app.db.models.shore_pass import ShorePass
-
-    return _shore_pass_figure(
-        db, metric_key="actually_ashore", company_id=company_id,
-        time_column=ShorePass.out_time, period=period,
-    )
+# actually_ashore has no computation. Shore-pass out_time is a legacy
+# app-verification stamp, not a gate exit (owner decision, 29 Nov 2026), so the
+# metric is unavailable and the section reports it as "not available".
 
 
 def incidents_reported(db: Session, *, company_id: int, period: Optional['Period'] = None) -> Figure:
@@ -475,7 +448,6 @@ READY_FIGURES = {
 LABELLED_FIGURES = {
     "qualifying_calls": qualifying_calls,
     "eligible_crew": eligible_crew,
-    "actually_ashore": actually_ashore,
     "incidents_reported": incidents_reported,
     "incidents_resolved": incidents_resolved,
 }

@@ -304,7 +304,9 @@ class CrewAshoreTests(_Base):
 
         self.assertEqual(self._count([member]), 0)
 
-    def test_an_open_shore_pass_still_counts(self):
+    def test_a_legacy_shore_pass_stamp_is_not_movement(self):
+        """Owner decision, 29 Nov 2026: out_time was stamped by app
+        verification, never by a gate, so an "open" pass counts nobody."""
         member = self.crew()
         self.db.add(ShorePass(
             crew_profile_id=member.profile.id, shore_pass_id=_uniq("SP"),
@@ -312,18 +314,17 @@ class CrewAshoreTests(_Base):
         ))
         self.db.flush()
 
-        self.assertEqual(self._count([member]), 1)
+        self.assertEqual(self._count([member]), 0)
 
-    def test_one_person_with_both_counts_once(self):
-        """Pass rows were counted, not people."""
+    def test_one_person_on_two_trips_counts_once(self):
+        """Trips are counted as people, and a legacy pass adds nobody."""
         member = self.crew()
+        self.db.add(ShorePass(
+            crew_profile_id=member.profile.id, shore_pass_id=_uniq("SP"),
+            out_time=datetime.now(timezone.utc) - timedelta(hours=2),
+        ))
         for _ in range(2):
-            self.db.add(ShorePass(
-                crew_profile_id=member.profile.id, shore_pass_id=_uniq("SP"),
-                out_time=datetime.now(timezone.utc) - timedelta(hours=2),
-            ))
-        self.db.flush()
-        self._trip(member, status=BookingStatus.ON_TRIP)
+            self._reach(self._trip(member, status=BookingStatus.ON_TRIP), "pickup")
 
         self.assertEqual(self._count([member]), 1)
 

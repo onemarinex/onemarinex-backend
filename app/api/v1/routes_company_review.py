@@ -195,6 +195,9 @@ def _decide(db, claim_id, current_user, action, **kwargs):
     claim, company_name = _load(db, claim_id)
     from app.services.company_fleet_identity import lock_claim_identity
     claim = lock_claim_identity(db, claim_id)
+    if action is claims.approve_claim:
+        from app.db.fleet_schema import require_fleet_constraint
+        require_fleet_constraint(db)
     try:
         action(db, claim=claim, actor=current_user, **kwargs)
     except ClaimConflict as conflict:
@@ -390,6 +393,8 @@ class AccessRequestReviewOut(BaseModel):
     # Set only while a grant is live, so the queue distinguishes an approved
     # request from one whose grant has since been revoked or has run out.
     grant_active: bool = False
+    # TZ-01: the requested call's own clock for wall-time display and edits.
+    port_timezone: Optional[str] = None
 
 
 class GrantIn(BaseModel):
@@ -398,6 +403,13 @@ class GrantIn(BaseModel):
     # is refused by the service.
     effective_start: Optional[datetime] = None
     effective_end: Optional[datetime] = None
+
+
+def _call_zone(db: Session, call_id) -> Optional[str]:
+    from app.db.models.vessel_call import VesselCall
+    from app.services.port_time import call_port_timezone
+
+    return call_port_timezone(db, db.get(VesselCall, call_id)) if call_id else None
 
 
 def _serialize_request(db: Session, row, company_name: str) -> AccessRequestReviewOut:
@@ -423,6 +435,7 @@ def _serialize_request(db: Session, row, company_name: str) -> AccessRequestRevi
         requested_by_user_id=row.requested_by_user_id,
         decided_at=row.decided_at, decision_reason=row.decision_reason,
         grant_id=row.grant_id, grant_active=active,
+        port_timezone=_call_zone(db, row.vessel_call_id),
     )
 
 

@@ -27,6 +27,7 @@ scripts/*
 !scripts/preflight_release_zero.py
 !scripts/preflight_release_one.py
 !scripts/preflight_release_four.py
+!scripts/release_readiness_check.py
 !scripts/reconcile_confirmed_assignment_records.py
 !scripts/preflight_assignment_scoped_operations.py
 !scripts/audit_safety_record_vessel_names.py
@@ -37,6 +38,7 @@ scripts/*
 !scripts/seed_test_logins.py
 !scripts/seed_shore_leave_dev.py
 !scripts/seed_company_dashboard_dev.py
+!scripts/publish_welfare_surveys.py
 apply_port_id_migration.py
 migrations/
 seeds/

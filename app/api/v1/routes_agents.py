@@ -9,12 +9,16 @@ from typing import Optional
 from datetime import datetime, timedelta, date as _date, timezone as dt_timezone
 
 from app.db.session import get_db
-from app.services.assignment_ref import resolve_crew_identifier
+from app.services.assignment_ref import (
+    assignment_for_ref,
+    looks_like_assignment_ref,
+    resolve_crew_identifier,
+)
 from app.db.models.agent_profile import AgentProfile
 from app.db.models.vessel import Vessel
 from app.db.models.cab_booking import CabBooking, BookingStatus
 from app.db.models.incident import Incident, IncidentStatus
-from app.db.models.shore_pass import ShorePass
+from app.db.models.shore_pass import LEGACY_APP_VERIFICATION_LABEL, ShorePass
 from app.db.models.crew_sos import CrewSos
 from app.db.models.crew_profile import CrewProfile
 from app.db.models.crew_assignment import CrewAssignment
@@ -120,6 +124,26 @@ LIVE_TRIP_STATUSES = [
 ]
 
 
+def _manifest_profile_ids(db: Session, vessel_ids: list[int], hp_ids: list[str]) -> list[int]:
+    """Profiles on these vessels' manifests: by legacy alias, or by exact assignment link.
+
+    F05-07: new accounts carry no legacy alias, so the assignment link (made
+    only on an exact passport+nationality match) is the other way in.
+    """
+    ids = set()
+    if hp_ids:
+        ids.update(cp.id for cp in db.query(CrewProfile.id).filter(CrewProfile.hpid.in_(hp_ids)).all())
+    if vessel_ids:
+        ids.update(
+            row.crew_profile_id
+            for row in db.query(CrewAssignment.crew_profile_id)
+            .join(VesselCrew, VesselCrew.id == CrewAssignment.vessel_crew_id)
+            .filter(VesselCrew.vessel_id.in_(vessel_ids), CrewAssignment.crew_profile_id.isnot(None))
+            .all()
+        )
+    return sorted(ids)
+
+
 def _agent_scope(db: Session, agent_user_id: int) -> tuple[list[int], list[int]]:
     """Vessels this agent owns, and the crew profiles sailing on them.
 
@@ -136,13 +160,7 @@ def _agent_scope(db: Session, agent_user_id: int) -> tuple[list[int], list[int]]
         for c in db.query(VesselCrew.hp_id).filter(VesselCrew.vessel_id.in_(vessel_ids)).all()
         if c.hp_id
     ]
-    if not hp_ids:
-        return vessel_ids, []
-
-    crew_profile_ids = [
-        cp.id for cp in db.query(CrewProfile.id).filter(CrewProfile.hpid.in_(hp_ids)).all()
-    ]
-    return vessel_ids, crew_profile_ids
+    return vessel_ids, _manifest_profile_ids(db, vessel_ids, hp_ids)
 
 
 # --- Routes ---
@@ -158,7 +176,6 @@ def get_agent_profile(
     agent_profile = current_user.agent_profile
     if not agent_profile:
         raise HTTPException(status_code=404, detail="Agent profile not found")
-    
     return {
         "id": agent_profile.id,
         "name": current_user.name,
@@ -185,17 +202,23 @@ def update_agent_profile(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    if current_user.role != "agent":
+    current_user = db.query(User).filter(User.id == current_user.id).populate_existing().with_for_update().first()
+    if not current_user or current_user.role != "agent":
         raise HTTPException(status_code=403, detail="Only agents can update this profile")
     
     agent_profile = current_user.agent_profile
     if not agent_profile:
         raise HTTPException(status_code=404, detail="Agent profile not found")
+    if body.assigned_port is not None and body.assigned_port != agent_profile.assigned_port:
+        raise HTTPException(status_code=403, detail="Only a Super Admin can change the assigned port")
     
     # Update User fields
     if body.name is not None:
         current_user.name = body.name
     if body.email is not None:
+        if body.email != current_user.email:
+            from app.services.auth_sessions import revoke_all_sessions
+            revoke_all_sessions(db, current_user.id, "user")
         current_user.email = body.email
     if body.mobile_number is not None:
         current_user.mobile_number = body.mobile_number
@@ -207,8 +230,6 @@ def update_agent_profile(
         agent_profile.contact_person = body.contact_person
     if body.location is not None:
         agent_profile.location = body.location
-    if body.assigned_port is not None:
-        agent_profile.assigned_port = body.assigned_port
     if body.profile_image is not None:
         agent_profile.profile_image = body.profile_image
         
@@ -289,12 +310,8 @@ def get_dashboard_data(
     from app.services.vessel_lifecycle import (
         belongs_to_call,
         current_call_for,
-        synchronize_vessel_lifecycle,
     )
 
-    owned_vessels = db.query(Vessel).filter(Vessel.agent_id == current_user.id).all()
-    if synchronize_vessel_lifecycle(db, owned_vessels):
-        db.commit()
 
     # 1. Stats
     vessels_query = db.query(Vessel).filter(Vessel.agent_id == current_user.id)
@@ -419,11 +436,7 @@ def get_dashboard_data(
         # Get crew HPIDs for this vessel
         crew_hpids = [c.hp_id for c in db.query(VesselCrew).filter(VesselCrew.vessel_id == v.id).all() if c.hp_id]
 
-        vessel_crew_ids = []
-        if crew_hpids:
-            vessel_crew_ids = [
-                cp.id for cp in db.query(CrewProfile.id).filter(CrewProfile.hpid.in_(crew_hpids)).all()
-            ]
+        vessel_crew_ids = _manifest_profile_ids(db, [v.id], crew_hpids)
 
         # 1. Ongoing Trips
         ongoing_trips = 0
@@ -705,11 +718,7 @@ def _get_agent_crew_profile_ids(db: Session, agent_user_id: int) -> list[int]:
         ).all()
         if c.hp_id
     ]
-    if not crew_hpids:
-        return []
-    return [
-        cp.id for cp in db.query(CrewProfile).filter(CrewProfile.hpid.in_(crew_hpids)).all()
-    ]
+    return _manifest_profile_ids(db, vessel_ids, crew_hpids)
 
 
 def _get_agent_crew_hpids(db: Session, agent_user_id: int) -> list[str]:
@@ -795,7 +804,6 @@ def get_agent_bookings(
         CabBooking.started_at,
         CabBooking.trip_completed_at,
         CabBooking.completed_at,
-        CabBooking.otp,
         CabBooking.helpline_number,
         CabBooking.agent_number,
         CabBooking.scheduled_time,
@@ -883,7 +891,6 @@ def get_agent_bookings(
                 "driver_accepted_at": booking.driver_accepted_at,
                 "trip_started_at": booking.trip_started_at or booking.started_at,
                 "trip_completed_at": booking.trip_completed_at or booking.completed_at,
-                "otp": booking.otp,
                 "helpline_number": booking.helpline_number or booking.agent_number,
                 "scheduled_time": booking.scheduled_time,
                 "created_at": booking.created_at,
@@ -918,12 +925,81 @@ class AgentCrewDetailOut(BaseModel):
     mapping_status: Optional[str] = None
     shore_pass_status: Optional[str] = None
     shore_pass_id: Optional[int] = None
+    # Kept for compatibility. These are legacy app-verification stamps, never
+    # gate movement; shore_pass_times_label says so whenever either is set.
     shore_pass_out_time: Optional[datetime] = None
     shore_pass_in_time: Optional[datetime] = None
+    shore_pass_times_label: Optional[str] = None
+    shore_pass_movement_evidence: bool = False
     shore_pass_expires_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True
+
+
+def _legacy_times_label(shore_pass):
+    if shore_pass and (shore_pass.out_time or shore_pass.in_time):
+        return LEGACY_APP_VERIFICATION_LABEL
+    return None
+
+
+def _agent_crew_detail_for_ref(db, current_user, ref, vessel_id):
+    """HP-07/08/16: the exact assignment and call an opaque reference names.
+
+    Authorised by the agency stamped on that call, not by today's roster, so a
+    historical reference shows its own call and never a newer one; another
+    agency's reference, a wrong vessel_id or an unstamped call get the same 404
+    as an unknown one. No legacy hpid is returned.
+    """
+    not_found = HTTPException(status_code=404, detail="Crew not found in your vessels")
+    assignment = assignment_for_ref(db, ref)
+    call = assignment.vessel_call if assignment is not None else None
+    agency_id = db.query(AgentProfile.id).filter(
+        AgentProfile.user_id == current_user.id
+    ).scalar()
+    if (
+        call is None
+        or agency_id is None
+        or call.agency_id != agency_id
+        or (vessel_id is not None and call.vessel_id != vessel_id)
+    ):
+        raise not_found
+    vessel = call.vessel
+    vessel_crew = assignment.vessel_crew
+    profile = assignment.crew_profile
+    shore_pass = (
+        db.query(ShorePass)
+        .filter(ShorePass.crew_assignment_id == assignment.id)
+        .order_by(ShorePass.created_at.desc(), ShorePass.id.desc())
+        .first()
+    )
+    mapping_status = vessel_crew.status if vessel_crew else ("Mapped" if profile else "Pending")
+    return AgentCrewDetailOut(
+        id=profile.id if profile else assignment.id,
+        full_name=profile.full_name if profile else assignment.crew_name,
+        rank=(profile.rank if profile else assignment.rank) or "",
+        nationality=profile.nationality if profile else assignment.nationality,
+        passport_number=profile.passport_number if profile else None,
+        date_of_birth=profile.date_of_birth if profile else None,
+        hpid=None,
+        reference=assignment.public_ref,
+        current_port=call.port_name,
+        vessel=call.vessel_name,
+        vessel_id=call.vessel_id,
+        vessel_name=call.vessel_name,
+        imo_number=call.imo_number,
+        vessel_type=vessel.vessel_type if vessel else None,
+        status=mapping_status,
+        shore_pass_eligible=bool(assignment.shore_pass_eligible),
+        expiry_date=vessel_crew.expiry_date if vessel_crew else None,
+        mapping_status=mapping_status,
+        shore_pass_status=shore_pass.status if shore_pass else None,
+        shore_pass_id=shore_pass.id if shore_pass else None,
+        shore_pass_out_time=shore_pass.out_time if shore_pass else None,
+        shore_pass_in_time=shore_pass.in_time if shore_pass else None,
+        shore_pass_times_label=_legacy_times_label(shore_pass),
+        shore_pass_expires_at=shore_pass.expires_at if shore_pass else None,
+    )
 
 
 @router.get("/crew/{hp_id}", response_model=AgentCrewDetailOut)
@@ -936,8 +1012,10 @@ def get_agent_crew_detail(
     if current_user.role != "agent":
         raise HTTPException(status_code=403, detail="Only agents can access this")
 
-    # Accepts the opaque reference or the legacy identifier. Translation only:
-    # the agent-ownership filter below is unchanged and still does the work.
+    if looks_like_assignment_ref(hp_id):
+        return _agent_crew_detail_for_ref(db, current_user, hp_id, vessel_id)
+
+    # Legacy identifier only from here: the agent-ownership filter does the work.
     hp_id = resolve_crew_identifier(db, hp_id)
 
     query = (
@@ -1011,6 +1089,7 @@ def get_agent_crew_detail(
         shore_pass_id=shore_pass.id if shore_pass else None,
         shore_pass_out_time=shore_pass.out_time if shore_pass else None,
         shore_pass_in_time=shore_pass.in_time if shore_pass else None,
+        shore_pass_times_label=_legacy_times_label(shore_pass),
         shore_pass_expires_at=shore_pass.expires_at if shore_pass else None,
     )
 
@@ -1182,16 +1261,13 @@ def shore_leave_report(
 
     # The printed dates are the port's calendar, not UTC's — the same clock the
     # ETA and ETD on the sheet are shown against.
-    from app.db.models.port_rule import PortRule
-    from app.services.port_time import as_port_local, resolve_port_timezone
-
-    _configured = db.query(PortRule.timezone).filter(
-        PortRule.port_name == (call.port_name or agent_profile.assigned_port)
-    ).first()
-    _zone_name, _zone = resolve_port_timezone(
-        call.port_name or agent_profile.assigned_port,
-        _configured[0] if _configured else None,
-    )
+    from zoneinfo import ZoneInfo
+    from app.services.port_time import as_port_local, strict_port_timezone
+    _zone_name = strict_port_timezone(db, port_id=call.port_id,
+        port_name=call.port_name or agent_profile.assigned_port)
+    if not _zone_name:
+        raise HTTPException(409, "The report port time zone is unavailable.")
+    _zone = ZoneInfo(_zone_name)
     period_start_label = as_port_local(period_start, _zone).date().isoformat()
     period_end_label = as_port_local(period_end, _zone).date().isoformat()
     resolved_date = period_end_label
@@ -1202,29 +1278,15 @@ def shore_leave_report(
     from app.services import crew_linkage
 
     roster = crew_linkage.vessel_call_roster(db, call)
-    crew_profile_ids = roster.profile_ids
     eligible_keys = roster.eligible_keys
 
-    # Shore passes predate vessel-call ownership. Use them only for the current
-    # call; historical reports must not guess which concurrent assignment a
-    # profile-level pass belonged to.
-    passes = (
-        db.query(ShorePass)
-        .filter(
-            ShorePass.crew_profile_id.in_(crew_profile_ids),
-            ShorePass.vessel_call_id == call.id,
-            ShorePass.out_time >= day_start,
-            ShorePass.out_time < day_end,
-        )
-        .all()
-        if crew_profile_ids and call.ended_at is None
-        else []
-    )
+    # Shore passes are not read here. Their out_time/in_time were only ever
+    # stamped by legacy app verification (owner decision, 29 Nov 2026), so they
+    # are not movement and put nobody ashore or back aboard.
 
-    # A trip belongs to the day it ran. That is what a shore pass's out_time
-    # already means, and anchoring trips on created_at instead disagreed with
-    # it: a cab booked at 23:50 and driven after midnight landed wholly on the
-    # earlier day, while one booked the night before and driven this morning
+    # A trip belongs to the day it ran. Anchoring trips on created_at instead
+    # misplaced them: a cab booked at 23:50 and driven after midnight landed
+    # wholly on the earlier day, while one booked the night before and driven this morning
     # was left out of this day entirely.
     #
     # A trip that never started put nobody ashore and has no running time, so
@@ -1297,11 +1359,9 @@ def shore_leave_report(
 
     # Every departure ashore, as (person, left_at, came_back_at, is_back).
     #
-    # "Went ashore" is a count of people, not of paperwork. A stamped out_time
-    # proves it, and so does a trip that actually ran: a shore pass approved but
-    # never signed out used to leave crew counted as aboard while their cab was
-    # running, which is how the report could read "0 went ashore" beside
-    # completed trips.
+    # "Went ashore" is a count of people, not of paperwork: a trip that
+    # actually ran. A shore pass is paperwork, and its legacy out_time is an
+    # app-verification stamp, not an exit, so it counts nobody.
     #
     # is_back is tracked separately from came_back_at because the two answer
     # different questions. A completed cab ride proves the crew member is back
@@ -1333,10 +1393,6 @@ def shore_leave_report(
     # distinguishes that from two cabs of four, so the figure is an upper bound
     # on how many went ashore, exact only when each crew member rides once.
     departures: List[tuple] = []
-    for p in passes:
-        if p.out_time:
-            person = roster.key_for_profile(p.crew_profile_id)
-            departures.append((person, p.out_time, p.in_time, p.in_time is not None))
     # Whether a trip's riders are still off the ship is decided by the same
     # per-stop reach events the dashboard tile uses, so the report and the tile
     # cannot disagree in front of the agent. A trip that started but carries no
@@ -1370,8 +1426,8 @@ def shore_leave_report(
     ashore_crew = {person for person, _, _, _ in departures if person is not None}
     crew_went_ashore = len(ashore_crew)
 
-    # Still ashore means an unfinished departure — signed out with no sign-in,
-    # or a cab that started and has not completed. Reading returns off
+    # Still ashore means an unfinished departure: a cab that started and has
+    # not completed. Reading returns off
     # shore-pass in_time alone was asymmetric with a "went ashore" count that
     # also honours trips: crew who took a cab ashore and back had no pass to
     # sign, so the report showed them gone for good beside their own completed
@@ -1400,8 +1456,8 @@ def shore_leave_report(
     # both halves; they are reported separately as `still_ashore`.
     #
     # How each person's time is measured. Their departures are merged, then the
-    # merged lengths summed. Merging is what stops a cab ride booked *during* a
-    # shore pass from being counted twice, since it is not extra time off the
+    # merged lengths summed. Merging is what stops two overlapping cab rides
+    # from being counted twice, since the overlap is not extra time off the
     # ship. Summing the merged pieces — rather than taking the envelope from
     # first departure to last return — is what stops the hours a crew member
     # spent back aboard between two separate trips from being billed as shore
@@ -1629,6 +1685,7 @@ class MovementOut(BaseModel):
     signed_on_at: Optional[datetime] = None
     signed_off_at: Optional[datetime] = None
     ended_at: Optional[datetime] = None
+    port_timezone: Optional[str] = None  # TZ-01: the call's own zone (additive)
     # True when this call already held the person, so the agent can see that
     # nothing new was issued rather than wondering why no reference changed.
     reused_existing: bool = False
@@ -1649,6 +1706,9 @@ def _agent_vessel(db: Session, current_user, vessel_id: int):
 
 
 def _movement_out(assignment, *, reused: bool) -> "MovementOut":
+    from sqlalchemy.orm import object_session
+    from app.services.port_time import call_port_timezone
+
     return MovementOut(
         assignment_id=assignment.id,
         vessel_call_id=assignment.vessel_call_id,
@@ -1658,6 +1718,7 @@ def _movement_out(assignment, *, reused: bool) -> "MovementOut":
         signed_on_at=assignment.signed_on_at,
         signed_off_at=assignment.signed_off_at,
         ended_at=assignment.ended_at,
+        port_timezone=call_port_timezone(object_session(assignment), assignment.vessel_call) if object_session(assignment) is not None else None,
         reused_existing=reused,
     )
 

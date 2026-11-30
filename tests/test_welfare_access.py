@@ -6,6 +6,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 import app.db.base  # noqa: F401
+from app.db.models.port_rule import PortRule
 from app.db.models.port import Port
 from app.db.models.port_geography import PortGeography
 from app.db.models.user import User
@@ -16,15 +17,15 @@ from app.services.welfare_access import may_access_welfare_aggregate
 @pytest.fixture
 def db():
     engine = create_engine("sqlite://")
-    for model in (User, Port, PortGeography, WelfareOrganization, WelfareMembership, WelfareScope, WelfareScopePort):
+    for model in (User, Port, PortGeography, PortRule, WelfareOrganization, WelfareMembership, WelfareScope, WelfareScopePort):
         model.__table__.create(engine)
     with Session(engine) as session:
         session.add_all([
             User(id=1, email="demo@example.invalid", hashed_password="not-a-password"),
             Port(id=1, name="Example", code="example", canonical_key="example"),
             Port(id=2, name="Other", code="other", canonical_key="other"),
-            WelfareOrganization(id=1, legal_name="Example", status="ACTIVE", verified_at=datetime.now(timezone.utc), verified_by_user_id=1),
-            WelfareOrganization(id=2, legal_name="Other", status="ACTIVE", verified_at=datetime.now(timezone.utc), verified_by_user_id=1),
+            WelfareOrganization(id=1, legal_name="Example", normalized_name="EXAMPLE", status="ACTIVE", verified_at=datetime.now(timezone.utc), verified_by_user_id=1),
+            WelfareOrganization(id=2, legal_name="Other", normalized_name="OTHER", status="ACTIVE", verified_at=datetime.now(timezone.utc), verified_by_user_id=1),
         ])
         session.flush()
         session.add_all([
@@ -121,7 +122,38 @@ def test_migration_creates_tables_and_can_run_after_startup_create_all():
 def test_activation_requires_recorded_verification(db):
     from sqlalchemy.exc import IntegrityError
 
-    db.add(WelfareOrganization(legal_name="Unverified", status="ACTIVE"))
+    db.add(WelfareOrganization(legal_name="Unverified", normalized_name="UNVERIFIED", status="ACTIVE"))
     with pytest.raises(IntegrityError):
         db.flush()
     db.rollback()
+
+
+def test_observed_calls_are_scoped_and_do_not_treat_missing_coverage_as_zero(db):
+    from fastapi import HTTPException, Response
+    from app.api.v1.routes_welfare_calls import observed_calls
+    from app.db.models.vessel_call import VesselCall
+
+    VesselCall.__table__.create(db.bind)
+    start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    end = datetime(2025, 2, 1, tzinfo=timezone.utc)
+    actor = db.query(User).filter_by(id=1).one()
+    args = dict(organization_id=1, response=Response(), start=start, end=end,
+                port_id=1, db=db, user=actor)
+    result = observed_calls(**args)
+    assert result["recorded_call_rows"] is None
+    assert result["coverage"] == "unknown"
+    db.add_all([
+        VesselCall(vessel_name="Example", port_id=1, created_at=start, started_at=start, status="ACTIVE"),
+        VesselCall(vessel_name="End boundary", port_id=1, created_at=end, started_at=end, status="ACTIVE"),
+        VesselCall(vessel_name="Other port", port_id=2, created_at=start, started_at=start, status="ACTIVE"),
+    ])
+    db.flush()
+    result = observed_calls(**args)
+    assert result["recorded_call_rows"] == 1
+    assert args["response"].headers["cache-control"] == "private, no-store"
+    with pytest.raises(HTTPException) as denied:
+        observed_calls(**{**args, "port_id": 2})
+    assert denied.value.status_code == 403
+    with pytest.raises(HTTPException) as invalid:
+        observed_calls(**{**args, "start": start.replace(tzinfo=None)})
+    assert invalid.value.status_code == 422
