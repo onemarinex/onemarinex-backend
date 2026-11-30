@@ -60,14 +60,13 @@ def _as_aware(dt: Optional[datetime]) -> Optional[datetime]:
 
 
 def _shore_pass_ended_at(sp: ShorePass) -> Optional[datetime]:
-    """When the shore leave ended: crew checked back in, or the pass expired."""
+    """When the shore leave ended: the pass expired.
+
+    in_time is not read: it is a legacy app-verification stamp (a copy of the
+    expiry at verify time), never a recorded return aboard.
+    """
     now = _utcnow()
-    in_time = _as_aware(sp.in_time)
     expires = _as_aware(sp.expires_at)
-    # Some legacy approvals pre-fill in_time with the future expiry time. That
-    # is still an active shore leave until the timestamp is actually reached.
-    if in_time and in_time <= now:
-        return in_time
     if expires and expires <= now:
         return expires
     return None  # still out / not expired -> active

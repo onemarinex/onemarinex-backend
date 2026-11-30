@@ -1,0 +1,184 @@
+"""Building an empty database: the supported paths give the same schema.
+
+The Alembic history is not replayable from base (root revision 0befe5cfff10
+ALTERs tables no revision creates), so the supported ways to build an empty
+database are the ones production uses:
+
+  A. start the app (`on_startup`: create_all, ensure_* guards, stamp head);
+  B. `python -m app.db.migrate` (create_all + stamp head), then start the app.
+
+This builds both on throwaway databases (each in its own process, because the
+app binds its engine to DATABASE_URL at import) and compares tables, columns,
+indexes, constraints, triggers and functions. It also pins the drift of B
+before the app first starts, and that a raw `alembic upgrade heads` on an
+empty database still fails, so a change to either shows up here.
+
+Opt-in: EMPTY_DB_BUILD_ADMIN_URL=postgresql://user:pass@127.0.0.1:port/postgres
+"""
+import os
+import pathlib
+import subprocess
+import sys
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+
+BACKEND = pathlib.Path(__file__).resolve().parent.parent
+ADMIN_URL = os.environ.get("EMPTY_DB_BUILD_ADMIN_URL")
+STARTUP = (
+    "import app.main as m; m.scheduler.start=lambda *a,**k:None; "
+    "m.scheduler.add_job=lambda *a,**k:None; m.on_startup()"
+)
+# Guard-only objects that `app.db.migrate` (create_all + stamp) does not build;
+# the app's first startup adds them.
+GUARD_ONLY = {
+    ("extension", "extension", "btree_gist"),
+    ("constraint", "chat_messages", "fk_chat_messages_reply_to_id"),
+    ("constraint", "crew_profiles", "fk_crew_profiles_selected_vessel_id"),
+    ("constraint", "incidents", "fk_incidents_vessel_id"),
+    ("index", "crew_assignments", "uq_crew_assignments_public_ref"),
+    *((kind, "vessel_role_claims", name) for kind in ("constraint", "index") for name in (
+        "uq_fleet_identity_role_period", "uq_vessel_role_claims_accepted_no_overlap")),
+    ("index", "vessel_role_claims", "uq_vessel_role_claims_no_overlap"),
+    ("constraint", "vessel_role_claims", "uq_vessel_role_claims_no_overlap"),
+    ("trigger", "vessel_role_claims", "company_fleet_identity_guard"),
+    *(("function", "function", name) for name in (
+        "canonical_fleet_imo", "guard_company_fleet_identity",
+        "reject_welfare_profile_audit_mutation", "reject_welfare_publication_mutation")),
+    ("trigger", "welfare_profile_audit", "immutable_welfare_profile_audit"),
+    *(("trigger", table, "immutable_welfare_publication") for table in (
+        "welfare_publication_policy", "welfare_publication_months", "welfare_publication_cohorts",
+        "welfare_published_responses", "welfare_publication_embargoes")),
+}
+
+
+@pytest.fixture
+def databases():
+    if not ADMIN_URL:
+        pytest.skip("Set EMPTY_DB_BUILD_ADMIN_URL to a disposable local PostgreSQL server")
+    admin = make_url(ADMIN_URL)
+    if admin.host != "127.0.0.1":
+        pytest.fail("Refusing to create databases on a non-local server")
+    control = create_engine(ADMIN_URL, isolation_level="AUTOCOMMIT")
+    names = []
+
+    def new():
+        name = "emptybuild_" + uuid4().hex[:12]
+        with control.connect() as connection:
+            connection.execute(text(f'CREATE DATABASE "{name}"'))
+        names.append(name)
+        return admin.set(database=name).render_as_string(hide_password=False)
+
+    try:
+        yield new
+    finally:
+        with control.connect() as connection:
+            for name in names:
+                connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        control.dispose()
+
+
+def run(url, *args):
+    env = {**os.environ, "DATABASE_URL": url}
+    return subprocess.run(args, cwd=BACKEND, env=env, capture_output=True, text=True, timeout=300)
+
+
+def python(url, *args):
+    result = run(url, sys.executable, *args)
+    assert result.returncode == 0, result.stderr[-3000:]
+    return result
+
+
+def alembic(url, *args):
+    return run(url, sys.executable, "-m", "alembic", *args)
+
+
+def snapshot(url):
+    queries = {
+        "column": """SELECT table_name, column_name || ' ' || udt_name || ' ' ||
+                COALESCE(character_maximum_length::text, '') || ' ' || is_nullable || ' ' ||
+                COALESCE(column_default, '')
+            FROM information_schema.columns WHERE table_schema = 'public'""",
+        "index": "SELECT tablename, indexname || ' ' || indexdef FROM pg_indexes WHERE schemaname = 'public'",
+        "constraint": """SELECT conrelid::regclass::text, conname || ' ' || pg_get_constraintdef(oid)
+            FROM pg_constraint WHERE connamespace = 'public'::regnamespace""",
+        "trigger": """SELECT tgrelid::regclass::text, tgname || ' ' || pg_get_triggerdef(oid)
+            FROM pg_trigger WHERE NOT tgisinternal""",
+        "function": """SELECT 'function', proname || ' ' || md5(pg_get_functiondef(oid))
+            FROM pg_proc p WHERE pronamespace = 'public'::regnamespace AND prokind = 'f'
+                AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e')""",
+        "extension": "SELECT 'extension', extname FROM pg_extension",
+        "table": """SELECT 'table', table_name FROM information_schema.tables
+            WHERE table_schema = 'public'""",
+    }
+    engine = create_engine(url)
+    try:
+        with engine.connect() as connection:
+            return {(kind, *row) for kind, sql in queries.items() for row in connection.execute(text(sql))}
+    finally:
+        engine.dispose()
+
+
+def names(rows):
+    """(kind, table, object name) -- for readable drift messages."""
+    return {(kind, table, detail.split(" ")[0]) for kind, table, detail in rows}
+
+
+def heads():
+    out = run(ADMIN_URL, sys.executable, "-m", "alembic", "heads").stdout
+    return {line.split()[0] for line in out.splitlines() if line.strip()}
+
+
+def current(url):
+    out = alembic(url, "current").stdout
+    return {line.split()[0] for line in out.splitlines() if line.strip()}
+
+
+def test_supported_empty_database_builds_match(databases):
+    startup_url, migrate_url = databases(), databases()
+
+    python(startup_url, "-c", STARTUP)
+    startup = snapshot(startup_url)
+    assert current(startup_url) == heads()
+    # The stamp is honest: replaying head against it changes nothing.
+    assert alembic(startup_url, "upgrade", "heads").returncode == 0
+    assert snapshot(startup_url) == startup
+
+    python(migrate_url, "-m", "app.db.migrate")
+    assert current(migrate_url) == heads()
+    before_boot = snapshot(migrate_url)
+    drift = names(startup ^ before_boot)
+    assert drift == GUARD_ONLY, f"unexpected drift: {sorted(drift ^ GUARD_ONLY)}"
+
+    python(migrate_url, "-c", STARTUP)
+    after_boot = snapshot(migrate_url)
+    assert after_boot == startup, f"drift: {sorted(names(after_boot ^ startup))}"
+
+
+def test_raw_alembic_replay_from_empty_is_unsupported(databases):
+    url = databases()
+    result = alembic(url, "upgrade", "heads")
+    assert result.returncode != 0
+    assert 'relation "rfq_quotes" does not exist' in result.stderr
+    assert current(url) == set()
+
+
+# Head before the 29 November remediation round, i.e. what a deployed database
+# booted by the previous release is stamped at.
+PREVIOUS_RELEASE = "d6f7a8b9c0d1"
+
+
+def test_guarded_database_at_previous_stamp_upgrades_cleanly(databases):
+    """Production boots first (guards add the new columns), then runs migrations.
+
+    So every migration a guard mirrors must tolerate its change already being
+    there; a plain add_column fails with DuplicateColumn and blocks the deploy.
+    """
+    url = databases()
+    python(url, "-c", STARTUP)
+    assert alembic(url, "stamp", "--purge", PREVIOUS_RELEASE).returncode == 0
+    result = alembic(url, "upgrade", "heads")
+    assert result.returncode == 0, result.stderr[-1500:]
+    assert current(url) == heads()

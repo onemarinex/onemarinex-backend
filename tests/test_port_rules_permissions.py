@@ -12,6 +12,7 @@ from app.db.models.port import Port
 from app.db.models.port_rule import PortRule
 from app.db.models.user import User
 from app.db.session import engine
+from app.services.port_identity import canonical_port_key
 
 
 class AgentPortRulePermissionTests(unittest.TestCase):
@@ -25,6 +26,7 @@ class AgentPortRulePermissionTests(unittest.TestCase):
         self.user = User(email=f"agent-{suffix}@example.com", hashed_password="x", role="agent")
         self.db.add_all([self.port, self.other, self.user])
         self.db.flush()
+        self.db.add(PortRule(port_name=canonical_port_key(self.port.name), timezone="Asia/Kolkata"))
         self.profile = AgentProfile(
             user_id=self.user.id, agency_name="Test Agency", location="Port",
             assigned_port=self.port.code,
@@ -94,7 +96,7 @@ class AgentSupportNumberIsolationTests(unittest.TestCase):
         self.trans = self.connection.begin()
         self.db = Session(bind=self.connection)
 
-        self.rule = PortRule(port_name="port_isolation_test",
+        self.rule = PortRule(port_name="port_isolation_test", timezone="Asia/Kolkata",
                              helpline_number="+91 1800 PORT", rules=[])
         self.db.add(self.rule)
         self.db.flush()

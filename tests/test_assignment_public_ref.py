@@ -260,6 +260,11 @@ class ResolutionTests(unittest.TestCase):
         self.rival = User(email=_uniq("rival") + "@e.com", hashed_password="x", role="agent")
         self.db.add_all([self.mine, self.rival])
         self.db.flush()
+        from app.db.models.agent_profile import AgentProfile
+        # HP-16: a reference is authorised by the agency stamped on its call.
+        self.rival_agency = AgentProfile(user_id=self.rival.id, agency_name="Rival", location="Vizag")
+        self.db.add(self.rival_agency)
+        self.db.flush()
         self.their_vessel = Vessel(
             agent_id=self.rival.id, name=_uniq("MV"), imo_number=_uniq("IMO"),
             vessel_type="Bulk Carrier",
@@ -274,6 +279,7 @@ class ResolutionTests(unittest.TestCase):
         self.db.flush()
         call = VesselCall(
             vessel_id=self.their_vessel.id, vessel_name=self.their_vessel.name,
+            agency_id=self.rival_agency.id,
         )
         self.db.add(call)
         self.db.flush()
@@ -332,7 +338,9 @@ class ResolutionTests(unittest.TestCase):
             db=self.db,
         )
         self.assertEqual(detail.full_name, "Their Crew")
-        self.assertEqual(detail.hpid, self.their_manifest.hp_id)
+        # HP-07: the exact assignment, and no legacy passport-derived alias.
+        self.assertIsNone(detail.hpid)
+        self.assertEqual(detail.reference, self.their_assignment.public_ref)
 
 
 class NotYetBackfilledTests(unittest.TestCase):

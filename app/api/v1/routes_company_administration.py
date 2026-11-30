@@ -1,13 +1,8 @@
 """Company administration. Tenant-bound assets and immutable access activity."""
 
 import base64
-import binascii
-import io
-import warnings
-from datetime import datetime
+from datetime import date, datetime
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel, Field
-from PIL import Image, UnidentifiedImageError
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.db.models.company_profile import CompanyProfile
@@ -20,6 +15,12 @@ from app.api.v1.routes_shipping_company import (
     _require_company_admin,
 )
 from app.api.v1.routes_company_staff import lock_admin, invite, InviteIn
+
+from app.services.branding_images import LogoIn, clean_logo
+from app.services.port_time import strict_port_timezone
+from app.services.report_time import local_period, validate_local_dates
+from app.db.models.vessel_call import VesselCall
+from app.api.v1.routes_company_intelligence import calls_query
 
 router = APIRouter()
 
@@ -48,42 +49,6 @@ def profile_out(company, profile):
 def profile(db: Session = Depends(get_db), context=Depends(current_company_member)):
     company, _ = context
     return profile_out(company, db.get(CompanyProfile, company.id))
-
-
-class LogoIn(BaseModel):
-    content: str = Field(max_length=2800000)
-
-
-def clean_logo(encoded):
-    try:
-        data = base64.b64decode(encoded, validate=True)
-        if not data or len(data) > 2000000:
-            raise ValueError()
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as image:
-                if (
-                    image.format not in ("PNG", "JPEG")
-                    or image.width * image.height > 16000000
-                ):
-                    raise ValueError()
-                image.load()
-                normalized = image.convert("RGBA")
-                normalized.thumbnail((1024, 1024))
-                output = io.BytesIO()
-                normalized.save(output, format="PNG")
-                return output.getvalue()
-    except (
-        ValueError,
-        binascii.Error,
-        UnidentifiedImageError,
-        OSError,
-        Image.DecompressionBombError,
-        Image.DecompressionBombWarning,
-    ):
-        raise HTTPException(
-            422, "Use a valid PNG or JPEG, at most 2 MB and 16 million pixels."
-        ) from None
 
 
 @router.put("/profile/logo")
@@ -149,11 +114,24 @@ def activity(
     offset: int = Query(0, ge=0),
     limit: int = Query(25, ge=1, le=100),
     action: str = Query("", max_length=80), start: datetime = None, end: datetime = None,
+    local_start_date: date = None, local_end_date: date = None, port_id: int = Query(None, gt=0),
     db: Session = Depends(get_db),
     context=Depends(current_company_member),
 ):
     company, member = context
     _require_company_admin(member)
+    has_local_dates = validate_local_dates(local_start_date, local_end_date)
+    ports = calls_query(db, company.id).with_entities(VesselCall.port_id, VesselCall.port_name).distinct().all()
+    candidates = {identifier: name for identifier, name in ports if identifier is not None}
+    selected_port = port_id if port_id is not None else (next(iter(candidates)) if len(candidates) == 1 else None)
+    if port_id is not None and port_id not in candidates:
+        raise HTTPException(404, "Company port clock is unavailable.")
+    zone = strict_port_timezone(db, port_id=selected_port) if selected_port is not None else None
+    if has_local_dates:
+        if zone is None:
+            raise HTTPException(422, "Select a company port with a reviewed timezone to filter global activity by local calendar dates.")
+        window = local_period(local_start_date, local_end_date, zone)
+        start, end = window.start, window.end
     if (start and start.tzinfo is None) or (end and end.tzinfo is None) or (start and end and end <= start):
         raise HTTPException(422, "Use a valid activity period with time zones.")
     query = (
@@ -162,7 +140,7 @@ def activity(
         .filter(
             CompanyAuditEvent.company_id == company.id,
             CompanyAuditEvent.target_type.in_(
-                ["company_membership", "company_branding"]
+                ["company_membership", "company_branding", "company_report"]
             ),
         )
     )
@@ -186,14 +164,17 @@ def activity(
                 "actor": name or "Former user",
                 "action": e.action,
                 "created_at": e.created_at,
+                "port_timezone": zone,
                 "changes": {
                     k: v
                     for k, v in (e.after_state or {}).items()
-                    if k in ("email", "role", "enabled", "has_logo")
+                    if k in ("email", "role", "enabled", "has_logo", "format", "inline")
                 },
             }
             for e, name in rows
         ],
+        "port_timezone": zone,
+        "clock_port_id": selected_port,
         "total": total,
         "offset": offset,
         "limit": limit,
@@ -220,7 +201,8 @@ def resend(
         raise HTTPException(
             409, "This invitation was accepted. Manage the member instead."
         )
-    # The existing send path rotates all pending tokens and rolls back on failure.
+    # Same path as a new invite: a new link, delivered after commit; earlier links
+    # die only once it is delivered (F13-02).
     return invite(
         InviteIn(email=row.email, role=row.role), db=db, context=context, actor=actor
     )
@@ -245,12 +227,12 @@ def invitation_page(offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, l
     company, member = context
     _require_company_admin(member)
     query = db.query(CompanyInvitation).filter_by(company_id=company.id)
-    return {"items":[{"id":r.id,"email":r.email,"role":r.role,"created_at":r.created_at,"expires_at":r.expires_at,"accepted_at":r.accepted_at,"revoked_at":r.revoked_at} for r in query.order_by(CompanyInvitation.id.desc()).offset(offset).limit(limit)],"total":query.count(),"offset":offset,"limit":limit}
+    return {"items":[{"id":r.id,"email":r.email,"role":r.role,"created_at":r.created_at,"expires_at":r.expires_at,"accepted_at":r.accepted_at,"revoked_at":r.revoked_at,"delivery_status":r.delivery_status} for r in query.order_by(CompanyInvitation.id.desc()).offset(offset).limit(limit)],"total":query.count(),"offset":offset,"limit":limit}
 
 
 @router.get("/profile/header-preview.pdf")
 def header_preview(db: Session = Depends(get_db), context=Depends(current_company_member)):
-    from datetime import datetime, timezone
+    from datetime import date, datetime, timezone
     from fastapi import Response
     from app.api.v1.routes_company_reports import ReportIn, prepare
     from app.services.company_pdf import render_report

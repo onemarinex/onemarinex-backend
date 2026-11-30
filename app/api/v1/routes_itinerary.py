@@ -20,10 +20,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.db.models.vendors import Vendors
-from app.db.models.port import Port
 from app.db.models.pricing_controls import PricingDuration, PricingRideType, PricingRule
 from app.db.models.vendor_tag import VendorTag
 from app.db.session import get_db
+from app.api.v1.routes_ports import require_crew_port
+from app.services.port_time import port_clock_snapshot, strict_port_timezone
+from app.services.vendor_ranking import apply_vendor_commission_ranking
 
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
@@ -118,31 +120,6 @@ def vendor_open_during(
 
     return False
 
-
-def vendor_is_currently_open(other_information: dict | None) -> bool:
-    if not other_information or not isinstance(other_information, dict):
-        return True
-    today = DAY_ABBREV.get(datetime.now().weekday(), "")
-    working_days = _normalize_days(other_information.get("working_days"))
-    if working_days and today not in working_days:
-        return False
-    opening = _parse_hhmm(other_information.get("open_time"))
-    closing = _parse_hhmm(other_information.get("close_time"))
-    if not opening and not closing:
-        return True
-    now = datetime.now()
-    now_minutes = now.hour * 60 + now.minute
-    if opening and closing:
-        open_min = opening[0] * 60 + opening[1]
-        close_min = closing[0] * 60 + closing[1]
-        return open_min <= now_minutes < close_min
-    if closing:
-        close_min = closing[0] * 60 + closing[1]
-        return now_minutes < close_min
-    if opening:
-        open_min = opening[0] * 60 + opening[1]
-        return now_minutes >= open_min
-    return True
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -356,22 +333,6 @@ def vendor_to_stop(vendor: Vendors) -> ItineraryStop:
         close_time=other.get("close_time"),
         working_days=other.get("working_days"),
     )
-
-
-def find_port(db: Session, port_id: Optional[int], port: Optional[str]) -> Optional[Port]:
-    """Find port by ID or name/code."""
-    if port_id:
-        return db.query(Port).filter(Port.id == port_id).first()
-    if port:
-        norm = port.strip()
-        if norm.isdigit():
-            return db.query(Port).filter(Port.id == int(norm)).first()
-        return (
-            db.query(Port)
-            .filter((Port.name.ilike(norm)) | (Port.code.ilike(norm)))
-            .first()
-        )
-    return None
 
 
 def get_distance_speed(db: Session, port_id: Optional[int], hours: float) -> Tuple[Optional[float], float]:
@@ -834,6 +795,35 @@ def pack_itinerary(
     return (tuned_stops, total_km, travel_minutes)
 
 
+# F06-08: a non-multi-visit tag appears at most once per itinerary, so a few
+# best-ranked venues per tag already give MAX_ITINERARIES distinct options.
+POOL_PER_TAG = MAX_ITINERARIES + 2
+POOL_PER_MULTI_VISIT_TAG = MAX_STOPS_PER_ITINERARY * 2
+
+
+def bound_candidate_pool(
+    stops: List[ItineraryStop], requested_tags: List[str], hours: float
+) -> List[ItineraryStop]:
+    """Keep the top-ranked stops per requested tag, preserving input rank order.
+
+    Stops whose own dwell already exceeds the time ashore can never be packed
+    (pack_itinerary counts every dwell), so they never take a pool slot. Input
+    is already opening-hours filtered and ranked; a stop kept for any tag keeps
+    all its tags, so tag coverage and diversity are preserved.
+    """
+    kept: set = set()
+    taken = {tag: 0 for tag in requested_tags}
+    for stop in stops:
+        if stop.avg_time_hours > hours * 1.05:
+            continue
+        for tag in get_matching_tags_for_stop(stop, requested_tags):
+            cap = POOL_PER_MULTI_VISIT_TAG if tag in MULTI_VISIT_TAGS else POOL_PER_TAG
+            if taken[tag] < cap:
+                taken[tag] += 1
+                kept.add(stop.vendor_id)
+    return [stop for stop in stops if stop.vendor_id in kept]
+
+
 def label_for(stops: List[ItineraryStop], number: int) -> str:
     """Generate a label for an itinerary."""
     if not stops:
@@ -887,21 +877,17 @@ def itinerary_catalog(
     db: Session = Depends(get_db),
 ):
     """Get catalog of vendors for a port, optionally filtered by tags."""
-    resolved_port = find_port(db, port_id, port)
+    # F06-05: one crew-available port; an unknown or hidden port is an error,
+    # never the whole multi-port catalogue.
+    resolved_port = require_crew_port(db, port_id=port_id, port_value=port)
     requested_tags = {
         item.strip().lower()
         for item in (tags or "").split(",")
         if item.strip()
     }
 
-    query = db.query(Vendors).filter(Vendors.status == "Active")
-    if resolved_port:
-        query = query.filter(Vendors.port_id == resolved_port.id)
-
-    vendors = query.order_by(
-        Vendors.commission_percentage.desc(),
-        Vendors.rating.desc(),
-        Vendors.id.asc(),
+    vendors = apply_vendor_commission_ranking(
+        db.query(Vendors).filter(Vendors.status == "Active", Vendors.port_id == resolved_port.id)
     ).all()
     stops = [vendor_to_stop(item) for item in vendors]
     
@@ -912,8 +898,8 @@ def itinerary_catalog(
         ]
 
     return ItineraryCatalogOut(
-        port_id=resolved_port.id if resolved_port else None,
-        port_name=resolved_port.name if resolved_port else None,
+        port_id=resolved_port.id,
+        port_name=resolved_port.name,
         total=len(stops),
         vendors=stops,
     )
@@ -931,25 +917,24 @@ def suggest_itinerary(body: ItinerarySuggestIn, db: Session = Depends(get_db)):
         raise HTTPException(status_code=422, detail="No tags provided")
     
     # ── 2. Find port ──
-    port = find_port(db, body.port_id, body.port)
-    if not port:
-        raise HTTPException(status_code=404, detail="Port not found")
+    port = require_crew_port(db, port_id=body.port_id, port_value=body.port)
     
     # ── 3. Get distance cap and speed ──
     km_cap, speed_kmph = get_distance_speed(db, port.id, body.hours)
     
     # ── 4. Get all vendors for this port ──
-    vendors = (
-        db.query(Vendors)
-        .filter(Vendors.status == "Active", Vendors.port_id == port.id)
-        .all()
-    )
-    
+    vendors = apply_vendor_commission_ranking(
+        db.query(Vendors).filter(Vendors.status == "Active", Vendors.port_id == port.id)
+    ).all()
+
     # ── 4a. Drop venues that are shut for the whole shore leave ──
     # This was disabled because the old check asked "is it open right now",
     # which wrongly excluded anywhere opening later in the day. It now checks
     # the whole window the crew are ashore.
-    window_start = datetime.now()
+    # Opening hours are port wall-clock times, so the window is too (F06-06).
+    window_start = port_clock_snapshot(
+        port.name, strict_port_timezone(db, port_id=port.id)
+    )["port_now"].replace(tzinfo=None)
     if body.start_time:
         parsed_start = _parse_hhmm(body.start_time)
         if parsed_start:
@@ -1008,8 +993,10 @@ def suggest_itinerary(body: ItinerarySuggestIn, db: Session = Depends(get_db)):
             seen_ids.add(stop.vendor_id)
             stops.append(stop)
     
-    # Sort by rating for quality
+    # Sort by rating for quality (stable over the commission ranking above)
     stops.sort(key=lambda s: s.rating or 0, reverse=True)
+    # F06-08: the planner's work is bounded by a per-tag pool, not the catalogue.
+    stops = bound_candidate_pool(stops, requested_tags, body.hours)
     
     # ── 7. Calculate fallback distance ──
     positive_distances = [

@@ -1,17 +1,4 @@
-"""Booking reviews belonged to whoever knew a booking id.
-
-Both routes checked the caller's *role* and never their relationship to the
-booking. A crew member with any completed booking's id could read its reviews
-— which carry the reviewer's full name — and could post one, which recomputes
-the driver's public rating. So the read leaked a name and the write moved a
-number strangers can see.
-
-Addressed by booking id, so the rule has to be the one `get_booking_details`
-already uses: owner or actively-invited, and a 404 rather than a 403, because
-whether somebody else's booking exists is not an answer either.
-
-Runs inside a transaction that is always rolled back.
-"""
+"""Completed trip reviews belong to the owner and are immutable per target."""
 
 import unittest
 import uuid
@@ -24,6 +11,8 @@ from sqlalchemy.orm import Session
 from app.api.v1.routes_crew import get_booking_reviews, submit_booking_review
 from app.db.models.aggregator_profile import AggregatorProfile
 from app.db.models.agent_profile import AgentProfile
+from app.db.models.driver_magic_link import DriverMagicLink, DriverMagicLinkReachEvent
+from app.db.models.driver import Driver
 from app.db.models.booking_invitation import BookingInvitation
 from app.db.models.booking_review import BookingReview
 from app.db.models.cab_booking import BookingStatus, CabBooking, VehicleType
@@ -45,7 +34,10 @@ class BookingReviewScopingTests(unittest.TestCase):
         self.db = Session(bind=self.connection)
 
         from app.db.models.port import Port
-        self.port_id = self.db.query(Port.id).order_by(Port.id).limit(1).scalar()
+        port = Port(name=_uniq("Review Port"), code=_uniq("review_port"), is_active=True)
+        self.db.add(port)
+        self.db.flush()
+        self.port_id = port.id
 
         self.owner, self.owner_profile = self.make_crew()
         self.guest, self.guest_profile = self.make_crew()
@@ -60,6 +52,17 @@ class BookingReviewScopingTests(unittest.TestCase):
         )
         self.db.add(self.booking)
         self.db.flush()
+
+        self.link = DriverMagicLink(booking_id=self.booking.id, token=_uniq("link"), itinerary_stops=[
+            {"id": "stop-2", "type": "facility", "name": "Recorded cafe"},
+            {"id": "stop-3", "type": "facility", "name": "Unreached"},
+            {"id": "trip_end", "type": "trip_end", "name": "Port"},
+        ])
+        self.db.add(self.link)
+        self.db.flush()
+        for stop in ["stop-2", "trip_end"]:
+            self.db.add(DriverMagicLinkReachEvent(magic_link_id=self.link.id, stop_id=stop,
+                        stop_name=stop, latitude=1, longitude=1))
 
         self.db.add(BookingInvitation(
             booking_id=self.booking.id,
@@ -94,12 +97,12 @@ class BookingReviewScopingTests(unittest.TestCase):
             booking_id=self.booking.booking_id, db=self.db, current_user=actor
         )
 
-    def write(self, actor):
+    def write(self, actor, stop_id="stop-2"):
         return submit_booking_review(
             booking_id=self.booking.booking_id,
             body=SimpleNamespace(
                 review_type="facility_stop", rating=4, review_text="Fine",
-                facility_stop_id="stop-2", facility_name="Shop", driver_id=None,
+                facility_stop_id=stop_id, facility_name="Shop", driver_id=None,
             ),
             db=self.db, current_user=actor,
         )
@@ -109,8 +112,11 @@ class BookingReviewScopingTests(unittest.TestCase):
     def test_the_owner_reads_their_own_reviews(self):
         self.assertEqual(len(self.read(self.owner)), 1)
 
-    def test_an_invited_crew_member_reads_them(self):
-        self.assertEqual(len(self.read(self.guest)), 1)
+    def test_invitation_does_not_grant_review_access(self):
+        for operation in (self.read, self.write):
+            with self.assertRaises(HTTPException) as error:
+                operation(self.guest)
+            self.assertEqual(error.exception.status_code, 404)
 
     def test_an_uninvolved_crew_member_is_told_nothing(self):
         with self.assertRaises(HTTPException) as error:
@@ -139,7 +145,7 @@ class BookingReviewScopingTests(unittest.TestCase):
             self.read(SimpleNamespace(id=user.id, role="agent"))
         self.assertEqual(error.exception.status_code, 404)
 
-    def test_the_booking_s_own_agency_may_read(self):
+    def test_the_booking_s_own_agency_cannot_browse_crew_reviews(self):
         user = User(email=_uniq("agent") + "@example.com", hashed_password="x", role="agent")
         self.db.add(user)
         self.db.flush()
@@ -158,7 +164,9 @@ class BookingReviewScopingTests(unittest.TestCase):
         self.booking.vessel_call_id = immutable_call(self.db, vessel, profile.id).id
         self.booking.agency_id = profile.id
         self.db.flush()
-        self.assertEqual(len(self.read(SimpleNamespace(id=user.id, role="agent"))), 1)
+        with self.assertRaises(HTTPException) as error:
+            self.read(SimpleNamespace(id=user.id, role="agent"))
+        self.assertEqual(error.exception.status_code, 404)
 
     def test_an_aggregator_that_is_not_the_provider_is_told_nothing(self):
         user = User(email=_uniq("agg") + "@example.com", hashed_password="x", role="aggregator")
@@ -178,7 +186,47 @@ class BookingReviewScopingTests(unittest.TestCase):
     # --- writing ---
 
     def test_the_owner_may_review_their_trip(self):
-        self.assertEqual(self.write(self.owner)["rating"], 4)
+        result = self.write(self.owner)
+        self.assertEqual(result["rating"], 4)
+        self.assertEqual(result["facility_name"], "Recorded cafe")
+        with self.assertRaises(HTTPException) as error:
+            self.write(self.owner)
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(len(self.read(self.owner)), 2)
+
+    def test_port_gate_and_unreached_facility_are_excluded(self):
+        for stop_id in ("trip_end", "stop-3", "missing"):
+            with self.assertRaises(HTTPException) as error:
+                self.write(self.owner, stop_id)
+            self.assertEqual(error.exception.status_code, 400)
+        self.assertEqual(len(self.read(self.owner)), 1)
+
+    def test_driver_review_uses_assigned_driver_and_is_immutable(self):
+        provider_user = User(email=_uniq("agg") + "@example.com", hashed_password="x", role="aggregator")
+        self.db.add(provider_user)
+        self.db.flush()
+        provider = AggregatorProfile(user_id=provider_user.id, company_name="Review provider", operating_port_id=self.port_id)
+        self.db.add(provider)
+        self.db.flush()
+        driver = Driver(aggregator_id=provider.id, name="Assigned", phone="0000000000", vehicle_number="TEST")
+        self.db.add(driver)
+        self.db.flush()
+        self.booking.assigned_driver_id = driver.id
+        self.db.flush()
+        body = SimpleNamespace(review_type="driver", driver_id=driver.id + 10, facility_stop_id=None, rating=3, review_text="First")
+        def submit():
+            return submit_booking_review(self.booking.booking_id, body, self.db, self.owner)
+        with self.assertRaises(HTTPException) as error:
+            submit()
+        self.assertEqual(error.exception.status_code, 400)
+        body.driver_id = driver.id
+        self.assertEqual(submit()["rating"], 3)
+        body.rating = 5
+        with self.assertRaises(HTTPException) as error:
+            submit()
+        self.assertEqual(error.exception.status_code, 409)
+        self.db.refresh(driver)
+        self.assertEqual(driver.rating, 3)
 
     def test_an_uninvolved_crew_member_cannot_review_someone_else_s_trip(self):
         with self.assertRaises(HTTPException) as error:

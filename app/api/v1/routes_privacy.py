@@ -7,7 +7,7 @@
     Restrict the review queue to authorized privacy/Super Admin staff; record
     receipt, review, outcome and completion."
 
-What is deliberately absent is any route that erases anything. The same answer
+Requests and approvals erase nothing; approved fulfillment removes personal survey data and publication links. The same answer
 requires response deadlines and notices to be defined with privacy counsel
 before launch, and warns against claiming compliance because a button exists.
 Approving a request authorises an erasure and records it; a person performs it
@@ -142,7 +142,7 @@ def cancel_deletion(request_id: int, db: Session = Depends(get_db),
     request = (
         db.query(DataDeletionRequest)
         .filter(DataDeletionRequest.id == request_id)
-        .first()
+        .populate_existing().with_for_update().first()
     )
     # Same 404 for someone else's request as for one that does not exist:
     # whether a given id belongs to somebody is not a fact to hand out.
@@ -199,7 +199,7 @@ def _decide(db, request_id, current_user, action, **kwargs):
     request = (
         db.query(DataDeletionRequest)
         .filter(DataDeletionRequest.id == request_id)
-        .first()
+        .populate_existing().with_for_update().first()
     )
     if request is None:
         raise HTTPException(status_code=404, detail="Request not found")
@@ -241,6 +241,6 @@ def refuse(request_id: int, body: RefusalIn, db: Session = Depends(get_db),
                    response_model=AdminRequestOut)
 def mark_fulfilled(request_id: int, body: FulfilmentIn, db: Session = Depends(get_db),
                    current_user: User = Depends(get_current_user)):
-    """Record an erasure already performed, and what it covered."""
+    """Erase personal survey links and record the other approved erasure work."""
     return _decide(db, request_id, current_user, deletion.mark_fulfilled,
                    note=body.note)

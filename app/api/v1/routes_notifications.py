@@ -4,6 +4,7 @@ from app.services.result_limits import capped_response
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import and_, cast, false, func, or_
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field
 from datetime import datetime
@@ -295,6 +296,8 @@ def _recipient_context(db: Session, current_user):
     port_name = None
     vessel_name = None
     vessel_ids: set[int] = set()
+    vessel_call_ids: set[int] = set()
+    agent_profile_id = None
     if current_user.role == "crew":
         from app.services.historical_context import (
             eligible_assignments_for_profile,
@@ -303,6 +306,7 @@ def _recipient_context(db: Session, current_user):
         profile = db.query(CrewProfile).filter(CrewProfile.user_id == current_user.id).first()
         if profile:
             assignments = eligible_assignments_for_profile(db, profile)
+            vessel_call_ids.update(row.vessel_call_id for row in assignments)
             vessel_ids.update(
                 row.vessel_call.vessel_id for row in assignments
                 if row.vessel_call and row.vessel_call.vessel_id
@@ -324,11 +328,12 @@ def _recipient_context(db: Session, current_user):
         profile = db.query(AgentProfile).filter(AgentProfile.user_id == current_user.id).first()
         if profile:
             port_name = profile.assigned_port
-    return port_name, vessel_name, vessel_ids
+            agent_profile_id = profile.id
+    return port_name, vessel_name, vessel_ids, vessel_call_ids, agent_profile_id
 
 
 def _visible_notifications_query(db: Session, current_user):
-    port_name, vessel_name, vessel_ids = _recipient_context(db, current_user)
+    port_name, vessel_name, vessel_ids, vessel_call_ids, agent_profile_id = _recipient_context(db, current_user)
     query = db.query(Notification)
     targeted_audiences = {"single_vessel", "all_agent_vessels"}
     legacy_audience = or_(
@@ -336,12 +341,6 @@ def _visible_notifications_query(db: Session, current_user):
         Notification.audience_type.notin_(targeted_audiences),
     )
     if current_user.role == "crew":
-        query = query.filter(
-            ~and_(
-                Notification.sos_id.isnot(None),
-                Notification.created_by == current_user.id,
-            )
-        )
         targeted_vessel = or_(*(
             cast(Notification.target_vessel_ids, JSONB).contains([vessel_id])
             for vessel_id in vessel_ids
@@ -360,43 +359,69 @@ def _visible_notifications_query(db: Session, current_user):
             if vessel_name
             else Notification.vessel.is_(None)
         )
-        query = query.filter(or_(
+        ordinary = or_(
             and_(
                 Notification.audience_type.in_(targeted_audiences),
                 targeted_vessel,
             ),
             and_(legacy_audience, legacy_port, legacy_vessel),
+        )
+        sos_visible = Notification.sos_request.has(and_(
+            CrewSos.user_id != current_user.id,
+            CrewSos.vessel_call_id.in_(vessel_call_ids),
         ))
     else:
         if port_name:
-            query = query.filter(
-                (Notification.port_name.is_(None)) | (Notification.port_name == port_name)
-            )
+            port_filter = or_(Notification.port_name.is_(None), Notification.port_name == port_name)
         else:
-            query = query.filter(Notification.port_name.is_(None))
-        query = query.filter(legacy_audience, Notification.vessel.is_(None))
+            port_filter = Notification.port_name.is_(None)
+        ordinary = and_(port_filter, legacy_audience, Notification.vessel.is_(None))
+        sos_visible = Notification.sos_request.has(CrewSos.agency_id == agent_profile_id) if agent_profile_id else false()
+
+    query = query.filter(or_(
+        and_(Notification.sos_id.is_(None),
+             or_(Notification.audience_type.is_(None), Notification.audience_type != "sos"),
+             ordinary),
+        and_(Notification.sos_id.isnot(None), sos_visible),
+    ))
 
     return query
 
 
-def _visible_notifications(db: Session, current_user) -> List[Notification]:
+def _visible_notifications(db: Session, current_user, *, before_id: Optional[int] = None,
+                           limit: int = 500) -> List[Notification]:
+    """Newest first by (created_at, id). F11-04: `before_id` is a keyset
+    cursor -- the last id of the previous page -- so every counted row is
+    reachable and rows created during traversal never shift a page."""
+    query = _visible_notifications_query(db, current_user)
+    if before_id is not None:
+        # Resolved through the visible query, so a foreign id is not a cursor.
+        cursor = query.filter(Notification.id == before_id).first()
+        if cursor is None:
+            raise HTTPException(status_code=404, detail="Notification not found")
+        query = query.filter(or_(
+            Notification.created_at < cursor.created_at,
+            and_(Notification.created_at == cursor.created_at, Notification.id < cursor.id),
+        ))
     return (
-        _visible_notifications_query(db, current_user)
+        query
         .order_by(Notification.created_at.desc(), Notification.id.desc())
-        .limit(500)
+        .limit(min(max(limit, 1), 500))
         .all()
     )
 
 
 @router.get("/", response_model=List[NotificationCrewOut])
 def list_notifications_for_crew(
+    before_id: Optional[int] = None,
+    limit: int = 500,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     if current_user.role not in ["crew", "agent"]:
         raise HTTPException(status_code=403, detail="Only crew or agents can view notifications")
 
-    notifications = _visible_notifications(db, current_user)
+    notifications = _visible_notifications(db, current_user, before_id=before_id, limit=limit)
     ids = [n.id for n in notifications]
     sos_ids = [n.sos_id for n in notifications if n.sos_id]
 
@@ -477,5 +502,15 @@ def mark_notification_read(
         user_id=current_user.id,
     )
     db.add(new_read)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # F11-02: a concurrent read of the same pair won the unique insert;
+        # that row is this request's idempotent result.
+        db.rollback()
+        if not db.query(NotificationRead.id).filter(
+            NotificationRead.notification_id == notification_id,
+            NotificationRead.user_id == current_user.id,
+        ).first():
+            raise
     return {"status": "ok"}

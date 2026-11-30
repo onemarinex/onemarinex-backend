@@ -6,11 +6,28 @@ import test_welfare_feedback_http as welfare_fixture
 import test_company_operations_http as fixture
 from app.db.models.welfare_feedback import WelfareFeedback
 from app.db.models.booking_review import BookingReview
+from app.db.models.port_rule import PortRule
 from app.db.models.shipping_company import CompanyAuditEvent, VesselRoleClaim, ShippingCompany, CompanyUserMembership
 from app.core.config import settings
+from app.services.welfare_publication import activate, freeze_next_month
 
 class Round3WelfareHTTP(welfare_fixture.WelfareHTTP):
     booking = fixture.OperationsHTTP.booking
+    def setUp(self):
+        clock = patch.object(fixture, 'NOW', datetime(2026, 10, 15, 12, tzinfo=timezone.utc))
+        clock.start()
+        self.addCleanup(clock.stop)
+        super().setUp()
+
+    def publish(self, september=False):
+        if not self.db.query(PortRule).filter_by(port_name=self.port.name).first():
+            self.db.add(PortRule(port_name=self.port.name, timezone='Asia/Kolkata'))
+            self.db.flush()
+        activate(self.db, datetime(2026, 8 if september else 9, 15, tzinfo=timezone.utc))
+        self.db.commit()
+        freeze_next_month(self.db, datetime(2026, 10, 2, tzinfo=timezone.utc) if september else datetime(2026, 11, 1, tzinfo=timezone.utc))
+        self.db.commit()
+
     def period(self, **kw):
         return urlencode(dict(start='2026-09-01T00:00:00Z',end='2026-11-01T00:00:00Z',**kw))
     def get(self, path, actor=None, **kw):
@@ -27,6 +44,7 @@ class Round3WelfareHTTP(welfare_fixture.WelfareHTTP):
             self.request('POST','/api/v1/crew/welfare-feedback',user,body,201)
     def test_screened_feedback_groups_no_identity_or_precise_payment(self):
         self.populate(extra_charge='PAID',amount_paid=123.45,currency='INR')
+        self.publish()
         page=self.get('feedback')
         self.assertEqual(page['items'][0]['respondents'],5)
         self.assertEqual(page['items'][0]['message'],'Good service.')
@@ -37,6 +55,7 @@ class Round3WelfareHTTP(welfare_fixture.WelfareHTTP):
         self.assertEqual(other['total'],0)
     def test_pii_allegation_and_unusual_prose_never_auto_publish(self):
         self.populate(message='Captain John Smith assaulted me; call +91 1234567890 john@example.com')
+        self.publish()
         page=self.get('feedback')
         self.assertEqual(page['items'][0]['text_status'],'withheld')
         for text in ('John','1234567890','john@example.com','assaulted'):
@@ -45,7 +64,8 @@ class Round3WelfareHTTP(welfare_fixture.WelfareHTTP):
         self.populate(6)
         row=self.db.query(WelfareFeedback).order_by(WelfareFeedback.id.desc()).first()
         row.answers=dict(row.answers,difficulty='DELAYED');self.db.commit()
-        data=self.get('summary');self.assertFalse(data['suppressed']);self.assertEqual(data['questions']['difficulty']['status'],'insufficient_sample');self.assertEqual(data['obstacles']['numerator'],6)
+        self.publish()
+        data=self.get('summary');self.assertTrue(data['suppressed']);self.assertIsNone(data['respondents'])
         self.assertEqual(self.get('feedback')['total'],0)
         self.assertEqual(self.get('summary',self.sa)['respondents'],6)
     def test_threshold_config_and_narrow_date_scope_are_backend_enforced(self):
@@ -89,6 +109,8 @@ class Round3WelfareHTTP(welfare_fixture.WelfareHTTP):
         self.assertEqual(port['operations']['calls_with_shore_leave'],1)
         self.assertEqual(sum(r['calls_with_shore_leave'] for r in months),2)
     def test_reviews_are_company_scoped_screened_grouped_and_paginated(self):
+        self.db.add(PortRule(port_name=self.port.name, timezone='Asia/Kolkata'))
+        self.db.flush()
         for index in range(5):
             user,assignment=(self.crew,self.crew_assignment) if index==0 else self.person(index)
             b=self.booking(crew_id=assignment.crew_profile_id,provider_id=self.provider.id)
@@ -106,11 +128,13 @@ class Round3WelfareHTTP(welfare_fixture.WelfareHTTP):
             row.experience_at=datetime(2026,9,15,tzinfo=timezone.utc)
         claim=self.db.query(VesselRoleClaim).filter_by(company_id=self.company.id).first()
         claim.effective_end=datetime(2026,10,1,tzinfo=timezone.utc);self.db.commit()
+        self.publish(september=True)
         result=self.get('summary');self.assertEqual(result['respondents'],5)
+        before=self.get('feedback')
         for row in rows:
             row.experience_at=datetime(2026,10,15,tzinfo=timezone.utc)
         self.db.commit()
-        self.assertEqual(self.get('feedback')['total'],0)
+        self.assertEqual(self.get('feedback'),before)
     def test_overlapping_port_cohorts_do_not_disclose_singleton_by_subtraction(self):
         from app.db.models.port import Port
         from app.db.models.vessel_call import VesselCall
@@ -120,7 +144,7 @@ class Round3WelfareHTTP(welfare_fixture.WelfareHTTP):
         original=self.db.query(WelfareFeedback).order_by(WelfareFeedback.id).all()
         other,_=self.person(5)
         port=Port(name='Second fixture port',code='second-fixture')
-        self.db.add(port);self.db.flush()
+        self.db.add_all([port, PortRule(port_name=port.name, timezone='Asia/Kolkata')]);self.db.flush()
         from app.db.models.vessel import Vessel
         second_vessel=Vessel(name='Second fixture vessel',imo_number='SECOND-FIXTURE',vessel_type='Bulk Carrier',status='Active',agent_id=self.agent.id)
         self.db.add(second_vessel);self.db.flush()
@@ -134,6 +158,7 @@ class Round3WelfareHTTP(welfare_fixture.WelfareHTTP):
             self.db.add(assignment);self.db.flush()
             self.db.add(WelfareFeedback(user_id=who,assignment_id=assignment.id,vessel_call_id=call.id,vessel_id=second_vessel.id,port_id=port.id,experience_at=fixture.NOW,answers=original[0].answers,message='Good service'))
         self.db.commit()
+        self.publish()
         self.assertEqual(self.get('summary',self.sa)['respondents'],6)
         self.assertTrue(self.get('summary')['suppressed'])
         self.assertTrue(self.get('summary',port_id=self.port.id)['suppressed'])
@@ -142,10 +167,11 @@ class Round3WelfareHTTP(welfare_fixture.WelfareHTTP):
 
     def test_published_cohort_coverage_does_not_reveal_excluded_source_population(self):
         self.populate()
+        self.publish()
         before=self.get('summary')
         self.assertEqual(before['coverage_status'],'partial_withheld')
-        self.assertIn('published cohorts only',before['coverage_note'])
-        self.assertIn('not totals for all source responses',before['coverage_note'])
+        self.assertIn('Frozen closed port-local month',before['coverage_note'])
+        self.assertIn('not source totals',before['coverage_note'])
         other,assignment=self.person(5)
         # A disjoint earlier-month singleton is withheld; the five-person cohort
         # remains useful. Coverage metadata must not confirm that singleton exists.

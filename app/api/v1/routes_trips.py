@@ -71,12 +71,9 @@ def _agent_trip_scope(db: Session, agent_user_id: int):
             VesselCrew.vessel_id.in_(vessel_ids), VesselCrew.hp_id.isnot(None)
         ).all() if c.hp_id
     ]
-    if not hpids:
-        return vessel_ids, []
-    crew_profile_ids = [
-        cp.id for cp in db.query(CrewProfile).filter(CrewProfile.hpid.in_(hpids)).all()
-    ]
-    return vessel_ids, crew_profile_ids
+    # F05-07: legacy alias or exact assignment link (new accounts have no alias).
+    from app.api.v1.routes_agents import _manifest_profile_ids
+    return vessel_ids, _manifest_profile_ids(db, vessel_ids, hpids)
 
 
 def _agent_owns_trip(db: Session, agent_user_id: int, booking: CabBooking) -> bool:

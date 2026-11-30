@@ -15,10 +15,55 @@ logger = logging.getLogger(__name__)
 HHMM_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$")
 WEEKDAY_ABBR = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
-# All currently supported ports are in India except Dubai. PortRule.timezone is
-# configurable for future ports; this fallback keeps existing rows correct
-# before an operator explicitly saves a timezone.
-DEFAULT_PORT_TIMEZONE = "Asia/Kolkata"
+# Exact canonical identities only; an arbitrary overseas port is never India.
+_SUPPORTED_INDIAN_PORTS = {
+    "visakhapatnam", "vishakapatnam", "kakinada", "gangavaram", "chennai", "ennore",
+    "kamarajar", "krishnapatnam", "newmangalore", "mangalore", "mumbai", "jnpt",
+    "jawaharlalnehru", "nhavasheva", "kochi", "cochin", "tuticorin", "vochidambaranar",
+    "kandla", "deendayal", "mundra", "paradip", "haldia", "kolkata", "dhamra", "mormugao",
+}
+_SUPPORTED_EMIRATI_PORTS = {"dubai", "jebelali"}
+
+
+def strict_port_timezone(db, port_id=None, port_name=None) -> Optional[str]:
+    """Resolve reviewed port identity without an arbitrary fallback timezone."""
+    from app.db.models.port import Port
+    from app.db.models.port_geography import PortGeography
+    from app.db.models.port_rule import PortRule
+    from app.services.port_identity import canonical_port_key
+
+    key = canonical_port_key(port_name)
+    if port_id is not None:
+        port = db.get(Port, port_id)
+        if port is None or (key and key != canonical_port_key(port.name)):
+            return None
+        key = canonical_port_key(port.name)
+    else:
+        matches = [port for port in db.query(Port) if canonical_port_key(port.name) == key] if key else []
+        if len(matches) > 1:
+            return None
+        port = matches[0] if matches else None
+    if not key:
+        return None
+    configured = {row.timezone.strip() for row in db.query(PortRule)
+        if canonical_port_key(row.port_name) == key and (row.timezone or "").strip()}
+    if configured:
+        if len(configured) != 1:
+            return None
+        try:
+            return validate_timezone_name(next(iter(configured)))
+        except ValueError:
+            return None
+    geography = db.get(PortGeography, port.id) if port is not None else None
+    if geography is not None:
+        if not (geography.evidence_reference or "").strip():
+            return None
+        return {"IN": "Asia/Kolkata", "AE": "Asia/Dubai"}.get(geography.country_code)
+    if key in _SUPPORTED_INDIAN_PORTS:
+        return "Asia/Kolkata"
+    if key in _SUPPORTED_EMIRATI_PORTS:
+        return "Asia/Dubai"
+    return None
 
 
 def minutes_from_hhmm(value: str) -> int:
@@ -48,29 +93,30 @@ def normalize_working_days(raw) -> Optional[List[str]]:
     return sorted(days) or None
 
 
-def inferred_port_timezone(port_value: Optional[str]) -> str:
-    normalized = (port_value or "").strip().lower()
-    if "dubai" in normalized:
-        return "Asia/Dubai"
-    return DEFAULT_PORT_TIMEZONE
-
-
 def resolve_port_timezone(
     port_value: Optional[str],
     configured_timezone: Optional[str] = None,
 ) -> tuple[str, ZoneInfo]:
-    timezone_name = (configured_timezone or "").strip() or inferred_port_timezone(port_value)
-    try:
-        return timezone_name, ZoneInfo(timezone_name)
-    except ZoneInfoNotFoundError:
-        fallback = inferred_port_timezone(port_value)
-        logger.warning(
-            "Invalid timezone %r configured for port %r; using %s",
-            timezone_name,
-            port_value,
-            fallback,
-        )
-        return fallback, ZoneInfo(fallback)
+    """The configured zone, never a guess from the port's name (TZ-03).
+
+    Callers resolve the zone with :func:`strict_port_timezone` (or a call's
+    snapshot) first; a missing or invalid zone raises ``ValueError``.
+    """
+    timezone_name = validate_timezone_name(configured_timezone or "")
+    return timezone_name, ZoneInfo(timezone_name)
+
+
+def call_port_timezone(db, call) -> Optional[str]:
+    """A call's own zone: its creation snapshot, else the current registry zone."""
+    if call is None:
+        return None
+    snapshot = (getattr(call, "port_timezone", None) or "").strip()
+    if snapshot:
+        try:
+            return validate_timezone_name(snapshot)
+        except ValueError:
+            return None
+    return strict_port_timezone(db, port_id=call.port_id, port_name=call.port_name)
 
 
 def validate_timezone_name(value: str) -> str:
@@ -89,10 +135,19 @@ def utc_now() -> datetime:
 
 
 def as_port_local(value: datetime, port_zone: ZoneInfo) -> datetime:
-    """Interpret naive booking input as the configured port's wall clock."""
-    if value.tzinfo is None:
-        return value.replace(tzinfo=port_zone)
-    return value.astimezone(port_zone)
+    """Interpret naive input as the port's wall clock (TZ-12 / F14-02).
+
+    A wall time skipped by a DST change does not exist and one repeated by it
+    names two instants; both raise ``ValueError`` instead of silently picking one.
+    """
+    if value.tzinfo is not None:
+        return value.astimezone(port_zone)
+    early, late = value.replace(tzinfo=port_zone, fold=0), value.replace(tzinfo=port_zone, fold=1)
+    if early.astimezone(timezone.utc).astimezone(port_zone).replace(tzinfo=None) != value:
+        raise ValueError("That port time does not exist because of a clock change. Choose another time.")
+    if early.utcoffset() != late.utcoffset():
+        raise ValueError("That port time occurs twice because of a clock change. Send the time with its UTC offset.")
+    return early
 
 
 def port_clock_snapshot(
@@ -237,16 +292,11 @@ def port_day_bounds(
 
 def agent_port_day(db, current_user, on_date: Optional[str] = None):
     """`port_day_bounds` for the port an agent is assigned to."""
-    from app.db.models.port_rule import PortRule
-
     port = None
     profile = getattr(current_user, "agent_profile", None)
     if profile is not None:
         port = getattr(profile, "assigned_port", None)
 
-    configured = None
-    if port:
-        row = db.query(PortRule.timezone).filter(PortRule.port_name == port).first()
-        configured = row[0] if row else None
-
+    # An unverified port counts its day in UTC, never a zone guessed from its name.
+    configured = (strict_port_timezone(db, port_name=port) if port else None) or "UTC"
     return port_day_bounds(port, configured, on_date)

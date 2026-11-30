@@ -9,7 +9,7 @@ def payload(kind="EXECUTIVE", vessels=20, ports=2, annual=False):
     calls = []
     for i in range(vessels * 2):
         calls.append({
-            "id": i + 1, "vessel_id": i % vessels + 1, "port_id": i % ports + 1,
+            "port_timezone": "Asia/Kolkata", "id": i + 1, "vessel_id": i % vessels + 1, "port_id": i % ports + 1,
             "vessel_name": f"MV Aster {i % vessels + 1:04d}", "port_name": f"Harbour {i % ports + 1:03d}",
             "started_at": (start + timedelta(days=i % days)).isoformat(),
             "eta": (start + timedelta(days=i % days)).isoformat(),
@@ -26,6 +26,8 @@ def payload(kind="EXECUTIVE", vessels=20, ports=2, annual=False):
     return {
         "report_type": kind, "company_name": "Aster Maritime - Fictional Company",
         "branding": {"name": "Aster Maritime", "logo": None}, "data_mode": "DEMO",
+        "port_timezone": "Asia/Kolkata",
+        "port_timezones": [{"port_id": i+1, "port_name": f"Harbour {i+1:03d}", "timezone": "Asia/Kolkata"} for i in range(ports)],
         "period": {"start": start.isoformat(), "end": end.isoformat()}, "generated_at": "2026-10-29T09:30:00+00:00",
         "summary": {"recorded_vessels": vessels, "recorded_ports": min(ports, len(calls)), "recorded_calls": len(calls), "booked_rides": sum(c["metrics"]["total_booked_rides"] for c in calls), "started_passenger_seats": sum(c["metrics"]["crew_participation"] for c in calls)},
         "operations": {"crew_participation": sum(c["metrics"]["crew_participation"] for c in calls), "calls_with_shore_leave": len(calls), "calls_with_shore_leave_share": 100, "average_time_ashore_minutes": 186, "duration_sample_people": 100, "facilities_visited": 84, "duration_coverage": "Complete, linked pickup-to-port intervals. Overlaps are merged. Unfinished journeys are excluded. Fictional sample: 100 people.", "service_coverage": "Facility reach events are recorded. Service-category orders are unavailable."},

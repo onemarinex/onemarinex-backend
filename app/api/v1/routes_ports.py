@@ -27,10 +27,18 @@ from app.services.port_time import (
     minutes_from_hhmm,
     port_clock_snapshot,
     validate_timezone_name,
+    strict_port_timezone,
 )
 from app.services.port_identity import canonical_port_key, matching_port_values
 
 router = APIRouter()
+
+def _clock_for_port(db, port_name):
+    zone = strict_port_timezone(db, port_name=port_name)
+    if not zone:
+        raise HTTPException(409, "Configure this port's time zone before using its clock.")
+    return port_clock_snapshot(port_name, zone)
+
 
 class ServiceRequestIn(BaseModel):
     email: Optional[str] = None
@@ -83,9 +91,52 @@ class PortOut(BaseModel):
     id: int
     name: str
     code: str
+    timezone: Optional[str] = None
+    # PM-05: crew selectors show only ports the backend publishes to crew.
+    crew_available: bool = False
 
     class Config:
         from_attributes = True
+
+
+# PM-06: the one port crew could see before the registry had a publication flag.
+LEGACY_CREW_PORT_KEY = "visakhapatnam"
+
+
+def crew_available(port: Port, zone: Optional[str]) -> bool:
+    """Active, crew-published and with a verified zone (PM-04/PM-06).
+
+    shortcut: NULL crew_visible keeps the pre-registry Visakhapatnam-only
+    exposure; drop the fallback once the owner materialises the flag.
+    """
+    visible = port.crew_visible
+    if visible is None:
+        visible = (port.canonical_key or canonical_port_key(port.name)) == LEGACY_CREW_PORT_KEY
+    return bool(port.is_active and visible and zone)
+
+
+def require_crew_port(db: Session, port_id: Optional[int] = None, port_value: Optional[str] = None) -> Port:
+    """F06-05: crew-scoped catalogs need one crew-available port, never all ports.
+
+    Missing context is 422, an unknown port 404 and a hidden, inactive or
+    zone-less port 409, so a stale selector cannot fall back to another port.
+    """
+    port = None
+    if port_id is not None:
+        port = db.get(Port, port_id)
+    elif port_value and port_value.strip():
+        value = port_value.strip()
+        port = db.get(Port, int(value)) if value.isdigit() else None
+        if port is None:
+            key = canonical_port_key(value)
+            port = db.query(Port).filter(Port.canonical_key == key).first() if key else None
+    else:
+        raise HTTPException(status_code=422, detail="Select your current port first.")
+    if port is None:
+        raise HTTPException(status_code=404, detail="Port not found.")
+    if not crew_available(port, strict_port_timezone(db, port_id=port.id)):
+        raise HTTPException(status_code=409, detail="This port is not available to crew. Select your current port again.")
+    return port
 
 
 def _rule_candidates(db: Session, value: str) -> list[str]:
@@ -153,7 +204,146 @@ def get_ports(db: Session = Depends(get_db)):
         collection="routes_ports.get_ports.0",
         label="Ports",
     )
-    return ports
+    output = []
+    for port in ports:
+        zone = strict_port_timezone(db, port_id=port.id)
+        output.append({"id": port.id, "name": port.name, "code": port.code,
+                       "timezone": zone, "crew_available": crew_available(port, zone)})
+    return output
+
+
+class RegistryPortIn(BaseModel):
+    model_config = {"str_strip_whitespace": True}
+    name: str = Field(min_length=2, max_length=255)
+    timezone: str = Field(min_length=1, max_length=64)
+    country_code: str = Field(pattern="^[A-Z]{2}$")
+    evidence_reference: str = Field(min_length=5, max_length=255)
+    is_active: bool = False
+
+
+class RegistryPortPatch(BaseModel):
+    model_config = {"str_strip_whitespace": True}
+    evidence_reference: str = Field(min_length=5, max_length=255)
+    name: Optional[str] = Field(default=None, min_length=2, max_length=255)
+    timezone: Optional[str] = Field(default=None, min_length=1, max_length=64)
+    country_code: Optional[str] = Field(default=None, pattern="^[A-Z]{2}$")
+    is_active: Optional[bool] = None
+    crew_visible: Optional[bool] = None
+
+
+def _require_superadmin(user: User) -> None:
+    if user.role != "superadmin":
+        raise HTTPException(status_code=403, detail="Superadmin access required")
+
+
+def _port_rule(db: Session, port: Port) -> Optional[PortRule]:
+    return db.query(PortRule).filter(
+        PortRule.port_name.in_(matching_port_values(db.query(Port).all(), port.code))
+    ).first()
+
+
+def _registry_row(db: Session, port: Port) -> dict:
+    from app.db.models.port_geography import PortGeography
+
+    zone = strict_port_timezone(db, port_id=port.id)
+    rule = _port_rule(db, port)
+    geography = db.get(PortGeography, port.id)
+    return {
+        "id": port.id, "name": port.name, "code": port.code,
+        "is_active": bool(port.is_active), "crew_visible": port.crew_visible,
+        "crew_available": crew_available(port, zone), "timezone": zone,
+        "configured_timezone": rule.timezone if rule else None,
+        "country_code": geography.country_code if geography else None,
+    }
+
+
+def _record_port_change(db: Session, port: Port, actor: User, action: str, before, after, evidence: str) -> None:
+    from app.db.models.shipping_company import CompanyAuditEvent
+
+    db.add(CompanyAuditEvent(actor_user_id=actor.id, target_type="port", target_id=port.id,
+                             action=action, before_state=before, after_state=after,
+                             evidence_reference=evidence))
+
+
+def _apply_zone_and_country(db: Session, port: Port, actor: User, timezone, country_code, evidence) -> None:
+    from app.db.models.port_geography import PortGeography
+
+    if timezone is not None:
+        try:
+            timezone = validate_timezone_name(timezone)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        rule = _port_rule(db, port)
+        if rule is None:
+            db.add(PortRule(port_name=port.code, rules=[], timezone=timezone))
+        else:
+            rule.timezone = timezone
+    if country_code is not None:
+        geography = db.get(PortGeography, port.id)
+        if geography is None:
+            geography = PortGeography(port_id=port.id)
+            db.add(geography)
+        geography.country_code = country_code
+        geography.evidence_reference = evidence
+        geography.updated_by_user_id = actor.id
+
+
+@router.get("/registry")
+def list_port_registry(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Every port, including inactive, crew-hidden and no-call ports (PM-02)."""
+    _require_superadmin(current_user)
+    return [_registry_row(db, port) for port in db.query(Port).order_by(Port.name, Port.id).all()]
+
+
+@router.post("/registry", status_code=201)
+def create_registry_port(body: RegistryPortIn, db: Session = Depends(get_db),
+                         current_user: User = Depends(get_current_user)):
+    """A new port is crew-hidden until a Super Admin publishes it (PM-06)."""
+    _require_superadmin(current_user)
+    key = canonical_port_key(body.name)
+    if not key:
+        raise HTTPException(status_code=422, detail="Enter a port name with letters or digits.")
+    if db.query(Port.id).filter(Port.canonical_key == key).first():
+        raise HTTPException(status_code=409, detail="A port with this identity already exists.")
+    port = Port(name=body.name, code=body.name, is_active=body.is_active, crew_visible=False)
+    db.add(port)
+    db.flush()
+    _apply_zone_and_country(db, port, current_user, body.timezone, body.country_code, body.evidence_reference)
+    db.flush()
+    row = _registry_row(db, port)
+    _record_port_change(db, port, current_user, "port_created", None, row, body.evidence_reference)
+    db.commit()
+    return row
+
+
+@router.patch("/registry/{port_id}")
+def update_registry_port(port_id: int, body: RegistryPortPatch, db: Session = Depends(get_db),
+                         current_user: User = Depends(get_current_user)):
+    """Edit, activate/deactivate and publish/hide by stable ID; nothing is deleted (PM-07)."""
+    _require_superadmin(current_user)
+    port = db.query(Port).filter(Port.id == port_id).with_for_update().first()
+    if port is None:
+        raise HTTPException(status_code=404, detail="Port not found.")
+    before = _registry_row(db, port)
+    if body.name is not None and body.name != port.name:
+        # Code and canonical key follow the name, and string references follow
+        # the code, so only a rename that keeps the identity is safe here.
+        if canonical_port_key(body.name) != port.canonical_key:
+            raise HTTPException(status_code=409, detail="This rename changes the port identity and needs a reviewed migration of its references.")
+        port.name = body.name
+    if body.is_active is not None:
+        port.is_active = body.is_active
+    _apply_zone_and_country(db, port, current_user, body.timezone, body.country_code, body.evidence_reference)
+    db.flush()
+    if body.crew_visible is not None:
+        if body.crew_visible and not (port.is_active and strict_port_timezone(db, port_id=port.id)):
+            raise HTTPException(status_code=409, detail="Activate the port and record its time zone before publishing it to crew.")
+        port.crew_visible = body.crew_visible
+    db.flush()
+    after = _registry_row(db, port)
+    _record_port_change(db, port, current_user, "port_updated", before, after, body.evidence_reference)
+    db.commit()
+    return after
 
 def _visible_rules(
     db: Session,
@@ -241,7 +431,7 @@ def get_port_rules(
     )
     if not rules:
         canonical_port = port.code if port else port_name
-        clock = port_clock_snapshot(canonical_port)
+        clock = _clock_for_port(db, canonical_port)
         return {
             "port_name": canonical_port,
             "rules": _visible_rules(
@@ -274,7 +464,7 @@ def get_port_rules(
         except Exception:
             working_days = [d.strip() for d in working_days.split(",") if d.strip()]
 
-    clock = port_clock_snapshot(rules.port_name, rules.timezone)
+    clock = _clock_for_port(db, rules.port_name)
     port_rule_items = safe_parse_json(rules.rules, [])
     return {
         "port_name": rules.port_name,
@@ -308,7 +498,9 @@ def update_port_rules(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
-    if current_user.role not in ["agent", "aggregator", "superadmin"]:
+    # M14-01: shared port configuration is Super Admin's; an agent writes only
+    # its agency's profile. Aggregators have no write here.
+    if current_user.role not in ["agent", "superadmin"]:
         raise HTTPException(status_code=403, detail="Only port operators can update port rules")
 
     # In a real scenario, we'd also check if the agent belongs to this port
@@ -404,13 +596,18 @@ def update_port_rules(
                     status_code=400,
                     detail=f"{field_name.replace('_', ' ').title()} must use HH:MM format",
                 ) from exc
-    if update_data.get("timezone"):
+    # GAP-PM-04: a zone can be corrected but never cleared, and a new shared
+    # row cannot be created without one.
+    if "timezone" in update_data or (port_rules is None and not is_agent):
         try:
-            update_data["timezone"] = validate_timezone_name(update_data["timezone"])
+            update_data["timezone"] = validate_timezone_name(update_data.get("timezone") or "")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
     
-    if port_rules:
+    if is_agent:
+        # F14-01: profile-only writes never touch or create the shared row.
+        pass
+    elif port_rules:
         if "rules" in update_data and update_data["rules"] is not None:
             port_rules.rules = update_data["rules"]
             from sqlalchemy.orm.attributes import flag_modified
@@ -446,11 +643,15 @@ def update_port_rules(
     
     try:
         db.commit()
-        db.refresh(port_rules)
+        if port_rules is not None:
+            db.refresh(port_rules)
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
+    if port_rules is None:
+        # An agent saved agency-only fields at a port with no shared row yet.
+        port_rules = PortRule(port_name=canonical_port_name, rules=[], advance_booking_buffer_minutes=30)
     working_days = port_rules.working_days
     if isinstance(working_days, str):
         try:
@@ -462,7 +663,7 @@ def update_port_rules(
         except Exception:
             working_days = [d.strip() for d in working_days.split(",") if d.strip()]
 
-    clock = port_clock_snapshot(port_rules.port_name, port_rules.timezone)
+    clock = _clock_for_port(db, port_rules.port_name)
     port_rule_items = safe_parse_json(port_rules.rules, [])
     response_rules = port_rule_items
     if is_agent:
@@ -494,6 +695,24 @@ def update_port_rules(
     }
 
 
+def _port_interest_replay(db: Session, port_code: str, email: Optional[str], request_type: str):
+    """F06-07: a request must name a registry port (active or not yet live);
+    a repeat by the same email for the same port is the original request.
+    The displayed count formula (100 + rows) is unchanged (PD-03)."""
+    from sqlalchemy import func
+
+    key = canonical_port_key(port_code)
+    if not key or db.query(Port.id).filter(Port.canonical_key == key).first() is None:
+        raise HTTPException(status_code=404, detail="Unknown port")
+    if not email:
+        return None  # anonymous requests cannot be told apart
+    return db.query(PortServiceRequest).filter(
+        PortServiceRequest.port_code == port_code.lower(),
+        func.lower(PortServiceRequest.email) == email.strip().lower(),
+        PortServiceRequest.request_type == request_type,
+    ).order_by(PortServiceRequest.id).first()
+
+
 @router.post("/{port_code}/service-request", response_model=ServiceRequestOut)
 def request_port_service(
     port_code: str,
@@ -504,6 +723,9 @@ def request_port_service(
     Submit a 'Request Heyport Service' for a port that is not yet active.
     No authentication required — open to all crew.
     """
+    existing = _port_interest_replay(db, port_code, body.email or None, "service_request")
+    if existing is not None:
+        return existing
     entry = PortServiceRequest(
         port_code=port_code.lower(),
         email=body.email or None,
@@ -531,6 +753,9 @@ def notify_me_port(
     """
     if not body.email:
         raise HTTPException(status_code=422, detail="Email is required for notifications.")
+    existing = _port_interest_replay(db, port_code, body.email, "notify_me")
+    if existing is not None:
+        return existing
     entry = PortServiceRequest(
         port_code=port_code.lower(),
         email=body.email,
@@ -568,6 +793,7 @@ def get_service_request_count(
 
 class FacilityScanIn(BaseModel):
     scanned_data: str
+    event_key: Optional[str] = Field(default=None, min_length=1, max_length=64)
 
 class FacilityScanOut(BaseModel):
     id: int
@@ -588,21 +814,76 @@ def record_facility_scan(
 ):
     """
     Record a facility QR scan for a crew member.
+
+    PD-03 / F06-01: only the QR of an existing, active, registered facility at
+    the crew member's own current port is recorded, as an interaction (not a
+    GPS-verified visit, not crew movement). No geofence is imposed.
     """
+    from urllib.parse import parse_qs, urlparse
+
+    from sqlalchemy import func
+
+    from app.db.models.crew_profile import CrewProfile
+    from sqlalchemy.exc import IntegrityError
     from app.db.models.facility_scan import FacilityScan
-    
+    from app.db.models.hotels import Hotel
+    from app.db.models.port import Port
+    from app.db.models.vendors import Vendors
+    from app.services.vendor_ranking import vendor_category_text
+
+    if current_user.role != "crew":
+        raise HTTPException(status_code=403, detail="Only crew can scan facility codes")
+
+    key = canonical_port_key(port_code)
+    port = db.query(Port).filter(Port.canonical_key == key, Port.is_active.is_(True)).first() if key else None
+    if port is None:
+        raise HTTPException(status_code=404, detail="Unknown port")
+    profile = db.query(CrewProfile).filter(CrewProfile.user_id == current_user.id).first()
+    if not profile or canonical_port_key(profile.current_port) != port.canonical_key:
+        raise HTTPException(
+            status_code=409,
+            detail="You can only scan facilities at your current port. Select this port first.",
+        )
+
+    # Registered facility QRs encode <frontend>/review?type=<category>&id=<id>.
+    url = urlparse((body.scanned_data or "").strip())
+    params = parse_qs(url.query)
+    venue_type = (params.get("type") or [""])[0].lower()
+    venue_id = (params.get("id") or [""])[0]
+    facility = None
+    if url.path.rstrip("/").endswith("/review") and venue_id.isdigit():
+        if venue_type == "hotel":
+            facility = db.query(Hotel).filter(Hotel.id == int(venue_id)).first()
+        elif venue_type in ("restaurant", "pub", "sightseeing"):
+            facility = db.query(Vendors).filter(
+                Vendors.id == int(venue_id),
+                vendor_category_text().ilike(venue_type),
+                func.lower(Vendors.status) == "active",
+            ).first()
+    if facility is None:
+        raise HTTPException(status_code=422, detail="This QR code is not a registered HeyPorts facility.")
+    if facility.port_id != port.id:
+        raise HTTPException(status_code=409, detail="This facility is registered at a different port.")
+
+    target = f"{venue_type}:{facility.id}"
     scan = FacilityScan(
+        event_key=body.event_key,
         user_id=current_user.id,
-        port_code=port_code.lower(),
-        scanned_data=body.scanned_data
+        port_code=port.code,
+        scanned_data=target,
     )
     db.add(scan)
     try:
         db.commit()
-        db.refresh(scan)
-    except Exception as e:
+    except IntegrityError:
         db.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
+        if not body.event_key:
+            raise
+        scan = db.query(FacilityScan).filter_by(user_id=current_user.id, event_key=body.event_key).one_or_none()
+        if scan is None:
+            raise
+        if scan.port_code != port.code or scan.scanned_data != target:
+            raise HTTPException(409, "This scan event already belongs to a different facility.")
     
     # Format created_at to string for response model
     return {

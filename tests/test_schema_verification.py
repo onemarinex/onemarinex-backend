@@ -31,6 +31,64 @@ class HealthyTests(unittest.TestCase):
         verify_critical_schema()  # must not raise
 
 
+class ModelColumnTests(unittest.TestCase):
+    """30 Nov 2026: columns outside GUARDED_COLUMNS took sign-in down unnoticed."""
+
+    def test_the_configured_database_has_every_model_column(self):
+        self.assertEqual(verify.missing_model_columns(), {})
+
+    def test_a_model_column_outside_the_guarded_list_refuses_the_start(self):
+        with mock.patch.object(verify, "missing_model_columns",
+                               return_value={"users": ["welfare_publication_opt_out"]}):
+            with self.assertRaises(RuntimeError) as caught:
+                verify_critical_schema()
+        self.assertIn("welfare_publication_opt_out", str(caught.exception))
+
+    @unittest.skipUnless(verify.engine.dialect.name == "postgresql", "PostgreSQL only")
+    def test_guard_restores_the_nine_production_columns_without_writing_rows(self):
+        """Production lacked these; the guard must add them, nullable, with no default."""
+        from sqlalchemy import text
+        import app.main as main
+
+        dropped = {
+            "users": ["welfare_publication_opt_out"],
+            "crew_sos_requests": ["client_request_id", "location_captured_at", "location_accuracy_m", "status_version"],
+            "password_resets": ["driver_id"],
+            "pubs": ["pub_type", "category", "best_for"],
+        }
+        with verify.engine.begin() as connection:
+            for table, columns in dropped.items():
+                for column in columns:
+                    connection.execute(text(f"ALTER TABLE {table} DROP COLUMN IF EXISTS {column} CASCADE"))
+        try:
+            self.assertEqual(
+                {t: sorted(c) for t, c in verify.missing_model_columns().items()},
+                {t: sorted(c) for t, c in dropped.items()},
+            )
+        finally:
+            main.ensure_unguarded_model_columns()
+        self.assertEqual(verify.missing_model_columns(), {})
+        with verify.engine.connect() as connection:
+            rows = connection.execute(text(
+                "SELECT table_name, column_name, is_nullable, column_default FROM information_schema.columns "
+                "WHERE table_schema = current_schema() AND (table_name, column_name) IN "
+                "(('users','welfare_publication_opt_out'), ('crew_sos_requests','status_version'))"
+            )).all()
+        self.assertEqual({(r[0], r[2], r[3]) for r in rows},
+                         {("users", "YES", None), ("crew_sos_requests", "YES", None)})
+
+
+class NullLegacyValues(unittest.TestCase):
+    def test_a_null_sos_status_version_reads_as_one(self):
+        from app.db.models.crew_sos import CrewSos
+
+        sos = CrewSos()
+        sos._status_version = None
+        self.assertEqual(sos.status_version, 1)
+        sos.status_version += 1
+        self.assertEqual(sos.status_version, 2)
+
+
 class FailureTests(unittest.TestCase):
     def test_a_missing_column_refuses_the_start(self):
         with mock.patch.object(
@@ -202,6 +260,7 @@ class StartupWiringTests(unittest.TestCase):
 
     def test_on_startup_resolves_every_name_it_calls(self):
         import ast
+        import builtins
         import pathlib
 
         import app.main as main
@@ -219,7 +278,7 @@ class StartupWiringTests(unittest.TestCase):
         for name in sorted(called):
             with self.subTest(name=name):
                 self.assertTrue(
-                    hasattr(main, name) or name in dir(__builtins__),
+                    hasattr(main, name) or hasattr(builtins, name),
                     f"on_startup calls {name}(), which app.main does not define or import",
                 )
 

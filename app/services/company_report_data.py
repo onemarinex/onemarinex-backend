@@ -11,9 +11,12 @@ from app.db.models.company_disclosure import CompanySafetyEscalation, CompanyDis
 from app.db.models.port_geography import PortGeography
 from app.db.models.shipping_company import VesselRoleClaim
 from app.db.models.vessel import Vessel
-from app.db.models.welfare_feedback import WelfareFeedback
+from app.db.models.welfare_publication import WelfarePublishedResponse
 from app.services.company_fleet_identity import claim_matches_vessel, identity_key
 from app.services.company_roles import COMPANY_ROLES
+from app.services.welfare_disclosure import SURVEY_PUBLICATION_POLICY_VERSION
+from app.services.port_time import strict_port_timezone
+from app.services.report_time import stamp, report_zone, month_windows
 
 
 def aware(value):
@@ -36,10 +39,10 @@ def publication_for_report(db, company_id, body):
     if body.call_id is None:
         return publication
     cache = db.info.setdefault("company_report_publication", {})
-    key = (company_id, body.start, body.end, body.port_id, body.vessel_id, body.country_code, body.call_id)
+    key = (company_id, body.start, body.end, body.port_id, body.vessel_id, body.country_code, body.call_id, body.local_start_date, body.local_end_date)
     if key not in cache:
         rows = list(selected_rows(db, body.start, body.end, company_id, body.port_id,
-                                  body.vessel_id, body.country_code).yield_per(500))
+                                  body.vessel_id, body.country_code, local_start_date=body.local_start_date, local_end_date=body.local_end_date).yield_per(500))
         cells = {}
         def cell(row):
             return (aware(row.experience_at).strftime("%Y-%m"), row.port_id, row.vessel_id)
@@ -50,7 +53,7 @@ def publication_for_report(db, company_id, body):
     return cache[key]
 
 
-def safety_payload(db, company_id, body, call_ids):
+def safety_payload(db, company_id, body, call_ids, per_port_periods=None):
     from app.api.v1.routes_company_disclosure import escalation_for, case_time, permitted_data, request_out
 
     cases, lineage, grant_lineage = [], [], []
@@ -66,7 +69,9 @@ def safety_payload(db, company_id, body, call_ids):
             _, source, call = escalation_for(db, company_id, escalation.id)
         except HTTPException:
             continue
-        if not body.start <= case_time(source) < body.end:
+        window = per_port_periods.get(call.port_id) if per_port_periods is not None else None
+        case_start, case_end = (window.start, window.end) if window else (body.start, body.end)
+        if not case_start <= case_time(source) < case_end:
             continue
         # The explicit escalation releases a non-sensitive progress contract.
         # Narratives, people, evidence and arbitrary timeline text stay protected.
@@ -75,7 +80,7 @@ def safety_payload(db, company_id, body, call_ids):
         case = {"reference": getattr(source, "incident_id", None) or f"SOS-{source.id}",
                 "source_kind": escalation.source_kind, "vessel_name": call.vessel_name,
                 "imo_number": call.imo_number, "port_name": call.port_name,
-                "reported_at": case_time(source), "urgency": escalation.urgency,
+                "reported_at": case_time(source), "port_timezone": strict_port_timezone(db, port_id=call.port_id, port_name=call.port_name), "urgency": escalation.urgency,
                 "status": oversight["status"], "severity": oversight["severity"], "resolved_at": None}
         grants = db.query(CompanyDisclosureRequest).filter_by(
             company_id=company_id, source_kind="CASE", source_id=escalation.id,
@@ -112,7 +117,15 @@ def safety_payload(db, company_id, body, call_ids):
             "coverage": "Only cases explicitly escalated to this company are counted. Non-sensitive progress is released by the explicit escalation. Narratives, people and evidence still require field approval. Missing progress is unavailable, not zero. Welfare feedback is excluded."}, lineage, grant_lineage
 
 
-def enrich(db, company, body, payload, calls):
+def enrich(db, company, body, payload, calls, per_port_periods=None):
+    if "port_timezones" not in payload:
+        clocks = {call["port_id"]: {"port_id": call["port_id"], "port_name": call["port_name"],
+            "timezone": call.get("port_timezone")} for call in payload["calls"]}
+        if not clocks and body.port_id is not None:
+            clocks[body.port_id] = {"port_id": body.port_id, "port_name": "Selected port",
+                "timezone": strict_port_timezone(db, port_id=body.port_id)}
+        payload["port_timezones"] = list(clocks.values())
+    payload["port_timezone"] = report_zone(payload)
     groups = {"vessel": {}, "port": {}}
     for call in payload["calls"]:
         for dimension in groups:
@@ -154,23 +167,23 @@ def enrich(db, company, body, payload, calls):
         payload["vessels"].append({"name": claim.declared_vessel_name or (vessel.name if vessel else "Not recorded"),
             "imo_number": claim.imo_number or (vessel.imo_number if vessel else None),
             "role_label": labels.get(claim.role, claim.role.replace("_", " ").title()),
-            "period_label": f"{start:%d %b %Y %H:%M UTC} to {end:%d %b %Y %H:%M UTC} (end excluded)"})
+            "effective_period": {"start": start, "end": end},
+            "period_label": (stamp(start, timezone_name=report_zone(payload)) + " to " + stamp(end, timezone_name=report_zone(payload)) + " (end excluded)") if report_zone(payload) else "See per-port reporting coverage"})
         payload["fleet_authorization"].append({"claim_id": claim.id, "identity": key,
             "start": start.isoformat(), "end": end.isoformat()})
 
-    payload["safety"], payload["safety_authorization"], payload["disclosure_authorization"] = safety_payload(db, company.id, body, [c.id for c in calls])
+    payload["safety"], payload["safety_authorization"], payload["disclosure_authorization"] = safety_payload(db, company.id, body, [c.id for c in calls], per_port_periods)
     # Chart coverage uses the saved authorized call intervals. Calls spanning
     # months can appear in each month; this is not a count of new arrivals.
-    cursor = datetime(body.start.year, body.start.month, 1, tzinfo=timezone.utc)
     trend = []
-    while cursor < body.end:
-        next_month = datetime(cursor.year + (cursor.month == 12), cursor.month % 12 + 1, 1, tzinfo=timezone.utc)
-        count = sum(any(max(aware(interval["start"]), cursor, body.start) < min(aware(interval["end"]), next_month, body.end)
-                        for interval in source["intervals"]) for source in payload["source_authorization"][:len(calls)])
+    slots = list(month_windows(payload, body.start, body.end, per_port_periods))
+    for cursor, _, windows in slots:
+        count = sum(any(max(aware(interval["start"]), windows[call.port_id].start) < min(aware(interval["end"]), windows[call.port_id].end)
+                        for interval in source["intervals"])
+                    for call, source in zip(calls, payload["source_authorization"][:len(calls)]) if call.port_id in windows)
         trend.append({"label": cursor.strftime("%b %Y"), "value": count})
-        cursor = next_month
     payload["charts"] = [{"section": section, "kind": "line", "title": "Recorded call coverage by month",
-        "unit": "Calls", "description": "Calls that intersect each month and an accepted role period. A call can appear in more than one month.", "items": trend}
+        "unit": "Calls", "description": "Calls that intersect each port-local month and an accepted role period. A call can appear in more than one month. Ports without a reviewed timezone are excluded from this chart.", "items": trend}
         for section in ("executive_summary", "fleet_operations")]
     # The same reducers drive welfare pages and report comparisons. No raw
     # feedback or person identifiers are embedded in report snapshots.
@@ -182,10 +195,10 @@ def enrich(db, company, body, payload, calls):
             if port_id is None:
                 row.update(access_percent=None, satisfaction_percent=None, obstacle_percent=None, respondents=None, average_time_ashore_minutes=None, facilities_visited=None, calls_with_shore_leave=None, coverage="Port identity not recorded")
                 continue
-            op = operational(db,body.start,body.end,company.id,port_id,body.vessel_id,body.country_code,call_id=body.call_id)
-            surveys = selected_rows(db,body.start,body.end,company.id,port_id,body.vessel_id,body.country_code)
+            op = operational(db,body.start,body.end,company.id,port_id,body.vessel_id,body.country_code,call_id=body.call_id,per_port_periods=per_port_periods)
+            surveys = selected_rows(db,body.start,body.end,company.id,port_id,body.vessel_id,body.country_code,local_start_date=body.local_start_date,local_end_date=body.local_end_date)
             if body.call_id is not None:
-                surveys = surveys.filter(WelfareFeedback.vessel_call_id==body.call_id)
+                surveys = surveys.filter(WelfarePublishedResponse.vessel_call_id==body.call_id)
             survey = statistics(list(surveys.yield_per(500)), True, publication_ids)
             row.update(access_percent=None if (survey.get("unable_to_go_ashore") or {}).get("percent") is None else 100-(survey.get("unable_to_go_ashore") or {}).get("percent"),
                 satisfaction_percent=(survey.get("satisfaction") or {}).get("percent"), obstacle_percent=(survey.get("obstacles") or {}).get("percent"),
@@ -199,20 +212,19 @@ def enrich(db, company, body, payload, calls):
         if body.report_type == "PORT":
             payload["comparison"] = {"dimension":"port","rows":payload["port_comparison"]}
     if set(payload["configuration"]["sections"]) & {"shore_leave","crew_experience","obstacles"}:
-        cursor = body.start
         monthly=[]
-        while cursor<body.end:
-            boundary=datetime(cursor.year+(cursor.month==12),cursor.month%12+1,1,tzinfo=timezone.utc)
-            stop=min(boundary,body.end)
-            op=operational(db,cursor,stop,company.id,body.port_id,body.vessel_id,body.country_code,call_id=body.call_id)
-            surveys=selected_rows(db,cursor,stop,company.id,body.port_id,body.vessel_id,body.country_code)
+        for cursor, boundary, windows in slots:
+            start = min(window.start for window in windows.values())
+            stop = max(window.end for window in windows.values())
+            op=operational(db,start,stop,company.id,body.port_id,body.vessel_id,body.country_code,call_id=body.call_id,per_port_periods=windows)
+            surveys=selected_rows(db,start,stop,company.id,body.port_id,body.vessel_id,body.country_code,
+                local_start_date=cursor,local_end_date=boundary).filter(WelfarePublishedResponse.port_id.in_(windows))
             if body.call_id is not None:
-                surveys=surveys.filter(WelfareFeedback.vessel_call_id==body.call_id)
+                surveys=surveys.filter(WelfarePublishedResponse.vessel_call_id==body.call_id)
             survey=statistics(list(surveys.yield_per(500)), True, publication_ids)
             monthly.append({"label":cursor.strftime("%b %Y"),"bookings":op["crew_participation"],"satisfaction":(survey.get("satisfaction") or {}).get("percent"),"obstacles":(survey.get("obstacles") or {}).get("percent"),
                             "satisfaction_status":(survey.get("satisfaction") or {}).get("status",survey["status"]),
                             "obstacles_status":(survey.get("obstacles") or {}).get("status",survey["status"])})
-            cursor=stop
         for section,title,field,unit in [("shore_leave","Crew booking trend","bookings",""),("crew_experience","Satisfaction trend","satisfaction","%"),("obstacles","Reported obstacle trend","obstacles","%")]:
             payload["charts"].append({"section":section,"kind":"line","title":title,"unit":unit,"items":[{"label":row["label"],"value":row[field],"status":row.get(field+"_status"),"suppressed":row.get(field+"_status")=="insufficient_sample"} for row in monthly]})
     payload["findings"] = []
@@ -222,14 +234,16 @@ def enrich(db, company, body, payload, calls):
     if payload.get("survey", {}).get("status") == "no_responses":
         payload["findings"].append("No crew survey responses are recorded for the survey coverage period.")
     if any(welfare_projection(payload).values()):
-        scoped = selected_rows(db, body.start, body.end, company.id, body.port_id, body.vessel_id, body.country_code)
+        scoped = selected_rows(db, body.start, body.end, company.id, body.port_id, body.vessel_id, body.country_code,
+            local_start_date=body.local_start_date, local_end_date=body.local_end_date)
         if body.call_id is not None:
-            scoped = scoped.filter(WelfareFeedback.vessel_call_id == body.call_id)
-        source_ids = {row[0] for row in scoped.with_entities(WelfareFeedback.id)}
+            scoped = scoped.filter(WelfarePublishedResponse.vessel_call_id == body.call_id)
+        source_ids = {row[0] for row in scoped.with_entities(WelfarePublishedResponse.id)}
         # Only a digest leaves the server: never expose source or person IDs.
         # Counts alone cannot prove that the same people remain publishable.
         support = {key: sorted(ids & source_ids) for key, ids in publication_ids.items()}
-        payload["survey_publication_fingerprint"] = scope_digest({"policy": 1, "support": support})
+        payload["survey_publication_policy"] = SURVEY_PUBLICATION_POLICY_VERSION
+        payload["survey_publication_fingerprint"] = scope_digest({"policy": SURVEY_PUBLICATION_POLICY_VERSION, "support": support})
 
 
 def revalidate(db, company_id, payload):
@@ -290,7 +304,7 @@ def revalidate_welfare(db, company_id, payload):
         return
     from app.api.v1.routes_company_reports import prepare, ReportIn
     from app.db.models.shipping_company import ShippingCompany
-    if not payload.get("filters") or not payload.get("survey_publication_fingerprint"):
+    if payload.get("survey_publication_policy") != SURVEY_PUBLICATION_POLICY_VERSION or not payload.get("filters") or not payload.get("survey_publication_fingerprint"):
         raise HTTPException(403, "Regenerate this report under current survey privacy rules.")
     company = db.get(ShippingCompany, company_id)
     body = ReportIn.model_validate(payload["filters"])
