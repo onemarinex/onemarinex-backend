@@ -13,6 +13,8 @@ class User(Base):
     hashed_password = Column(String(255), nullable=False)
     role = Column(String(32), nullable=False, server_default="crew")
     must_change_password = Column(Boolean, default=False, nullable=False, server_default="false")
+    # Nullable with no server default so adding it writes no existing row; NULL means not opted out.
+    welfare_publication_opt_out = Column(Boolean, nullable=True, default=False)
     # Password-guessing counters. Until these existed, every login route
     # compared a password and returned 401 with no counter and no cooldown,
     # so any account could be guessed at indefinitely. Same three fields as

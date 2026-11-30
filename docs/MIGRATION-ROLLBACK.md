@@ -41,24 +41,47 @@ history. You cannot reconstruct production's schema from the migrations in
 order to compare the two, and you cannot rehearse a migration on a database
 built the way production was built.
 
-### Building a disposable database
+### Building an empty database (supported paths)
 
-This is the method that works, and the one to use for rehearsals and for the
-concurrency tests:
+Verified 29 November 2026. Replaying the chain from base stays unsupported:
+revision `0befe5cfff10` is followed by revisions that assume `users`,
+`crew_profiles` and the other core tables already exist, and no revision
+creates them, so guarding the root alone only moves the failure to
+`8f4a861acdd0` (`crew_profiles` does not exist). The revisions were not
+changed, so already-stamped databases are unaffected.
 
-```bash
-export DATABASE_URL=postgresql+psycopg2://user:pass@localhost:5432/scratch
-.venv/bin/python -c "
-from app.db.base import Base
-from app.db.session import engine
-import app.main          # imports every model module
-Base.metadata.create_all(bind=engine)"
-.venv/bin/alembic stamp head
-```
+Two supported paths, both building from the models and stamping head:
 
-Do not start the application to create a schema. Startup runs `create_all`,
-schema guards, data-cleanup helpers and baseline stamping, so it both writes
-data and conceals which of those produced the result.
+1. **Start the app once** (what production does). `on_startup` runs
+   `create_all`, every `ensure_*` guard, then stamps head
+   (`ensure_alembic_baseline`). For a throwaway database without starting
+   the scheduler:
+
+   ```bash
+   export DATABASE_URL=postgresql+psycopg2://user:pass@localhost:5432/scratch
+   .venv/bin/python -c "import app.main as m; m.scheduler.start=lambda *a,**k:None; m.scheduler.add_job=lambda *a,**k:None; m.on_startup()"
+   ```
+
+2. **`python -m app.db.migrate`** (pre-deploy job): `create_all` then stamps
+   head. It does **not** run the guards, so until the app's first boot the
+   database lacks the guard-only objects: the `btree_gist` extension, the
+   vessel-role-claim EXCLUDE/period constraints, the fleet identity trigger,
+   the welfare immutability triggers, `uq_crew_assignments_public_ref`, and
+   three named FKs (`chat_messages.reply_to_id`,
+   `crew_profiles.selected_vessel_id`, `incidents.vessel_id`). After the first
+   boot it matches path 1 exactly.
+
+`tests/test_empty_database_build.py` (opt-in:
+`EMPTY_DB_BUILD_ADMIN_URL=postgresql://user:pass@127.0.0.1:port/postgres`)
+builds both on throwaway databases and compares tables, columns, indexes,
+constraints, triggers and functions. It pins the drift list above, checks
+that `alembic upgrade heads` on a startup-built database is a no-op, checks
+that a raw replay from empty still fails, and checks that a database stamped
+at the previous release and booted with the current code upgrades to head.
+That last check exists because production boots before it migrates: every
+migration that mirrors a startup guard must skip work the guard already did.
+
+Both paths stamp `heads`, so a temporarily unmerged graph still baselines.
 
 ## 2. Downgrade only reaches five revisions, and changes nothing
 

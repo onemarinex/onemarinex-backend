@@ -93,7 +93,7 @@ class WhatCannotBeComputedTests(unittest.TestCase):
     def test_the_three_with_no_source(self):
         self.assertEqual(
             set(unavailable_metrics()),
-            {"welfare_engagement"},
+            {"welfare_engagement", "actually_ashore"},
         )
 
     def test_shore_pass_approval_has_no_timestamp_to_slice_by(self):
@@ -126,8 +126,11 @@ class LabellingTests(unittest.TestCase):
         self.assertEqual(m.availability, Availability.LABELLED)
         self.assertIn("current state", m.caveat.lower())
 
-    def test_an_unrecorded_return_is_not_a_crew_member_still_ashore(self):
-        self.assertIn("nobody wrote down", metric("actually_ashore").missing_data)
+    def test_shore_pass_exits_are_legacy_app_verification_not_movement(self):
+        m = metric("actually_ashore")
+        self.assertEqual(m.availability, Availability.UNAVAILABLE)
+        self.assertIn("zero movement evidence", m.caveat.lower())
+        self.assertIn("not a crew member still ashore", m.missing_data)
 
     def test_incidents_resolved_warns_the_two_counts_need_not_reconcile(self):
         self.assertIn("need not reconcile", metric("incidents_resolved").caveat)

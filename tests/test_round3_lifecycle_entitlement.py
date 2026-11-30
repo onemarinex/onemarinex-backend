@@ -147,6 +147,9 @@ class LifecycleEntitlement(unittest.TestCase):
     def test_explicit_return_resets_validity_and_does_not_inherit_roster(self):
         vessel, old_call, old_assignment, _ = self.member()
         vessel.etd = old_call.etd = fixture.NOW - timedelta(days=1)
+        # G02/G07: an elapsed ETD no longer closes the call, and an unended row
+        # blocks a return (409). The return starts after a recorded departure.
+        old_call.ended_at, old_call.status = fixture.NOW - timedelta(hours=12), "SAILED"
         vessel.shore_pass_valid_upto = fixture.NOW + timedelta(days=10)
         self.db.flush()
         from app.api.v1.routes_vessels import _start_return_call, VesselIn
@@ -154,7 +157,8 @@ class LifecycleEntitlement(unittest.TestCase):
             vessel_type=vessel.vessel_type, eta=fixture.NOW-timedelta(hours=1),
             etd=fixture.NOW+timedelta(days=2))
         _start_return_call(self.db, vessel, body, agent_id=self.agent_user.id, agency_name=self.agency.agency_name)
-        fresh = active_vessel_call(self.db, vessel, create=False)
+        from app.services.historical_context import raw_open_vessel_call
+        fresh = raw_open_vessel_call(self.db, vessel)  # scheduled until ATA
         self.assertNotEqual(fresh.id, old_call.id)
         self.assertIsNone(vessel.shore_pass_valid_upto)
         self.assertEqual(self.db.query(CrewAssignment).filter_by(vessel_call_id=fresh.id).count(), 0)
@@ -178,6 +182,7 @@ class LifecycleEntitlement(unittest.TestCase):
 
     def booking_stubs(self, fare=None):
         stack = ExitStack()
+        stack.enter_context(patch("app.api.v1.routes_crew._require_vehicle_capacity"))
         stack.enter_context(patch("app.api.v1.routes_crew._pickup_availability", return_value={"available": True, "pickup_at": fixture.NOW}))
         stack.enter_context(patch("app.services.booking_service.is_ride_type_available", return_value=True))
         stack.enter_context(patch("app.api.v1.routes_crew.get_eligible_providers_for_ride", return_value=[SimpleNamespace(id=1, user=None)]))

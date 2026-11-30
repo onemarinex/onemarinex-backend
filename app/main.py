@@ -3,9 +3,10 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.openapi.models import OAuthFlows as OAuthFlowsModel
 from fastapi.openapi.utils import get_openapi
-from app.db.fleet_schema import ensure_fleet_schema
+from app.db.fleet_schema import ensure_fleet_schema, fleet_guards_ready
 import logging
 import logging.handlers
+import re
 import sys
 import os
 from sqlalchemy import inspect, text
@@ -143,7 +144,6 @@ origins = [
 app.add_middleware(
     CORSMiddleware,
     allow_origins=origins,
-    allow_origin_regex=r"https://[a-z0-9-]+\.ondigitalocean\.app",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -169,10 +169,28 @@ class WebSocketLoggingMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next):
         if request.url.path.startswith("/api/v1/chat/ws"):
             logger = logging.getLogger("websocket_middleware")
-            logger.info(f"🟢 [MIDDLEWARE] WebSocket request to {request.url.path}?{request.url.query}")
+            logger.info("WebSocket request to %s", request.url.path)
         return await call_next(request)
 
 app.add_middleware(WebSocketLoggingMiddleware)
+
+
+class RedactQueryTokenFilter(logging.Filter):
+    """uvicorn logs the full WebSocket/HTTP path; legacy chat clients still put
+    the session token in ?token=. Strip it before any handler sees it."""
+
+    _token = re.compile(r"([?&]token=)[^&\s\"]*")
+
+    def filter(self, record):
+        message = record.getMessage()
+        redacted = self._token.sub(r"\1[redacted]", message)
+        if redacted != message:
+            record.msg, record.args = redacted, ()
+        return True
+
+
+for _uvicorn_logger in ("uvicorn.error", "uvicorn.access"):
+    logging.getLogger(_uvicorn_logger).addFilter(RedactQueryTokenFilter())
 
 scheduler = BackgroundScheduler()
 
@@ -198,13 +216,34 @@ def on_startup():
     ensure_assignment_source()
     ensure_shore_pass_profile_nullable()
     ensure_assignment_movement_columns()
+    if engine.dialect.name == "postgresql" and "chat_binding_at" not in {
+        col["name"] for col in inspect(engine).get_columns("crew_assignments")
+    }:
+        with ddl_transaction() as connection:
+            connection.execute(text(
+                "ALTER TABLE crew_assignments ADD COLUMN IF NOT EXISTS "
+                # Option B (owner): nullable, no default, so existing rows are
+                # not stamped and keep their earlier chat history visible.
+                "chat_binding_at TIMESTAMPTZ"
+            ))
     ensure_magic_link_lifecycle()
     ensure_ride_otp_attempt_columns()
+    ensure_pricing_extra_hour_rate()
+    ensure_unguarded_model_columns()
+    ensure_shore_pass_reminder_outcome()
+    ensure_shore_pass_reminder_status_check()
+    ensure_facility_scan_event_key()
     ensure_auth_attempt_columns()
     ensure_incident_occurred_at()
+    ensure_sos_actor_audit()
+    ensure_company_invitation_delivery()
+    ensure_crew_linkage_status()
     ensure_company_domain_schema()
+    ensure_welfare_immutability_triggers()
     with ddl_transaction() as connection:
         ensure_fleet_schema(connection)
+        if not fleet_guards_ready(connection):
+            raise RuntimeError("Fleet role period constraints or identity trigger do not match the expected schema")
     ensure_alembic_baseline()
     # Last, after every guard has had its turn. Raises rather than logging, so
     # a guard that failed aborts the deployment instead of serving a broken
@@ -213,6 +252,10 @@ def on_startup():
     _log_whatsapp_config()
     _log_chat_moderation_config()
     scheduler.add_job(run_shore_pass_reminders, "interval", minutes=5, id="shore_pass_reminders", replace_existing=True)
+    from app.services.sos_delivery_worker import run_pending
+    scheduler.add_job(run_pending, "interval", seconds=5, id="sos_deliveries", replace_existing=True, max_instances=1)
+    from app.services.booking_notices import run_pending as run_booking_notices
+    scheduler.add_job(run_booking_notices, "interval", minutes=1, id="booking_notices", replace_existing=True, max_instances=1)
     scheduler.start()
 
 
@@ -507,16 +550,18 @@ def ensure_port_time_and_sos_context_schema():
                 statements.append(
                     "ALTER TABLE port_rules ADD COLUMN IF NOT EXISTS timezone VARCHAR(64)"
                 )
-            statements.append(
-                """
-                UPDATE port_rules
-                   SET timezone = CASE
-                       WHEN lower(port_name) LIKE '%dubai%' THEN 'Asia/Dubai'
-                       ELSE 'Asia/Kolkata'
-                   END
-                 WHERE timezone IS NULL OR btrim(timezone) = ''
-                """
-            )
+            # TZ-06: no zone is guessed for an unset row; strict_port_timezone
+            # reports it as unavailable until a Super Admin records one.
+        if "ports" in tables and "crew_visible" not in {
+            column["name"] for column in inspector.get_columns("ports")
+        }:
+            # NULL = not yet decided (PM-06): no default, so existing rows are not rewritten.
+            statements.append("ALTER TABLE ports ADD COLUMN IF NOT EXISTS crew_visible BOOLEAN")
+        if "vessel_calls" in tables and "port_timezone" not in {
+            column["name"] for column in inspector.get_columns("vessel_calls")
+        }:
+            # TZ-07: zone snapshot for new calls; existing calls stay NULL.
+            statements.append("ALTER TABLE vessel_calls ADD COLUMN IF NOT EXISTS port_timezone VARCHAR(64)")
 
         if "crew_sos_requests" in tables:
             sos_columns = {
@@ -1020,7 +1065,7 @@ def ensure_auth_attempt_columns():
 
 
 def ensure_ride_otp_attempt_columns():
-    """Add the three ride-OTP counters to `cab_bookings`.
+    """Ensure ride OTP and driver-confirmed return columns on `cab_bookings`.
 
     The same schema change as migration b8c9d0e1f2a3, repeated here because
     migrations do not run on this deployment.
@@ -1052,6 +1097,12 @@ def ensure_ride_otp_attempt_columns():
                 "ALTER TABLE cab_bookings ADD COLUMN otp_last_attempt_at TIMESTAMPTZ",
             "otp_locked_until":
                 "ALTER TABLE cab_bookings ADD COLUMN otp_locked_until TIMESTAMPTZ",
+            "final_return_latitude": "ALTER TABLE cab_bookings ADD COLUMN final_return_latitude DOUBLE PRECISION",
+            "final_return_longitude": "ALTER TABLE cab_bookings ADD COLUMN final_return_longitude DOUBLE PRECISION",
+            "final_return_at": "ALTER TABLE cab_bookings ADD COLUMN final_return_at TIMESTAMPTZ",
+            # F07-01/F10-04 (migration 9c1d3e5f7a2b): nullable, no existing row rewritten.
+            "quote_snapshot": "ALTER TABLE cab_bookings ADD COLUMN quote_snapshot JSON",
+            "final_fare": "ALTER TABLE cab_bookings ADD COLUMN final_fare NUMERIC(10, 2)",
         }
         missing = {name: sql for name, sql in statements.items() if name not in columns}
         if not missing:
@@ -1062,6 +1113,175 @@ def ensure_ride_otp_attempt_columns():
         log.info("cab_bookings ride-OTP attempt columns ensured: %s", ", ".join(missing))
     except Exception:
         log.exception("ensure_ride_otp_attempt_columns failed")
+
+
+def ensure_unguarded_model_columns():
+    """Columns the models declare that no earlier guard added (30 Nov 2026 outage).
+
+    Same changes as migrations r4f5a6b7c8d9, t6b7c8d9e0f1, u7c8d9e0f1a2,
+    v8d9e0f1a2b3, c5e6f7a8b9c0 and c6a8e0b2d4f6. Every column is nullable with
+    no server default, so no existing row is written: a NULL opt-out reads as
+    "not opted out" and a NULL SOS status_version as version 1.
+    """
+    log = logging.getLogger("app.startup")
+    statements = {
+        ("users", "welfare_publication_opt_out"): "ALTER TABLE users ADD COLUMN IF NOT EXISTS welfare_publication_opt_out BOOLEAN",
+        ("crew_sos_requests", "client_request_id"): "ALTER TABLE crew_sos_requests ADD COLUMN IF NOT EXISTS client_request_id VARCHAR(64)",
+        ("crew_sos_requests", "location_captured_at"): "ALTER TABLE crew_sos_requests ADD COLUMN IF NOT EXISTS location_captured_at TIMESTAMPTZ",
+        ("crew_sos_requests", "location_accuracy_m"): "ALTER TABLE crew_sos_requests ADD COLUMN IF NOT EXISTS location_accuracy_m DOUBLE PRECISION",
+        ("crew_sos_requests", "status_version"): "ALTER TABLE crew_sos_requests ADD COLUMN IF NOT EXISTS status_version INTEGER",
+        ("password_resets", "driver_id"): "ALTER TABLE password_resets ADD COLUMN IF NOT EXISTS driver_id INTEGER REFERENCES drivers(id) ON DELETE CASCADE",
+        ("pubs", "pub_type"): "ALTER TABLE pubs ADD COLUMN IF NOT EXISTS pub_type VARCHAR",
+        ("pubs", "category"): "ALTER TABLE pubs ADD COLUMN IF NOT EXISTS category VARCHAR",
+        ("pubs", "best_for"): "ALTER TABLE pubs ADD COLUMN IF NOT EXISTS best_for VARCHAR",
+    }
+    try:
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
+        present = {t: {c["name"] for c in inspector.get_columns(t)} for t in {t for t, _ in statements} if t in tables}
+        missing = [sql for (t, c), sql in statements.items() if t in present and c not in present[t]]
+        if missing:
+            with ddl_transaction() as connection:
+                for sql in missing:
+                    connection.execute(text(sql))
+            log.info("unguarded model columns ensured: %d added", len(missing))
+    except Exception:
+        log.exception("ensure_unguarded_model_columns failed")
+    # Indexes the models declare. Building one only reads rows. The two unique
+    # ones make a repeated SOS tap one case (routes_crew catches their
+    # IntegrityError); each is tried on its own so existing duplicates leave
+    # just that index absent and logged rather than blocking the rest.
+    for sql in (
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_crew_sos_owner_request ON crew_sos_requests (user_id, client_request_id)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_crew_sos_active_owner ON crew_sos_requests (user_id) "
+        "WHERE user_id IS NOT NULL AND status IN ('ACTIVE', 'ACKNOWLEDGED')",
+        "CREATE INDEX IF NOT EXISTS ix_password_resets_driver_id ON password_resets (driver_id)",
+        "CREATE INDEX IF NOT EXISTS ix_expense_bills_shore_pass_id ON expense_bills (shore_pass_id)",
+        "CREATE INDEX IF NOT EXISTS ix_expense_bills_cab_booking_id ON expense_bills (cab_booking_id)",
+        "CREATE INDEX IF NOT EXISTS ix_vendors_id ON vendors (id)",
+    ):
+        try:
+            with ddl_transaction() as connection:
+                connection.execute(text(sql))
+        except Exception:
+            log.exception("index not created: %s", sql.split(" ON ")[0])
+
+
+def ensure_pricing_extra_hour_rate():
+    """PD-05 configured per-extra-hour charge (migration b3e5d7f9a1c2).
+
+    Nullable with no default: existing rules are not rewritten and keep billing
+    each started extra hour at 60 x their per-minute rate.
+    """
+    log = logging.getLogger("app.startup")
+    try:
+        inspector = inspect(engine)
+        if "pricing_rules" not in inspector.get_table_names():
+            return
+        if "price_per_extra_hour" in {c["name"] for c in inspector.get_columns("pricing_rules")}:
+            return
+        with ddl_transaction() as connection:
+            connection.execute(text("ALTER TABLE pricing_rules ADD COLUMN price_per_extra_hour DOUBLE PRECISION"))
+        log.info("pricing_rules.price_per_extra_hour ensured")
+    except Exception:
+        log.exception("ensure_pricing_extra_hour_rate failed")
+
+
+def ensure_shore_pass_reminder_outcome():
+    """Add delivery-outcome columns to `shore_pass_reminders` (F11-05).
+
+    The same schema change as migration z2b3c4d5e6f7, repeated here because
+    migrations do not run on this deployment. Additive: existing rows take
+    status 'UNKNOWN' from the column default -- they recorded an attempt, never
+    an outcome -- so the scheduler never resends them. No UPDATE is issued.
+    """
+    log = logging.getLogger("app.startup")
+    try:
+        inspector = inspect(engine)
+        if "shore_pass_reminders" not in inspector.get_table_names():
+            return  # fresh deploy: create_all built it with the columns already
+        columns = {column["name"] for column in inspector.get_columns("shore_pass_reminders")}
+        statements = {
+            "status":
+                "ALTER TABLE shore_pass_reminders ADD COLUMN status VARCHAR(16) NOT NULL DEFAULT 'UNKNOWN'",
+            "attempt_count":
+                "ALTER TABLE shore_pass_reminders ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0",
+            "attempt_id":
+                "ALTER TABLE shore_pass_reminders ADD COLUMN attempt_id VARCHAR(36)",
+            "outcome_code":
+                "ALTER TABLE shore_pass_reminders ADD COLUMN outcome_code VARCHAR(64)",
+            "provider_reference":
+                "ALTER TABLE shore_pass_reminders ADD COLUMN provider_reference VARCHAR(255)",
+            "claimed_at":
+                "ALTER TABLE shore_pass_reminders ADD COLUMN claimed_at TIMESTAMPTZ",
+            "finished_at":
+                "ALTER TABLE shore_pass_reminders ADD COLUMN finished_at TIMESTAMPTZ",
+        }
+        missing = {name: sql for name, sql in statements.items() if name not in columns}
+        if not missing:
+            return
+        with ddl_transaction() as connection:
+            for sql in missing.values():
+                connection.execute(text(sql))
+        log.info("shore_pass_reminders outcome columns ensured: %s", ", ".join(missing))
+    except Exception:
+        log.exception("ensure_shore_pass_reminder_outcome failed")
+
+
+def ensure_shore_pass_reminder_status_check():
+    """CHECK the F11-05 reminder status vocabulary (migration bc718dabd963).
+
+    PostgreSQL only, and NOT VALID: new and updated rows are checked, existing
+    rows are not scanned or rewritten, so this can never block startup on old data.
+    """
+    log = logging.getLogger("app.startup")
+    try:
+        if engine.dialect.name != "postgresql":
+            return  # create_all builds the CHECK from the model elsewhere
+        inspector = inspect(engine)
+        if "shore_pass_reminders" not in inspector.get_table_names():
+            return
+        names = {item["name"] for item in inspector.get_check_constraints("shore_pass_reminders")}
+        if "ck_shore_pass_reminder_status" in names:
+            return
+        with ddl_transaction() as connection:
+            connection.execute(text(
+                "ALTER TABLE shore_pass_reminders ADD CONSTRAINT ck_shore_pass_reminder_status "
+                "CHECK (status IN ('PENDING','SENDING','ACCEPTED','NOT_SENT','UNKNOWN')) NOT VALID"
+            ))
+        log.info("shore_pass_reminders status check ensured")
+    except Exception:
+        log.exception("ensure_shore_pass_reminder_status_check failed")
+
+
+def ensure_facility_scan_event_key():
+    """Add `facility_scans.event_key` and its unique index (migration d6f7a8b9c0d1).
+
+    Repeated here because migrations do not run on this deployment. Existing
+    scans keep a NULL key (each is its own visit); no row is written.
+    """
+    log = logging.getLogger("app.startup")
+    try:
+        inspector = inspect(engine)
+        if "facility_scans" not in inspector.get_table_names():
+            return  # fresh deploy: create_all built it with the column
+        columns = {column["name"] for column in inspector.get_columns("facility_scans")}
+        indexes = {index["name"] for index in inspector.get_indexes("facility_scans")}
+        if "event_key" in columns and "uq_facility_scan_event" in indexes:
+            return
+        with ddl_transaction() as connection:
+            if "event_key" not in columns:
+                connection.execute(text(
+                    "ALTER TABLE facility_scans ADD COLUMN event_key VARCHAR(64)"
+                ))
+            if "uq_facility_scan_event" not in indexes:
+                connection.execute(text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_facility_scan_event "
+                    "ON facility_scans (user_id, event_key)"
+                ))
+        log.info("facility_scans.event_key ensured")
+    except Exception:
+        log.exception("ensure_facility_scan_event_key failed")
 
 
 def ensure_assignment_public_ref():
@@ -1232,6 +1452,92 @@ def ensure_magic_link_lifecycle():
         log.exception("ensure_magic_link_lifecycle failed")
 
 
+def ensure_crew_linkage_status():
+    """Add nullable `crew_profiles.linkage_status` (migration 8c3e5a1f9b27, F05-09).
+
+    No default, so existing profiles are not written and read as NULL.
+    """
+    log = logging.getLogger("app.startup")
+    try:
+        inspector = inspect(engine)
+        if "crew_profiles" not in inspector.get_table_names():
+            return
+        if "linkage_status" in {c["name"] for c in inspector.get_columns("crew_profiles")}:
+            return
+        with ddl_transaction() as connection:
+            connection.execute(text(
+                "ALTER TABLE crew_profiles ADD COLUMN IF NOT EXISTS linkage_status VARCHAR(16)"
+            ))
+        log.info("crew_profiles.linkage_status ensured")
+    except Exception:
+        log.exception("ensure_crew_linkage_status failed")
+
+
+def ensure_sos_actor_audit():
+    """Stable actor identity on SOS timeline rows and incident notes.
+
+    Same change as migration e7a8b9c0d1e2. Nullable, no default: existing rows
+    are not written and keep unknown provenance.
+    """
+    log = logging.getLogger("app.startup")
+    try:
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
+        statements = []
+        if "crew_sos_timeline_events" in tables:
+            columns = {c["name"] for c in inspector.get_columns("crew_sos_timeline_events")}
+            if "actor_user_id" not in columns:
+                statements.append(
+                    "ALTER TABLE crew_sos_timeline_events ADD COLUMN IF NOT EXISTS actor_user_id INTEGER"
+                )
+            if "actor_role" not in columns:
+                statements.append(
+                    "ALTER TABLE crew_sos_timeline_events ADD COLUMN IF NOT EXISTS actor_role VARCHAR(32)"
+                )
+            if "status_version" not in columns:
+                statements.append(
+                    "ALTER TABLE crew_sos_timeline_events ADD COLUMN IF NOT EXISTS status_version INTEGER"
+                )
+        if "incident_notes" in tables:
+            columns = {c["name"] for c in inspector.get_columns("incident_notes")}
+            if "author_user_id" not in columns:
+                statements.append(
+                    "ALTER TABLE incident_notes ADD COLUMN IF NOT EXISTS author_user_id INTEGER"
+                )
+        if not statements:
+            return
+        with ddl_transaction() as connection:
+            for statement in statements:
+                connection.execute(text(statement))
+        log.info("SOS actor audit columns ensured")
+    except Exception:
+        log.exception("ensure_sos_actor_audit failed")
+
+
+def ensure_company_invitation_delivery():
+    """F13-02 delivery record on company invitations. Same change as migration
+    d088cabfb6b4. Nullable, no default: existing rows are not written."""
+    log = logging.getLogger("app.startup")
+    try:
+        inspector = inspect(engine)
+        if "company_invitations" not in set(inspector.get_table_names()):
+            return
+        columns = {c["name"] for c in inspector.get_columns("company_invitations")}
+        statements = []
+        if "delivery_status" not in columns:
+            statements.append("ALTER TABLE company_invitations ADD COLUMN IF NOT EXISTS delivery_status VARCHAR(16)")
+        if "delivery_attempts" not in columns:
+            statements.append("ALTER TABLE company_invitations ADD COLUMN IF NOT EXISTS delivery_attempts INTEGER")
+        if not statements:
+            return
+        with ddl_transaction() as connection:
+            for statement in statements:
+                connection.execute(text(statement))
+        log.info("Company invitation delivery columns ensured")
+    except Exception:
+        log.exception("ensure_company_invitation_delivery failed")
+
+
 def ensure_incident_occurred_at():
     """Add `incidents.occurred_at`.
 
@@ -1344,6 +1650,54 @@ def ensure_alembic_baseline():
         )
 
 
+# (function, message, trigger, tables) -- same DDL as migrations r4f5a6b7c8d9
+# (survey publication catalogue) and s5a6b7c8d9e0 (welfare profile audit).
+WELFARE_IMMUTABILITY_TRIGGERS = (
+    ("reject_welfare_publication_mutation", "Frozen survey publications cannot be changed",
+     "immutable_welfare_publication",
+     ("welfare_publication_policy", "welfare_publication_months", "welfare_publication_cohorts",
+      "welfare_published_responses", "welfare_publication_embargoes")),
+    ("reject_welfare_profile_audit_mutation", "Welfare profile audit history cannot be changed",
+     "immutable_welfare_profile_audit", ("welfare_profile_audit",)),
+)
+
+
+def ensure_welfare_immutability_triggers():
+    """Reject UPDATE/DELETE on frozen survey publications and profile audit rows.
+
+    Before this guard only Alembic installed these triggers, so a database
+    built at startup could never activate survey publication
+    (`welfare_publication.require_immutability`). Creates a function and a
+    trigger only where missing; reads and writes no row.
+    """
+    log = logging.getLogger("app.startup")
+    if engine.dialect.name != "postgresql":
+        return
+    try:
+        tables = set(inspect(engine).get_table_names())
+        with ddl_transaction() as connection:
+            for function, message, trigger, targets in WELFARE_IMMUTABILITY_TRIGGERS:
+                present = set(connection.execute(text(
+                    "SELECT c.relname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
+                    "WHERE t.tgname = :trigger AND c.relnamespace = current_schema()::regnamespace"
+                ), {"trigger": trigger}).scalars())
+                missing = [table for table in targets if table in tables and table not in present]
+                if not missing:
+                    continue
+                connection.execute(text(
+                    f"CREATE OR REPLACE FUNCTION {function}() RETURNS trigger LANGUAGE plpgsql "
+                    f"AS $$ BEGIN RAISE EXCEPTION '{message}'; END $$"
+                ))
+                for table in missing:
+                    connection.execute(text(
+                        f"CREATE TRIGGER {trigger} BEFORE UPDATE OR DELETE ON {table} "
+                        f"FOR EACH ROW EXECUTE FUNCTION {function}()"
+                    ))
+                log.info("%s ensured on %s", trigger, ", ".join(missing))
+    except Exception:
+        log.exception("ensure_welfare_immutability_triggers failed")
+
+
 # --- Routes ---
 app.include_router(routes_auth.router,    prefix="/api/v1/auth",    tags=["authentication"])
 app.include_router(routes_contact.router, prefix="/api/v1/contact", tags=["contact"])
@@ -1453,3 +1807,32 @@ app.include_router(routes_company_fleet.admin_router, prefix="/api/v1/superadmin
 
 from app.services.company_private_responses import company_private_responses
 app.middleware("http")(company_private_responses)
+
+from app.api.v1 import routes_welfare_onboarding
+app.include_router(routes_welfare_onboarding.router, prefix="/api/v1/superadmin/welfare-onboarding", tags=["welfare-onboarding"])
+app.include_router(routes_welfare_onboarding.invitation_router, prefix="/api/v1/welfare/invitations", tags=["welfare-invitations"])
+
+from app.api.v1 import routes_welfare_facilities
+app.include_router(routes_welfare_facilities.router, prefix="/api/v1/superadmin/welfare-facilities", tags=["welfare-facilities"])
+
+from app.api.v1 import routes_welfare_workspace
+app.include_router(routes_welfare_workspace.router, prefix="/api/v1/welfare/organizations", tags=["welfare-workspace"])
+
+from app.api.v1 import routes_welfare_facility_view
+app.include_router(routes_welfare_facility_view.router, prefix="/api/v1/welfare/organizations/{organization_id}/facilities", tags=["welfare-facility-view"])
+
+from app.api.v1 import routes_welfare_calls
+app.include_router(routes_welfare_calls.router, prefix="/api/v1/welfare/organizations/{organization_id}", tags=["welfare-observed-calls"])
+
+from app.api.v1 import routes_welfare_visits
+app.include_router(routes_welfare_visits.admin_router, prefix="/api/v1/superadmin/welfare-facilities", tags=["welfare-facility-qr"])
+app.include_router(routes_welfare_visits.crew_router, prefix="/api/v1/crew/welfare-visits", tags=["crew-welfare-visits"])
+
+from app.api.v1 import routes_welfare_team
+app.include_router(routes_welfare_team.router, prefix="/api/v1/welfare/organizations/{organization_id}/team", tags=["welfare-team"])
+
+from app.api.v1 import routes_welfare_profile
+app.include_router(routes_welfare_profile.router, prefix="/api/v1/welfare/organizations/{organization_id}/profile", tags=["welfare-profile"])
+
+from app.api.v1 import routes_welfare_survey_analytics
+app.include_router(routes_welfare_survey_analytics.router, prefix="/api/v1/welfare/organizations/{organization_id}/survey", tags=["welfare-survey-analytics"])

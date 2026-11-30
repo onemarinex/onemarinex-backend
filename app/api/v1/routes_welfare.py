@@ -1,7 +1,7 @@
 """Optional crew survey, historic context, and privacy-bound welfare statistics."""
 
 from typing import Optional, Literal
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import func, or_
@@ -13,13 +13,19 @@ from app.db.models.user import User
 from app.db.models.crew_profile import CrewProfile
 from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.vessel_call import VesselCall
+from app.db.models.vessel import Vessel
 from app.db.models.welfare_feedback import WelfareFeedback
+from app.db.models.welfare_publication import WelfarePublishedResponse, WelfarePublicationPolicy
 from app.db.models.incident import Incident
 from app.services.company_aggregates import tenure_scoped
 from app.services.welfare_scope import filter_country
+from app.services.vessel_lifecycle import CURRENT_CALL_STATUSES
 from app.services.welfare_disclosure import threshold, month_window, eligible_rows, screened_text, safe_answers, FIELD_MAP, QUESTIONS, status, screened_facility
 from app.db.models.port_geography import PortGeography
 from app.db.models.port import Port
+from app.db.models.port_rule import PortRule
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from app.services.port_time import strict_port_timezone
 from app.db.models.shipping_company import CompanyAuditEvent
 
 crew_router = APIRouter()
@@ -77,6 +83,10 @@ def require_admin(actor):
 class SurveyIn(BaseModel):
     assignment_id: Optional[int] = Field(default=None, gt=0)
     experience_at: Optional[datetime] = None
+    experience_local: Optional[datetime] = None
+    use_current_time: bool = False
+    survey_version: Optional[Literal[2]] = None
+    severity: Optional[Literal["LOW", "MODERATE", "HIGH"]] = None
     went_ashore: Optional[Literal["YES", "NO", "DID_NOT_ATTEMPT"]] = None
     difficulty: Optional[Literal["NONE", "DELAYED", "PREVENTED"]] = None
     barriers: list[str] = Field(default_factory=list, max_length=30)
@@ -135,9 +145,12 @@ class SurveyIn(BaseModel):
                     self.amount_paid,
                     self.currency,
                     self.experience_at,
+                    self.experience_local,
+                    self.severity,
+                    self.survey_version,
                 )
             )
-            or self.barriers
+            or self.barriers or self.use_current_time
         ):
             raise ValueError(
                 "Choose a port call for survey answers. General feedback must contain a message."
@@ -146,8 +159,34 @@ class SurveyIn(BaseModel):
             raise ValueError(
                 "A non-participation reason is not applicable when shore leave was taken."
             )
-        if self.assignment_id is not None and self.experience_at is None:
-            raise ValueError("Enter when the experience occurred.")
+        if self.assignment_id is not None and sum((self.experience_at is not None, self.experience_local is not None, self.use_current_time)) != 1:
+            raise ValueError("Choose one experience time method.")
+        if self.experience_local is not None and self.experience_local.tzinfo is not None:
+            raise ValueError("Local experience time must not include a time zone.")
+        if self.survey_version == 2:
+            if (self.amount_paid is None) != (self.currency is None):
+                raise ValueError("Amount paid and currency must be supplied together.")
+            if self.went_ashore == "YES" and self.difficulty == "PREVENTED":
+                raise ValueError("Shore leave cannot be both taken and prevented.")
+            if self.went_ashore != "YES" and self.difficulty is not None:
+                raise ValueError("Difficulty is only applicable when shore leave was taken.")
+            if self.went_ashore != "YES" and self.facility_access is not None:
+                raise ValueError("Facility access is only applicable when shore leave was taken.")
+            if self.went_ashore != "YES" and self.extra_charge is not None:
+                raise ValueError("Charge details are only applicable when shore leave was taken.")
+            if self.went_ashore is None and (self.barriers or self.extra_charge or self.satisfaction or self.nonparticipation_reason):
+                raise ValueError("Choose a shore-leave response before related answers.")
+            if self.went_ashore == "DID_NOT_ATTEMPT" and (self.barriers or self.extra_charge):
+                raise ValueError("Barriers and charges are not applicable when shore leave was not attempted.")
+            if self.went_ashore == "YES" and self.difficulty != "DELAYED" and self.barriers:
+                raise ValueError("Select a difficulty before reporting barriers.")
+            expected = {"YES": ("DELAYED_SHORTENED", "NO_SIGNIFICANT_IMPACT"), "NO": ("COULD_NOT_GO",), "DID_NOT_ATTEMPT": ("PERSONAL_CHOICE",)}
+            if self.outcome and self.outcome not in expected.get(self.went_ashore, ()):
+                raise ValueError("Outcome does not match the shore-leave response.")
+            if self.went_ashore == "YES" and self.outcome and ((self.difficulty == "NONE" and self.outcome != "NO_SIGNIFICANT_IMPACT") or (self.difficulty == "DELAYED" and self.outcome != "DELAYED_SHORTENED")):
+                raise ValueError("Outcome does not match the reported difficulty.")
+            if self.severity and not (self.went_ashore == "NO" or self.difficulty == "DELAYED"):
+                raise ValueError("Severity requires a reported difficulty.")
         return self
 
 
@@ -158,6 +197,26 @@ def options(actor=Depends(get_current_user)):
         "barriers": BARRIERS,
         "privacy_notice": "Answers describe your reported experience. Company views use privacy-protected totals. Identifying comments are not sent automatically to an agent. Contact is optional.",
     }
+
+
+def survey_port_timezone(db, call):
+    port = db.get(Port, call.port_id) if call.port_id else None
+    name = port.name if port else call.port_name
+    rule = db.query(PortRule).filter(PortRule.port_name == name).first() if name else None
+    geography = db.get(PortGeography, call.port_id) if call.port_id else None
+    timezone_name = (rule.timezone if rule else None) or ({"IN": "Asia/Kolkata", "AE": "Asia/Dubai"}.get(geography.country_code) if geography else None)
+    try:
+        return (timezone_name, ZoneInfo(timezone_name)) if timezone_name else (None, None)
+    except ZoneInfoNotFoundError:
+        return None, None
+
+
+def survey_local_to_utc(local, zone):
+    candidates = {local.replace(tzinfo=zone, fold=fold).astimezone(timezone.utc) for fold in (0, 1)}
+    valid = {candidate for candidate in candidates if candidate.astimezone(zone).replace(tzinfo=None) == local}
+    if len(valid) != 1:
+        raise ValueError("This local time is ambiguous or does not exist. Choose another time.")
+    return valid.pop()
 
 
 @crew_router.get("/welfare-feedback/calls")
@@ -188,6 +247,10 @@ def available_calls(
                 "started_at": a.started_at,
                 "ended_at": a.ended_at,
                 "call_id": c.id,
+                "port_timezone": survey_port_timezone(db, c)[0] if c.port_name or c.port_id else None,
+                "call_started_at": c.started_at,
+                "call_ended_at": c.ended_at,
+                "call_status": c.status,
             }
             for a, c in query.order_by(
                 CrewAssignment.started_at.desc(), CrewAssignment.id.desc()
@@ -200,6 +263,20 @@ def available_calls(
         "offset": offset,
         "limit": limit,
     }
+
+
+@crew_router.get("/welfare-feedback/response/{assignment_id}")
+def own_survey(assignment_id: int, db: Session = Depends(get_db), actor=Depends(get_current_user)):
+    require_crew(actor)
+    assignment = (db.query(CrewAssignment).join(CrewProfile)
+                  .filter(CrewAssignment.id == assignment_id, CrewProfile.user_id == actor.id).first())
+    if assignment is None:
+        raise HTTPException(404, "Crew assignment not found.")
+    row = db.query(WelfareFeedback).filter_by(user_id=actor.id, assignment_id=assignment_id).first()
+    if row is None:
+        return {"response": None}
+    return {"response": {"experience_at": row.experience_at, "answers": row.answers,
+                          "message": row.message, "contact_opt_in": row.contact_opt_in}}
 
 
 @crew_router.post("/welfare-feedback", status_code=201)
@@ -222,7 +299,23 @@ def submit(
         if assignment is None:
             raise HTTPException(404, "Crew assignment not found.")
         call = db.get(VesselCall, assignment.vessel_call_id)
+        if call is None:
+            raise HTTPException(422, "This assignment has no available port call.")
         at = body.experience_at
+        if body.use_current_time:
+            if assignment.ended_at or call.ended_at or str(call.status or "").strip().upper() not in CURRENT_CALL_STATUSES:
+                raise HTTPException(422, "Choose when this happened for a past port call.")
+            at = datetime.now(timezone.utc)
+        elif body.experience_local is not None:
+            if not (call.port_name or call.port_id):
+                raise HTTPException(422, "Port time zone is unavailable; contact support.")
+            _, zone = survey_port_timezone(db, call)
+            if zone is None:
+                raise HTTPException(422, "Port time zone is unavailable; contact support.")
+            try:
+                at = survey_local_to_utc(body.experience_local, zone)
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from error
         if at.tzinfo is None:
             raise HTTPException(422, "Experience time must include a time zone.")
         ends = [
@@ -246,16 +339,29 @@ def submit(
         if assignment
         else None
     )
+    created = row is None
     if row is None:
         row = WelfareFeedback(user_id=actor.id, assignment_id=body.assignment_id)
         db.add(row)
+    previous_answers = row.answers or {}
+    previous_time = row.experience_at
     row.answers = body.model_dump(
         mode="json",
-        exclude={"assignment_id", "experience_at", "message", "contact_opt_in"},
+        exclude={"assignment_id", "experience_at", "experience_local", "use_current_time", "message", "contact_opt_in"},
     )
+    if body.survey_version == 2 and not body.outcome:
+        if body.went_ashore == "NO":
+            row.answers["outcome"] = "COULD_NOT_GO"
+        elif body.went_ashore == "YES" and body.difficulty in ("NONE", "DELAYED"):
+            row.answers["outcome"] = "NO_SIGNIFICANT_IMPACT" if body.difficulty == "NONE" else "DELAYED_SHORTENED"
+    if assignment:
+        source = "server_current" if body.use_current_time else "port_local" if body.experience_local is not None else "provided_utc"
+        if body.experience_at is not None and previous_time and aware(previous_time) == aware(body.experience_at):
+            source = previous_answers.get("timestamp_source", source)
+        row.answers["timestamp_source"] = source
     row.message = body.message.strip()
     row.contact_opt_in = body.contact_opt_in
-    row.experience_at = body.experience_at
+    row.experience_at = at if assignment else None
     if call:
         row.vessel_call_id = call.id
         row.vessel_id = call.vessel_id
@@ -264,59 +370,103 @@ def submit(
     return {
         "id": row.id,
         "status": "received",
+        "created": created,
+        "experience_at": row.experience_at,
         "message": "Feedback received. You can update the survey for this call.",
     }
 
 
+def _calendar_periods(db, local_start_date, local_end_date, port_id=None, country_code=None):
+    """One requested calendar interval has distinct absolute bounds at each port."""
+    if local_start_date is None and local_end_date is None:
+        return None
+    from app.services.port_time import strict_port_timezone
+    from app.services.report_time import local_period
+    try:
+        first = local_start_date if isinstance(local_start_date, date) else date.fromisoformat(local_start_date)
+        stop = local_end_date if isinstance(local_end_date, date) else date.fromisoformat(local_end_date)
+        if not first < stop or (stop-first).days > 1096:
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise HTTPException(422, "Choose paired local calendar dates spanning at most three years.") from None
+    ports = filter_country(db.query(Port), Port.id, country_code)
+    if port_id is not None:
+        ports = ports.filter(Port.id == port_id)
+    periods = {}
+    for port in ports:
+        zone = strict_port_timezone(db, port_id=port.id)
+        if zone:
+            window = local_period(first, stop, zone)
+            if window.start < window.end:
+                periods[port.id] = window
+        elif port_id is not None:
+            raise HTTPException(422, "The selected port time zone is unavailable.")
+    if not periods:
+        raise HTTPException(422, "No configured port time zone is available for this calendar interval.")
+    return periods
+
+
+def _calendar_metadata(db, first, stop, port_id=None, country_code=None):
+    if first is None and stop is None:
+        return {}
+    from app.services.port_time import strict_port_timezone
+    from zoneinfo import ZoneInfo
+    periods = _calendar_periods(db, first, stop, port_id, country_code)
+    return {"local_calendar_period": {"start": str(first), "end": str(stop)},
+            "port_timezones": [{"port_id": identifier, "timezone": strict_port_timezone(db, port_id=identifier),
+                "start": window.start.astimezone(ZoneInfo(strict_port_timezone(db, port_id=identifier))).isoformat(),
+                "end": window.end.astimezone(ZoneInfo(strict_port_timezone(db, port_id=identifier))).isoformat()}
+                for identifier, window in periods.items()]}
+
+
 def selected_rows(
-    db, start, end, company_id=None, port_id=None, vessel_id=None, country_code=None
+    db, start, end, company_id=None, port_id=None, vessel_id=None, country_code=None,
+    *, local_start_date=None, local_end_date=None,
 ):
     if start.tzinfo is None or end.tzinfo is None or end <= start:
         raise HTTPException(422, "Use a valid time range with time zones.")
     if (end - start).days > 1096:
         raise HTTPException(422, "Choose a range of at most three years.")
+    model = WelfarePublishedResponse if company_id else WelfareFeedback
+    from app.services.report_time import port_period_clause
+    periods = _calendar_periods(db, local_start_date, local_end_date, port_id, country_code) if not company_id else None
+    query = db.query(model).filter(port_period_clause(model.port_id, model.experience_at, start, end, periods))
     if company_id:
-        start, end = month_window(start, end)
-    query = db.query(WelfareFeedback).filter(
-        WelfareFeedback.experience_at >= start, WelfareFeedback.experience_at < end
-    )
+        from app.services.welfare_publication import company_published_rows, survey_calendar_window
+        query = company_published_rows(db, company_id)
+        if local_start_date is not None or local_end_date is not None:
+            try:
+                left, right = survey_calendar_window(local_start_date, local_end_date)
+            except (TypeError, ValueError):
+                raise HTTPException(422, "Use a valid pair of local calendar dates.") from None
+            query = query.filter(model.month >= left, model.month < right)
+        else:
+            # Existing parameters remain absolute instants. Whole frozen local
+            # months intersecting that interval are the publication unit.
+            query = query.filter(model.period_start < end, model.period_end > start)
     if port_id:
-        query = query.filter(WelfareFeedback.port_id == port_id)
+        query = query.filter(model.port_id == port_id)
     if vessel_id:
-        query = query.filter(WelfareFeedback.vessel_id == vessel_id)
-    if company_id:
-        query = tenure_scoped(
-            db,
-            query,
-            company_id=company_id,
-            vessel_column=WelfareFeedback.vessel_id,
-            occurred_column=WelfareFeedback.experience_at,
-            include_declared=True,
-        )
-    query = filter_country(query, WelfareFeedback.port_id, country_code)
-    return query
+        query = query.filter(model.vessel_id == vessel_id)
+    return filter_country(query, model.port_id, country_code)
 
 
 def survey_publication_ids(db, company_id):
-    """Request-local global eligibility makes port/date/vessel unions composable.
+    """Every company sink reads the same immutable, whole-cell catalogue.
 
-    Population and each question release independently. Rare details never hide
-    an unrelated safe question; the detailed explorer additionally screens the
-    joint signature to prevent recombining fields into an individual profile.
+    Closed-month publication screens joint signatures against release history.
+    Request filters and changing tenures can only remove complete frozen cells.
     """
-    import json
-    cache = db.info.setdefault("welfare_survey_publication", {})
-    if company_id not in cache:
-        query = tenure_scoped(db, db.query(WelfareFeedback).filter(WelfareFeedback.experience_at.isnot(None)), company_id=company_id, vessel_column=WelfareFeedback.vessel_id, occurred_column=WelfareFeedback.experience_at, include_declared=True)
-        universe = query.all()
-        variants = {"population": lambda r:"respondent", "detail": None}
-        for key in QUESTIONS:
-            variants["question:"+key] = lambda r,key=key:json.dumps((r.answers or {}).get(key),sort_keys=True)
-        positives = {"difficulty": {"DELAYED", "PREVENTED"}, "extra_charge": {"REQUESTED_NOT_PAID", "PAID"}, "went_ashore": {"NO"}, "satisfaction": {4,5}}
-        for key, values in positives.items():
-            variants["rate:"+key] = lambda r,key=key,values=values:"missing" if (r.answers or {}).get(key) is None else str((r.answers or {}).get(key) in values)
-        cache[company_id] = {key:{r.id for r in eligible_rows(universe, variant=variant)} for key, variant in variants.items()}
-    return cache[company_id]
+    from app.services.welfare_disclosure import SURVEY_PUBLICATION_POLICY_VERSION
+    from app.services.welfare_publication import company_published_rows
+    policy = db.get(WelfarePublicationPolicy, 1)
+    keys = ["population", "detail"] + ["question:" + key for key in QUESTIONS]
+    keys += ["rate:" + key for key in ("difficulty", "extra_charge", "went_ashore", "satisfaction")]
+    if policy is None or (policy.policy_version, policy.minimum_respondents) != (SURVEY_PUBLICATION_POLICY_VERSION, threshold()):
+        return {key: set() for key in keys}
+    model = WelfarePublishedResponse
+    ids = {row[0] for row in company_published_rows(db, company_id).with_entities(model.id)}
+    return {key: ids for key in keys}
 
 
 def statistics(rows, suppress=False, publication_ids=None):
@@ -325,31 +475,32 @@ def statistics(rows, suppress=False, publication_ids=None):
     publication_coverage = {
         "coverage_status": "partial_withheld" if suppress else "all_recorded",
         "coverage_note": (
-            "Privacy-protected survey coverage. Figures describe published cohorts only and may exclude restricted responses; they are not totals for all source responses."
+            "Frozen closed port-local month survey cohorts only. Older and open months are withheld. Latest answers use the local experience month then frozen within-month order. Company tenure must cover the full local month; exact-call survey results are withheld. Figures may exclude protected responses and are not source totals."
             if suppress else
             "All recorded survey responses in the authorized source scope. Missing answers are excluded per question."
         ),
     }
     # Canonical publication leaves prevent totals disclosing excluded cells.
-    had_rows = bool(rows)
     if suppress:
         rows = [r for r in rows if r.id in publication_ids["population"]] if publication_ids is not None else eligible_rows(rows)
     # One respondent per question. For repeated calls, use the latest answer.
     ordered = sorted(rows, key=lambda r: (aware(r.updated_at), r.id), reverse=True)
-    people = {r.user_id for r in rows}
-    if suppress and len(people) < threshold():
+    weights = {r.user_id: getattr(r, "weight", 1) for r in rows}
+    people = set(weights)
+    people_count = sum(weights.values())
+    if suppress and people_count < threshold():
         return {
             **publication_coverage,
             "suppressed": True,
-            "status": "insufficient_sample" if had_rows else "no_responses",
-            "respondents": None if had_rows else 0,
+            "status": "insufficient_sample",
+            "respondents": None,
             "field_map": FIELD_MAP,
-            "questions": {key: {"status": "insufficient_sample" if had_rows else "no_responses", "distribution": []} for key in QUESTIONS},
+            "questions": {key: {"status": "insufficient_sample", "distribution": []} for key in QUESTIONS},
             "obstacles": None,
             "extra_charge_requested": None,
             "unable_to_go_ashore": None,
             "barriers": [],
-            "coverage": "Too few respondents to show.",
+            "coverage": "Survey results are withheld under privacy rules.",
         }
 
     def share(key, positive):
@@ -360,16 +511,16 @@ def statistics(rows, suppress=False, publication_ids=None):
                 answers[r.user_id] = value
         # Each question also has its own privacy boundary.
         globally_hidden = suppress and publication_ids is not None and any(r.id not in publication_ids["rate:"+key] for r in rows if (r.answers or {}).get(key) is not None)
-        if suppress and (len(answers) < threshold() or globally_hidden):
+        n = sum(weights[person] for person in answers)
+        if suppress and (n < threshold() or globally_hidden):
             return {
                 "numerator": None,
                 "denominator": None,
                 "percent": None,
                 "suppressed": True,
-                "status": "insufficient_sample" if answers else "no_responses",
+                "status": "insufficient_sample",
             }
-        count = sum(v in positive for v in answers.values())
-        n = len(answers)
+        count = sum(weights[person] for person, value in answers.items() if value in positive)
         if suppress and any(0 < size < threshold() for size in (count, n-count)):
             return {"numerator": None, "denominator": None, "percent": None, "suppressed": True, "status": "insufficient_sample"}
         return {
@@ -382,10 +533,9 @@ def statistics(rows, suppress=False, publication_ids=None):
 
     barriers = []
     for code in sorted(CODES):
-        n = len(
-            {r.user_id for r in rows if code in (r.answers or {}).get("barriers", [])}
-        )
-        if suppress and ((publication_ids is not None and any(r.id not in publication_ids["question:barriers"] for r in rows)) or 0 < n < threshold() or 0 < len(people)-n < threshold()):
+        n = sum(weights[person] for person in
+            {r.user_id for r in rows if code in ((r.answers or {}).get("barriers") or [])})
+        if suppress and ((publication_ids is not None and any(r.id not in publication_ids["question:barriers"] for r in rows)) or 0 < n < threshold() or 0 < people_count-n < threshold()):
             continue
         barriers.append(
             {
@@ -404,19 +554,20 @@ def statistics(rows, suppress=False, publication_ids=None):
             if value is not None and r.user_id not in latest:
                 latest[r.user_id] = value
         counts = {}
-        for value in latest.values():
-            for item in (value if isinstance(value, list) else [value]):
-                counts[str(item)] = counts.get(str(item), 0) + 1
-        hidden = suppress and ((publication_ids is not None and any(r.id not in publication_ids["question:"+key] for r in rows if (r.answers or {}).get(key) is not None)) or len(latest) < threshold() or any(0 < n < threshold() or 0 < len(latest)-n < threshold() for n in counts.values()))
-        questions[key] = {"status": status(len(latest), suppressed=hidden, empty=not latest), "applicable_respondents": None if hidden else len(latest), "distribution": [] if hidden else [{"answer": key, "respondents": n} for key, n in sorted(counts.items())]}
+        latest_n = sum(weights[person] for person in latest)
+        for person, value in latest.items():
+            for item in (set(value) if isinstance(value, list) else [value]):
+                counts[str(item)] = counts.get(str(item), 0) + weights[person]
+        hidden = suppress and ((publication_ids is not None and any(r.id not in publication_ids["question:"+key] for r in rows if (r.answers or {}).get(key) is not None)) or latest_n < threshold() or any(0 < n < threshold() or 0 < latest_n-n < threshold() for n in counts.values()))
+        questions[key] = {"status": status(latest_n, suppressed=hidden, empty=not latest), "applicable_respondents": None if hidden else latest_n, "distribution": [] if hidden else [{"answer": key, "respondents": n} for key, n in sorted(counts.items())]}
     return {
         **publication_coverage,
         "suppressed": False,
-        "status": status(len(people), empty=not people),
+        "status": status(people_count, empty=not people),
         "questions": questions,
         "field_map": FIELD_MAP,
-        "respondents": len(people),
-        "responses": len(rows),
+        "respondents": people_count,
+        "responses": sum(getattr(row, "weight", 1) for row in rows),
         "obstacles": share("difficulty", {"DELAYED", "PREVENTED"}),
         "extra_charge_requested": share("extra_charge", {"REQUESTED_NOT_PAID", "PAID"}),
         "unable_to_go_ashore": share("went_ashore", {"NO"}),
@@ -435,17 +586,18 @@ def company_summary(
     country_code: Optional[str] = None,
     db: Session = Depends(get_db),
     context=Depends(current_company_member),
-):
+ local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     company, _ = context
-    selected_rows(db, start, end, company.id, port_id, vessel_id, country_code)
-    start, end = month_window(start, end)
+    selected_rows(db, start, end, company.id, port_id, vessel_id, country_code, local_start_date=local_start_date, local_end_date=local_end_date)
+    if local_start_date is None:
+        start, end = month_window(start, end)
     rows = list(
         selected_rows(
             db, start, end, company.id, port_id, vessel_id, country_code
-        ).yield_per(500)
+        , local_start_date=local_start_date, local_end_date=local_end_date).yield_per(500)
     )
     result = statistics(rows, True, survey_publication_ids(db, company.id))
-    result.update(start=start, end=end)
+    result.update(start=start, end=end, **_calendar_metadata(db, local_start_date, local_end_date, port_id, country_code))
     return result
 
 
@@ -458,15 +610,15 @@ def admin_summary(
     country_code: Optional[str] = None,
     db: Session = Depends(get_db),
     actor=Depends(get_current_user),
-):
+ local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     require_admin(actor)
     rows = list(
-        selected_rows(db, start, end, None, port_id, vessel_id, country_code).yield_per(
+        selected_rows(db, start, end, None, port_id, vessel_id, country_code, local_start_date=local_start_date, local_end_date=local_end_date).yield_per(
             500
         )
     )
     result = statistics(rows)
-    result.update(start=start, end=end)
+    result.update(start=start, end=end, **_calendar_metadata(db, local_start_date, local_end_date, port_id, country_code))
     return result
 
 
@@ -482,15 +634,17 @@ def admin_feedback(
     country_code: Optional[str] = None,
     db: Session = Depends(get_db),
     actor=Depends(get_current_user),
-):
+ local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     require_admin(actor)
     query = db.query(WelfareFeedback)
     if (start is None) != (end is None):
         raise HTTPException(422, "Supply both period boundaries.")
     if start is not None:
-        selected_rows(db, start, end)
+        selected_rows(db, start, end, local_start_date=local_start_date, local_end_date=local_end_date)
         at = func.coalesce(WelfareFeedback.experience_at, WelfareFeedback.created_at)
-        query = query.filter(at >= start, at < end)
+        from app.services.report_time import port_period_clause
+        query = query.filter(port_period_clause(WelfareFeedback.port_id, at, start, end,
+            _calendar_periods(db, local_start_date, local_end_date, port_id, country_code)))
     if port_id:
         query = query.filter_by(port_id=port_id)
     if vessel_id:
@@ -500,12 +654,13 @@ def admin_feedback(
         term="%"+search.replace("%", "\\%").replace("_", "\\_")+"%"
         from sqlalchemy import cast, String
         query=query.filter(or_(*(cast(WelfareFeedback.answers[key],String).ilike(term, escape="\\") for key in QUESTIONS)))
-    return {
+    return {**_calendar_metadata(db, local_start_date, local_end_date, port_id, country_code),
         "items": [
             {
                 "id": r.id,
                 "call_id": r.vessel_call_id,
                 "port_id": r.port_id,
+                "port_timezone": strict_port_timezone(db, port_id=r.port_id) if r.port_id else None,
                 "vessel_id": r.vessel_id,
                 "created_at": r.created_at,
                 "experience_at": r.experience_at,
@@ -585,13 +740,13 @@ def company_operations(
     call_limit: int = Query(25, ge=1, le=100),
     db: Session = Depends(get_db),
     context=Depends(current_company_member),
-):
+ local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     from app.services.welfare_analytics import operational, review_summary
 
     selected_rows(
         db, start, end, context[0].id, port_id, vessel_id, country_code
-    )  # Validate the shared period.
-    return {
+    , local_start_date=local_start_date, local_end_date=local_end_date)  # Validate the shared period.
+    return {**_calendar_metadata(db, local_start_date, local_end_date, port_id, country_code),
         "operations": operational(
             db,
             start,
@@ -602,7 +757,7 @@ def company_operations(
             country_code,
             call_offset,
             call_limit,
-        ),
+         per_port_periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code)),
         "reviews": review_summary(
             db,
             start,
@@ -613,7 +768,7 @@ def company_operations(
             country_code,
             review_type,
             provider_id,
-        ),
+         per_port_periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code)),
     }
 
 
@@ -630,12 +785,12 @@ def admin_operations(
     call_limit: int = Query(25, ge=1, le=100),
     db: Session = Depends(get_db),
     actor=Depends(get_current_user),
-):
+ local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     from app.services.welfare_analytics import operational, review_summary
 
     require_admin(actor)
-    selected_rows(db, start, end, None, port_id, vessel_id, country_code)
-    return {
+    selected_rows(db, start, end, None, port_id, vessel_id, country_code, local_start_date=local_start_date, local_end_date=local_end_date)
+    return {**_calendar_metadata(db, local_start_date, local_end_date, port_id, country_code),
         "operations": operational(
             db,
             start,
@@ -646,7 +801,7 @@ def admin_operations(
             country_code,
             call_offset,
             call_limit,
-        ),
+         per_port_periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code)),
         "reviews": review_summary(
             db,
             start,
@@ -657,7 +812,7 @@ def admin_operations(
             country_code,
             review_type,
             provider_id,
-        ),
+         per_port_periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code)),
     }
 
 
@@ -688,6 +843,7 @@ def scope_options(db, company_id=None):
             {
                 "id": p.id,
                 "name": p.name,
+                "timezone": strict_port_timezone(db, port_id=p.id),
                 "country_code": (
                     db.get(PortGeography, p.id).country_code
                     if db.get(PortGeography, p.id)
@@ -841,27 +997,26 @@ def update_geography(
 
 def comparisons(
     db, start, end, company_id, port_id, vessel_id, country_code, offset, limit
-):
+, local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     from app.api.v1.routes_company_intelligence import calls_query
     from app.services.welfare_analytics import operational, review_summary, operational_query
     from app.db.models.cab_booking import CabBooking
     from sqlalchemy import or_
 
-    selected_rows(db, start, end, company_id, port_id, vessel_id, country_code)
-    if company_id:
+    selected_rows(db, start, end, company_id, port_id, vessel_id, country_code, local_start_date=local_start_date, local_end_date=local_end_date)
+    if company_id and local_start_date is None:
         start, end = month_window(start, end)
     calls = calls_query(db, company_id) if company_id else db.query(VesselCall)
-    calls = calls.filter(
-        VesselCall.started_at < end,
-        or_(VesselCall.ended_at.is_(None), VesselCall.ended_at > start),
-    )
+    from app.services.report_time import port_period_clause
+    calls = calls.filter(port_period_clause(VesselCall.port_id, VesselCall.started_at, start, end,
+        _calendar_periods(db, local_start_date, local_end_date, port_id, country_code), VesselCall.ended_at))
     if port_id:
         calls = calls.filter(VesselCall.port_id == port_id)
     if vessel_id:
         calls = calls.filter(VesselCall.vessel_id == vessel_id)
     calls = filter_country(calls, VesselCall.port_id, country_code)
     ports = db.query(Port).filter(Port.id.in_(calls.with_entities(VesselCall.port_id)))
-    activity = operational_query(db,start,end,company_id,port_id,vessel_id,country_code).with_entities(VesselCall.port_id.label("port_id"),func.sum(CabBooking.num_passengers).label("activity")).group_by(VesselCall.port_id).subquery()
+    activity = operational_query(db,start,end,company_id,port_id,vessel_id,country_code, per_port_periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code)).with_entities(VesselCall.port_id.label("port_id"),func.sum(CabBooking.num_passengers).label("activity")).group_by(VesselCall.port_id).subquery()
     ports = ports.outerjoin(activity,activity.c.port_id==Port.id)
     rows = []
     for port in ports.order_by(func.coalesce(activity.c.activity,0).desc(),Port.name, Port.id).offset(offset).limit(limit):
@@ -869,24 +1024,25 @@ def comparisons(
             {
                 "port_id": port.id,
                 "port_name": port.name,
+                "port_timezone": strict_port_timezone(db, port_id=port.id),
                 "operations": operational(
                     db, start, end, company_id, port.id, vessel_id, country_code
-                ),
+                , per_port_periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code)),
                 "survey": statistics(
                     list(
                         selected_rows(
                             db, start, end, company_id, port.id, vessel_id, country_code
-                        ).yield_per(500)
+                        , local_start_date=local_start_date, local_end_date=local_end_date).yield_per(500)
                     ),
                     bool(company_id),
                     survey_publication_ids(db, company_id) if company_id else None,
                 ),
                 "reviews": review_summary(
                     db, start, end, company_id, port.id, vessel_id, country_code
-                ),
+                , per_port_periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code)),
             }
         )
-    return {"items": rows, "total": ports.count(), "offset": offset, "limit": limit}
+    return {**_calendar_metadata(db, local_start_date, local_end_date, port_id, country_code), "items": rows, "total": ports.count(), "offset": offset, "limit": limit}
 
 
 @company_router.get("/comparisons")
@@ -900,10 +1056,10 @@ def company_comparisons(
     limit: int = Query(25, ge=1, le=50),
     db: Session = Depends(get_db),
     context=Depends(current_company_member),
-):
+ local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     return comparisons(
         db, start, end, context[0].id, port_id, vessel_id, country_code, offset, limit
-    )
+    , local_start_date=local_start_date, local_end_date=local_end_date)
 
 
 @admin_router.get("/comparisons")
@@ -917,20 +1073,40 @@ def admin_comparisons(
     limit: int = Query(25, ge=1, le=50),
     db: Session = Depends(get_db),
     actor=Depends(get_current_user),
-):
+ local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     require_admin(actor)
     return comparisons(
         db, start, end, None, port_id, vessel_id, country_code, offset, limit
-    )
+    , local_start_date=local_start_date, local_end_date=local_end_date)
 
 
-def monthly_trends(db, start, end, company_id, port_id, vessel_id, country_code):
+def monthly_trends(db, start, end, company_id, port_id, vessel_id, country_code, local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     from app.services.welfare_analytics import operational
 
-    selected_rows(db, start, end, company_id, port_id, vessel_id, country_code)
+    selected_rows(db, start, end, company_id, port_id, vessel_id, country_code, local_start_date=local_start_date, local_end_date=local_end_date)
+    if local_start_date is not None or local_end_date is not None:
+        from app.services.report_time import month_windows
+        periods = _calendar_periods(db, local_start_date, local_end_date, port_id, country_code)
+        first, last = date.fromisoformat(str(local_start_date)), date.fromisoformat(str(local_end_date))
+        if (last-first).days > 366:
+            raise HTTPException(422, "Narrow monthly trends to one year.")
+        metadata = _calendar_metadata(db, first, last, port_id, country_code)
+        items = []
+        for label, following, windows in month_windows(metadata, start, end, periods):
+            left, right = max(first, label), min(last, following)
+            operations = operational(db, start, end, company_id, port_id, vessel_id, country_code, per_port_periods=windows)
+            survey_rows = selected_rows(db, start, end, company_id, port_id, vessel_id, country_code,
+                local_start_date=left, local_end_date=right).all()
+            survey = statistics(survey_rows, bool(company_id), survey_publication_ids(db, company_id) if company_id else None)
+            items.append({"start": str(label), "end": str(following), "month": label.strftime("%Y-%m"),
+                "participation_seats": operations["crew_participation"], "distinct_crew": operations.get("distinct_crew"),
+                "completed_journeys": operations.get("completed_journeys"), "calls_with_shore_leave": operations["calls_with_shore_leave"],
+                "recorded_calls": operations["recorded_calls"], "average_time_ashore_minutes": operations["average_time_ashore_minutes"],
+                "survey": survey, **_calendar_metadata(db, left, right, port_id, country_code)})
+        return {"items": items, **metadata, "coverage": "Calendar-month slices at each port. Seats and completed journeys are additive; distinct people, calls and respondents must not be summed."}
     if (end - start).days > 366:
         raise HTTPException(422, "Narrow monthly trends to one year.")
-    if company_id:
+    if company_id and local_start_date is None:
         start, end = month_window(start, end)
     cursor = start
     rows = []
@@ -944,12 +1120,12 @@ def monthly_trends(db, start, end, company_id, port_id, vessel_id, country_code)
         stop = min(boundary, end)
         operations = operational(
             db, cursor, stop, company_id, port_id, vessel_id, country_code
-        )
+        , per_port_periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code))
         survey = statistics(
             list(
                 selected_rows(
                     db, cursor, stop, company_id, port_id, vessel_id, country_code
-                ).yield_per(500)
+                , local_start_date=local_start_date, local_end_date=local_end_date).yield_per(500)
             ),
             bool(company_id),
             survey_publication_ids(db, company_id) if company_id else None,
@@ -985,10 +1161,10 @@ def company_trends(
     country_code: Optional[str] = None,
     db: Session = Depends(get_db),
     context=Depends(current_company_member),
-):
+ local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     return monthly_trends(
         db, start, end, context[0].id, port_id, vessel_id, country_code
-    )
+    , local_start_date=local_start_date, local_end_date=local_end_date)
 
 
 @admin_router.get("/trends")
@@ -1000,18 +1176,18 @@ def admin_trends(
     country_code: Optional[str] = None,
     db: Session = Depends(get_db),
     actor=Depends(get_current_user),
-):
+ local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     require_admin(actor)
-    return monthly_trends(db, start, end, None, port_id, vessel_id, country_code)
+    return monthly_trends(db, start, end, None, port_id, vessel_id, country_code, local_start_date=local_start_date, local_end_date=local_end_date)
 
 
-def provider_options(db, start, end, company_id, port_id, vessel_id, country_code):
+def provider_options(db, start, end, company_id, port_id, vessel_id, country_code, local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     from app.services.welfare_analytics import reviews_query
     from app.db.models.cab_booking import CabBooking
     from app.db.models.aggregator_profile import AggregatorProfile
 
-    selected_rows(db, start, end, company_id, port_id, vessel_id, country_code)
-    query = reviews_query(db, start, end, company_id, port_id, vessel_id, country_code)
+    selected_rows(db, start, end, company_id, port_id, vessel_id, country_code, local_start_date=local_start_date, local_end_date=local_end_date)
+    query = reviews_query(db, start, end, company_id, port_id, vessel_id, country_code, per_port_periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code))
     identities = query.with_entities(
         func.coalesce(CabBooking.provider_id, CabBooking.aggregator_id)
     ).distinct()
@@ -1035,10 +1211,10 @@ def company_review_providers(
     country_code: Optional[str] = None,
     db: Session = Depends(get_db),
     context=Depends(current_company_member),
-):
+ local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     return provider_options(
         db, start, end, context[0].id, port_id, vessel_id, country_code
-    )
+    , local_start_date=local_start_date, local_end_date=local_end_date)
 
 
 @admin_router.get("/review-providers")
@@ -1050,18 +1226,18 @@ def admin_review_providers(
     country_code: Optional[str] = None,
     db: Session = Depends(get_db),
     actor=Depends(get_current_user),
-):
+ local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     require_admin(actor)
-    return provider_options(db, start, end, None, port_id, vessel_id, country_code)
+    return provider_options(db, start, end, None, port_id, vessel_id, country_code, local_start_date=local_start_date, local_end_date=local_end_date)
 
 
 @company_router.get("/vessels")
-def company_vessel_comparison(start: datetime, end: datetime, port_id: Optional[int] = None, vessel_id: Optional[int] = None, country_code: Optional[str] = None, search: str = Query("", max_length=120), offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100), db: Session = Depends(get_db), context=Depends(current_company_member)):
+def company_vessel_comparison(start: datetime, end: datetime, port_id: Optional[int] = None, vessel_id: Optional[int] = None, country_code: Optional[str] = None, search: str = Query("", max_length=120), offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100), db: Session = Depends(get_db), context=Depends(current_company_member), local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     from app.api.v1.routes_company_intelligence import calls_query
     from app.db.models.vessel import Vessel
     from app.services.welfare_analytics import operational, operational_query
     from app.db.models.cab_booking import CabBooking
-    selected_rows(db,start,end,context[0].id,port_id,vessel_id,country_code)
+    selected_rows(db,start,end,context[0].id,port_id,vessel_id,country_code, local_start_date=local_start_date, local_end_date=local_end_date)
     calls=calls_query(db,context[0].id).filter(VesselCall.started_at < end,or_(VesselCall.ended_at.is_(None),VesselCall.ended_at > start))
     if port_id: calls=calls.filter(VesselCall.port_id==port_id)
     if vessel_id: calls=calls.filter(VesselCall.vessel_id==vessel_id)
@@ -1070,15 +1246,18 @@ def company_vessel_comparison(start: datetime, end: datetime, port_id: Optional[
     if search:
         term="%"+search.replace("%","\\%").replace("_","\\_")+"%"
         query=query.filter(or_(Vessel.name.ilike(term,escape="\\"),Vessel.imo_number.ilike(term,escape="\\")))
-    activity=operational_query(db,start,end,context[0].id,port_id,vessel_id,country_code).with_entities(CabBooking.vessel_id.label("vessel_id"),func.sum(CabBooking.num_passengers).label("activity")).group_by(CabBooking.vessel_id).subquery()
+    activity=operational_query(db,start,end,context[0].id,port_id,vessel_id,country_code, per_port_periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code)).with_entities(CabBooking.vessel_id.label("vessel_id"),func.sum(CabBooking.num_passengers).label("activity")).group_by(CabBooking.vessel_id).subquery()
     query=query.outerjoin(activity,activity.c.vessel_id==Vessel.id)
-    return {"items":[{"vessel_id":v.id,"vessel_name":v.name,"imo_number":v.imo_number,"operations":operational(db,start,end,context[0].id,port_id,v.id,country_code),"survey":statistics(list(selected_rows(db,start,end,context[0].id,port_id,v.id,country_code).yield_per(500)),True,survey_publication_ids(db,context[0].id))} for v in query.order_by(func.coalesce(activity.c.activity,0).desc(),Vessel.name,Vessel.id).offset(offset).limit(limit)],"total":query.count(),"offset":offset,"limit":limit}
+    # F13-05: one company-wide publication snapshot and period set per request, not per row.
+    publication=survey_publication_ids(db,context[0].id)
+    periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code)
+    return {**_calendar_metadata(db, local_start_date, local_end_date, port_id, country_code), "items":[{"vessel_id":v.id,"vessel_name":v.name,"imo_number":v.imo_number,"operations":operational(db,start,end,context[0].id,port_id,v.id,country_code, per_port_periods=periods),"survey":statistics(list(selected_rows(db,start,end,context[0].id,port_id,v.id,country_code, local_start_date=local_start_date, local_end_date=local_end_date).yield_per(500)),True,publication)} for v in query.order_by(func.coalesce(activity.c.activity,0).desc(),Vessel.name,Vessel.id).offset(offset).limit(limit)],"total":query.count(),"offset":offset,"limit":limit}
 
 
 @company_router.get("/feedback")
-def company_feedback(start: datetime, end: datetime, port_id: Optional[int] = None, vessel_id: Optional[int] = None, country_code: Optional[str] = None, offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100), search: str = Query("", max_length=120), db: Session = Depends(get_db), context=Depends(current_company_member)):
+def company_feedback(start: datetime, end: datetime, port_id: Optional[int] = None, vessel_id: Optional[int] = None, country_code: Optional[str] = None, offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100), search: str = Query("", max_length=120), db: Session = Depends(get_db), context=Depends(current_company_member), local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     from collections import defaultdict
-    source = selected_rows(db, start, end, context[0].id, port_id, vessel_id, country_code).all()
+    source = selected_rows(db, start, end, context[0].id, port_id, vessel_id, country_code, local_start_date=local_start_date, local_end_date=local_end_date).all()
     ids = survey_publication_ids(db, context[0].id)
     safe = [r for r in source if r.id in ids["detail"]]
     groups = defaultdict(list)
@@ -1088,19 +1267,20 @@ def company_feedback(start: datetime, end: datetime, port_id: Optional[int] = No
     items = []
     for (month, port, vessel, _), rows in sorted(groups.items(), key=lambda item: str(item[0])):
         call = db.get(VesselCall, rows[0].vessel_call_id)
-        record = {"month": month, "port_name": db.get(Port, port).name if port and db.get(Port, port) else "Not recorded", "vessel_name": call.vessel_name if call else "Not recorded", "respondents": len({r.user_id for r in rows}), "answers": safe_answers(rows[0]), "message": screened_text(rows[0].message), "text_status": "available" if screened_text(rows[0].message) else "withheld"}
+        record = {"month": month, "port_name": db.get(Port, port).name if port and db.get(Port, port) else "Not recorded", "vessel_name": call.vessel_name if call else (db.get(Vessel, vessel).name if vessel and db.get(Vessel, vessel) else "Not recorded"), "port_timezone": getattr(rows[0], "port_timezone", None), "respondents": sum({r.user_id: getattr(r, "weight", 1) for r in rows}.values()), "answers": safe_answers(rows[0]), "message": screened_text(rows[0].message), "text_status": "available" if screened_text(rows[0].message) else "withheld"}
         if not search or search.casefold() in str(record).casefold():
             items.append(record)
-    return {"items": items[offset:offset+limit], "total": len(items), "offset": offset, "limit": limit, "status": "available" if items else "insufficient_sample" if source else "no_responses", "field_map": FIELD_MAP, "coverage": "Grouped screened responses, not individual records. Each entire month/port/vessel publication cell and answer signature requires the minimum distinct respondents. Reported allegations are unverified; identifying and unreviewed text is withheld."}
+    return {**_calendar_metadata(db, local_start_date, local_end_date, port_id, country_code), "items": items[offset:offset+limit], "total": len(items), "offset": offset, "limit": limit, "status": "available" if items else "insufficient_sample", "field_map": FIELD_MAP, "coverage": "Grouped screened responses, not individual records. Each entire month/port/vessel publication cell and answer signature requires the minimum distinct respondents. Reported allegations are unverified; identifying and unreviewed text is withheld."}
 
 
 @company_router.get("/reviews")
-def company_reviews(start: datetime, end: datetime, port_id: Optional[int] = None, vessel_id: Optional[int] = None, country_code: Optional[str] = None, review_type: Optional[Literal["driver", "facility_stop"]] = None, provider_id: Optional[int] = Query(None, ge=1), offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100), search: str = Query("", max_length=120), db: Session = Depends(get_db), context=Depends(current_company_member)):
-    from app.services.welfare_analytics import reviews_query, company_review_publication, review_variant
+def company_reviews(start: datetime, end: datetime, port_id: Optional[int] = None, vessel_id: Optional[int] = None, country_code: Optional[str] = None, review_type: Optional[Literal["driver", "facility_stop"]] = None, provider_id: Optional[int] = Query(None, ge=1), offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100), search: str = Query("", max_length=120), db: Session = Depends(get_db), context=Depends(current_company_member), local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
+    from app.services.welfare_analytics import reviews_query, company_review_publication, review_variant, review_cell
     from collections import defaultdict
-    selected_rows(db, start, end, context[0].id)
-    start, end = month_window(start, end)
-    source = reviews_query(db, start, end, context[0].id, port_id, vessel_id, country_code).all()
+    selected_rows(db, start, end, context[0].id, local_start_date=local_start_date, local_end_date=local_end_date)
+    if local_start_date is None:
+        start, end = month_window(start, end)
+    source = reviews_query(db, start, end, context[0].id, port_id, vessel_id, country_code, per_port_periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code)).all()
     safe = company_review_publication(db, source, context[0].id)
     groups = defaultdict(list)
     for row in safe:
@@ -1110,14 +1290,14 @@ def company_reviews(start: datetime, end: datetime, port_id: Optional[int] = Non
         provider = booking.provider_id or booking.aggregator_id
         if provider_id is not None and provider != provider_id:
             continue
-        groups[(row.created_at.strftime("%Y-%m"), booking.vessel_call_id and db.get(VesselCall, booking.vessel_call_id).port_id, booking.vessel_id, review_variant(row))].append(row)
+        groups[(*review_cell(row), review_variant(row))].append(row)
     items = []
     for (month, port, vessel, _), rows in sorted(groups.items(), key=lambda item: str(item[0])):
         row = rows[0]; booking = row.booking; call = db.get(VesselCall, booking.vessel_call_id)
-        record = {"month": month, "port_name": db.get(Port, port).name if port and db.get(Port, port) else "Not recorded", "vessel_name": call.vessel_name if call else "Not recorded", "provider": booking.provider.company_name if booking.provider else booking.aggregator.company_name if booking.aggregator else "Not recorded", "type": row.review_type, "facility": screened_facility(row.facility_name) if row.review_type == "facility_stop" else None, "rating": row.rating, "review": screened_text(row.review_text), "text_status": "available" if screened_text(row.review_text) else "withheld", "respondents": len({r.crew_id for r in rows})}
+        record = {"month": month, "port_name": db.get(Port, port).name if port and db.get(Port, port) else "Not recorded", "vessel_name": call.vessel_name if call else (db.get(Vessel, vessel).name if vessel and db.get(Vessel, vessel) else "Not recorded"), "port_timezone": strict_port_timezone(db, port_id=port) if port else None, "provider": booking.provider.company_name if booking.provider else booking.aggregator.company_name if booking.aggregator else "Not recorded", "type": row.review_type, "facility": screened_facility(row.facility_name) if row.review_type == "facility_stop" else None, "rating": row.rating, "review": screened_text(row.review_text), "text_status": "available" if screened_text(row.review_text) else "withheld", "respondents": len({r.crew_id for r in rows})}
         if not search or search.casefold() in str(record).casefold():
             items.append(record)
-    return {"items": items[offset:offset+limit], "total": len(items), "offset": offset, "limit": limit, "status": "available" if items else "insufficient_sample" if source else "no_responses", "coverage": "Grouped screened service reviews. Drivers' personal names, precise dates, identifiers and unreviewed prose remain restricted. Ratings measure service, not overall shore-leave satisfaction."}
+    return {**_calendar_metadata(db, local_start_date, local_end_date, port_id, country_code), "items": items[offset:offset+limit], "total": len(items), "offset": offset, "limit": limit, "status": "available" if items else "insufficient_sample" if source else "no_responses", "coverage": "Grouped screened service reviews. Drivers' personal names, precise dates, identifiers and unreviewed prose remain restricted. Ratings measure service, not overall shore-leave satisfaction."}
 
 
 class InvestigationIn(BaseModel):
@@ -1152,30 +1332,30 @@ def investigate(kind: Literal["feedback", "review", "legacy"], record_id: int, b
 
 
 @admin_router.get("/vessels")
-def admin_vessels(start: datetime, end: datetime, port_id: Optional[int] = None, vessel_id: Optional[int] = None, country_code: Optional[str] = None, search: str = Query("", max_length=120), offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100), db: Session = Depends(get_db), actor=Depends(get_current_user)):
+def admin_vessels(start: datetime, end: datetime, port_id: Optional[int] = None, vessel_id: Optional[int] = None, country_code: Optional[str] = None, search: str = Query("", max_length=120), offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100), db: Session = Depends(get_db), actor=Depends(get_current_user), local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     from app.db.models.vessel import Vessel
     from app.services.welfare_analytics import operational
     require_admin(actor)
-    selected_rows(db, start, end)
+    selected_rows(db, start, end, local_start_date=local_start_date, local_end_date=local_end_date)
     query = db.query(Vessel)
     if vessel_id:
         query = query.filter(Vessel.id == vessel_id)
     if search:
         query = query.filter(Vessel.name.ilike("%"+search.replace("%", "\\%").replace("_", "\\_")+"%", escape="\\"))
-    return {"items": [{"vessel_id": v.id, "vessel_name": v.name, "imo_number": v.imo_number, "operations": operational(db, start, end, None, port_id, v.id, country_code), "survey": statistics(selected_rows(db, start, end, None, port_id, v.id, country_code).all())} for v in query.order_by(Vessel.name, Vessel.id).offset(offset).limit(limit)], "total": query.count(), "offset": offset, "limit": limit}
+    return {**_calendar_metadata(db, local_start_date, local_end_date, port_id, country_code), "items": [{"vessel_id": v.id, "vessel_name": v.name, "imo_number": v.imo_number, "operations": operational(db, start, end, None, port_id, v.id, country_code, per_port_periods=_calendar_periods(db, local_start_date, local_end_date, port_id, country_code)), "survey": statistics(selected_rows(db, start, end, None, port_id, v.id, country_code, local_start_date=local_start_date, local_end_date=local_end_date).all())} for v in query.order_by(Vessel.name, Vessel.id).offset(offset).limit(limit)], "total": query.count(), "offset": offset, "limit": limit}
 
 
 @company_router.get("/monthly-ports")
-def company_monthly_ports(start: datetime, end: datetime, port_id: Optional[int] = None, vessel_id: Optional[int] = None, country_code: Optional[str] = None, offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=50), db: Session = Depends(get_db), context=Depends(current_company_member)):
-    return monthly_ports(db, start, end, context[0].id, port_id, vessel_id, country_code, offset, limit)
+def company_monthly_ports(start: datetime, end: datetime, port_id: Optional[int] = None, vessel_id: Optional[int] = None, country_code: Optional[str] = None, offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=50), db: Session = Depends(get_db), context=Depends(current_company_member), local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
+    return monthly_ports(db, start, end, context[0].id, port_id, vessel_id, country_code, offset, limit, local_start_date=local_start_date, local_end_date=local_end_date)
 
 
 @admin_router.get("/monthly-ports")
-def admin_monthly_ports(start: datetime, end: datetime, port_id: Optional[int] = None, vessel_id: Optional[int] = None, country_code: Optional[str] = None, offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=50), db: Session = Depends(get_db), actor=Depends(get_current_user)):
+def admin_monthly_ports(start: datetime, end: datetime, port_id: Optional[int] = None, vessel_id: Optional[int] = None, country_code: Optional[str] = None, offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=50), db: Session = Depends(get_db), actor=Depends(get_current_user), local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
     require_admin(actor)
-    return monthly_ports(db, start, end, None, port_id, vessel_id, country_code, offset, limit)
+    return monthly_ports(db, start, end, None, port_id, vessel_id, country_code, offset, limit, local_start_date=local_start_date, local_end_date=local_end_date)
 
 
-def monthly_ports(db, start, end, company_id, port_id, vessel_id, country_code, offset, limit):
-    page = comparisons(db, start, end, company_id, port_id, vessel_id, country_code, offset, limit)
-    return {**page, "items": [{**row, "months": monthly_trends(db, start, end, company_id, row["port_id"], vessel_id, country_code)["items"]} for row in page["items"]], "coverage": "Monthly seats and completed journeys sum to period totals. Distinct participants, calls, survey respondents and satisfaction denominators are recalculated for the period; never sum distinct monthly counts."}
+def monthly_ports(db, start, end, company_id, port_id, vessel_id, country_code, offset, limit, local_start_date: Optional[date] = None, local_end_date: Optional[date] = None):
+    page = comparisons(db, start, end, company_id, port_id, vessel_id, country_code, offset, limit, local_start_date=local_start_date, local_end_date=local_end_date)
+    return {**_calendar_metadata(db, local_start_date, local_end_date, port_id, country_code), **page, "items": [{**row, "months": monthly_trends(db, start, end, company_id, row["port_id"], vessel_id, country_code, local_start_date=local_start_date, local_end_date=local_end_date)["items"]} for row in page["items"]], "coverage": "Monthly seats and completed journeys sum to period totals. Distinct participants, calls, survey respondents and satisfaction denominators are recalculated for the period; never sum distinct monthly counts."}

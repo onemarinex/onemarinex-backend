@@ -63,7 +63,7 @@ class CompanyPDF(unittest.TestCase):
         self.assertGreater(len(pages), 20)
         for page in pages:
             text = page.extract_text()
-            self.assertIn("Call date (UTC)", text)
+            self.assertIn("Call date (port local)", text)
             self.assertIn("MV Aster", text)
         self.assertIn("MV Aster 0500", pages[-1].extract_text())
 
@@ -163,8 +163,8 @@ class CompanyPDF(unittest.TestCase):
         from app.services.company_pdf_components import period, number
         from app.services.company_pdf import section_charts, survey_share
         data = payload("WELFARE")
-        data["period"]["end"] = "2026-10-31T00:00:00Z"
-        self.assertEqual(period(data), "01 Oct 2026 - 30 Oct 2026")
+        data["period"]["end"] = "2026-10-31T00:00:00+05:30"
+        self.assertEqual(period(data), "01 Oct 2026 - 30 Oct 2026 (Asia/Kolkata)")
         self.assertEqual(number(8, "calls"), "8 calls")
         self.assertEqual(number(0, "%"), "0%")
         data["survey"] = {"suppressed": True, "status": "no_responses", "respondents": 0}
@@ -175,7 +175,7 @@ class CompanyPDF(unittest.TestCase):
         self.assertIn("No obstacle survey responses", text)
         self.assertIn("30 Oct 2026", text)
         self.assertNotIn("Too few eligible respondents", text)
-        self.assertIn("inclusive dates, UTC", text)
+        self.assertIn("inclusive port-local dates", text)
 
     def test_round4_full_company_name_is_primary_on_right_and_not_a_logo_caption(self):
         data = payload()

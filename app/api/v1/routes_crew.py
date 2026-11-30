@@ -16,10 +16,10 @@ import urllib.request
 from app.db.session import get_db
 from app.db.models.user import User
 from app.db.models.crew_profile import CrewProfile
-from app.db.models.shore_pass import ShorePass
+from app.db.models.shore_pass import LEGACY_APP_VERIFICATION_LABEL, ShorePass
 from app.db.models.cab_booking import CabBooking
 from app.db.models.cab_pricing import CabPricing
-from app.db.models.driver import Driver
+from app.db.models.driver import Driver, driver_on_duty
 from app.db.models.incident import Incident, IncidentStatus, IncidentType
 from app.db.models.notification import Notification
 from app.db.models.crew_sos import CrewSos, CrewSosTimelineEvent
@@ -39,7 +39,6 @@ from app.db.models.pricing_controls import (
     PricingVehicleVisibility,
 )
 from app.api.v1.routes_auth import get_current_user
-from app.services.crew_service import generate_hpid, ensure_stable_hpid
 from app.services.crew_reference import normalize_nationality, normalize_rank
 from app.services.assignment_source import is_agent_attested
 from app.services.booking_service import (
@@ -55,7 +54,7 @@ from app.services.port_time import (
     port_closing_buffer_reason,
     port_closed_reason as _port_closed_reason,
 )
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import AwareDatetime, BaseModel, EmailStr, Field
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -316,7 +315,11 @@ class CrewProfileOut(BaseModel):
     date_of_birth: Optional[date]
     current_port: Optional[str]
     vessel: Optional[str]
+    # F05-07: the selected own assignment's public_ref, never the profile's
+    # legacy alias; null before any assignment (the UI shows "HPID Pending").
     hpid: Optional[str]
+    # F05-09: PENDING/FAILED means post-signup linkage still needs a retry.
+    linkage_status: Optional[str] = None
     sos_email: Optional[str] = None
     data_sharing: bool
     share_visits: bool
@@ -384,6 +387,13 @@ class ShorePassOut(BaseModel):
     can_approve: bool = False
     can_reject: bool = False
     can_renew: bool = False
+    # F06-09: this is the HeyPorts app eligibility card. It is not government
+    # shore-leave clearance, and out_time/in_time are never written by app
+    # verification, so the card itself is never evidence of movement.
+    card_type: str = "app_eligibility"
+    movement_evidence: bool = False
+    # Label for any out_time/in_time present: legacy app verification only.
+    out_in_time_label: str = LEGACY_APP_VERIFICATION_LABEL
 
     class Config:
         from_attributes = True
@@ -399,9 +409,9 @@ class CabBookingCreateIn(BaseModel):
     vehicle_name: str
     estimated_price: float
     distance_km: float
-    num_passengers: int = 1
+    num_passengers: int = Field(default=1, ge=1)
     port: Optional[str] = None
-    crew_member_ids: Optional[List[str]] = None
+    crew_member_ids: Optional[List[str]] = Field(default=None, max_length=0)
     scheduled_time: Optional[datetime] = None
     planned_return: Optional[str] = None
     ride_type: str  # flexible_ride | guaranteed_coordinated_ride
@@ -487,12 +497,13 @@ class CabBookingDetailsOut(BaseModel):
     booking_id: str
     vehicle_name: str
     estimated_price: float
+    final_fare: Optional[float] = None
     drop_address: str
     num_passengers: int
     driver_name: Optional[str]
     driver_phone: Optional[str]
     assigned_driver_id: Optional[int] = None
-    otp: str
+    otp: Optional[str] = None
     agent_number: Optional[str] = None
     helpline_number: Optional[str] = None
     status: str
@@ -525,12 +536,14 @@ class CabBookingOut(BaseModel):
     vehicle_type: str
     vehicle_name: str
     estimated_price: float
+    final_fare: Optional[float] = None
     num_passengers: int
     status: str
     scheduled_time: Optional[datetime]
     trip_started_at: Optional[datetime] = None
     created_at: datetime
     is_owner: bool = True
+    port_timezone: Optional[str] = None  # TZ-01: the booking port's own zone (additive)
 
     class Config:
         from_attributes = True
@@ -568,6 +581,7 @@ class CabVehiclePricing(BaseModel):
     included_km: Optional[float]
     price_per_extra_km: Optional[float]
     price_per_extra_minute: Optional[float]
+    price_per_extra_hour: Optional[float] = None
     price_per_extra_stop: Optional[float]
     # commercial
     platform_commission_pct: Optional[float]
@@ -575,6 +589,10 @@ class CabVehiclePricing(BaseModel):
     adjustments: List[dict]
     # ride type to pass to /cab/book
     ride_type: str
+    # Rule identity and package duration, frozen into the booking quote (F07-01).
+    pricing_rule_id: Optional[int] = None
+    pricing_rule_version: Optional[int] = None
+    included_minutes: Optional[int] = None
 
 
 class CabOptionsResponse(BaseModel):
@@ -742,20 +760,21 @@ def sync_crew_manifest_helper(profile: CrewProfile, db: Session):
     from app.db.models.vessel_crew import VesselCrew
     from app.db.models.vessel import Vessel
     
-    stable_hpid = ensure_stable_hpid(db, profile)
-    # An HPID uniquely issued to this signed-in profile is safe. Passport-only
-    # matches are accepted only when their name and nationality also agree;
-    # production contains reused passport values, so an OR query over passport
-    # alone would let one account claim several different people.
+    # F05-07: no HPID is issued here. A legacy alias the profile already holds
+    # is kept on the manifest row so old links still resolve; none is minted.
+    legacy_alias = profile.hpid
+    # G06 / HP-05 (D07-R01): a manifest row is this person only when its
+    # normalised passport AND nationality resolve to exactly this profile.
+    # Not the legacy HPID, not the passport alone, not a row with a missing or
+    # unresolvable nationality, and not when two profiles share the pair --
+    # each of those stays unmapped for review. The name is not compared: a
+    # spelling difference is not proof of a different person.
     from app.services.crew_identity import (
         normalize_passport_number,
         normalized_passport_expression,
-        normalized_person_name,
     )
+    from app.services.historical_context import crew_profile_for_manifest
 
-    hpid_manifests = db.query(VesselCrew).filter(
-        func.upper(func.trim(VesselCrew.hp_id)) == stable_hpid.upper()
-    ).all()
     passport = normalize_passport_number(profile.passport_number)
     passport_manifests = (
         db.query(VesselCrew)
@@ -764,19 +783,11 @@ def sync_crew_manifest_helper(profile: CrewProfile, db: Session):
         if passport
         else []
     )
-    profile_name = normalized_person_name(profile.full_name)
-    profile_nationality = normalize_nationality(profile.nationality, strict=False)
-    manifests_by_id = {row.id: row for row in hpid_manifests}
-    for row in passport_manifests:
-        row_nationality = normalize_nationality(row.nationality, strict=False)
-        # Matched on the passport alone. Requiring the name to match too is
-        # what kept crew off their own vessel: the agent had them on the list,
-        # the passport agreed, and a different spelling of the same person left
-        # the row unmapped, so no assignment was created and no shore pass card
-        # ever appeared.
-        if not row_nationality or row_nationality == profile_nationality:
-            manifests_by_id[row.id] = row
-    manifests = list(manifests_by_id.values())
+    manifests = [
+        row
+        for row in passport_manifests
+        if getattr(crew_profile_for_manifest(db, row), "id", None) == profile.id
+    ]
 
     for v_crew in manifests:
         v_crew.status = "Mapped"
@@ -785,10 +796,22 @@ def sync_crew_manifest_helper(profile: CrewProfile, db: Session):
             vessel_port = None
             if vessel.agent and vessel.agent.agent_profile:
                 vessel_port = vessel.agent.agent_profile.assigned_port
-            v_crew.hp_id = stable_hpid
+            if legacy_alias:
+                v_crew.hp_id = legacy_alias
             from app.services.historical_context import assignment_for_manifest
 
-            assignment = assignment_for_manifest(db, vessel, v_crew, profile=profile)
+            try:
+                with db.begin_nested():
+                    assignment = assignment_for_manifest(
+                        db, vessel, v_crew, profile=profile
+                    )
+            except IntegrityError:
+                # The call already holds this passport for someone whose
+                # identity disagrees; leave it for review, map the other rows.
+                logger.warning(
+                    "Skipped conflicting call assignment for manifest row %s", v_crew.id
+                )
+                assignment = None
             if assignment and assignment.crew_profile_id is None:
                 profile_collision = db.query(CrewAssignment.id).filter(
                     CrewAssignment.vessel_call_id == assignment.vessel_call_id,
@@ -849,6 +872,61 @@ def sync_crew_manifest_helper(profile: CrewProfile, db: Session):
         logger.exception("Unable to materialise manifest assignments for crew %s", profile.id)
         raise
 
+def run_signup_linkage(db: Session, profile: CrewProfile) -> Optional[str]:
+    """F05-09: link exact manifest rows and propose history, recording the outcome.
+
+    The account is already committed. A failure leaves linkage_status FAILED
+    (or PENDING if even that write fails), never a silent success, and
+    POST /crew/linkage/retry runs this again; both steps are idempotent.
+    """
+    from app.services.historical_linkage import link_historical_assignments
+
+    profile_id = profile.id
+    try:
+        sync_crew_manifest_helper(profile, db)
+        # Historical registration is a proposal for evidence-backed review;
+        # never auto-attach history.
+        link_historical_assignments(db, profile, require_review=True)
+        profile.linkage_status = "LINKED"
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Signup linkage failed for crew %s", profile_id)
+        try:
+            db.query(CrewProfile).filter(CrewProfile.id == profile_id).update(
+                {"linkage_status": "FAILED"}, synchronize_session=False
+            )
+            db.commit()
+        except Exception:
+            db.rollback()
+    return db.query(CrewProfile.linkage_status).filter(CrewProfile.id == profile_id).scalar()
+
+
+@router.post("/linkage/retry")
+def retry_signup_linkage(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Bound, idempotent retry of the caller's own post-signup linkage (M04-18, M05-10)."""
+    if current_user.role != "crew":
+        raise HTTPException(status_code=403, detail="Only crew can retry account linkage")
+    # Row lock serializes double-clicks; the loser sees LINKED and does nothing.
+    profile = (
+        db.query(CrewProfile)
+        .filter(CrewProfile.user_id == current_user.id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if not profile:
+        raise HTTPException(status_code=404, detail="Crew profile not found")
+    if profile.linkage_status not in ("PENDING", "FAILED"):
+        status_now = profile.linkage_status
+        db.rollback()
+        return {"linkage_status": status_now}
+    return {"linkage_status": run_signup_linkage(db, profile)}
+
+
 @router.patch("/profile", response_model=dict)
 def update_crew_profile(
     body: ProfileUpdateIn,
@@ -867,7 +945,18 @@ def update_crew_profile(
     
     # Partial update: only update if field is present in request
     update_data = body.model_dump(exclude_unset=True)
-    if "passport_number" in update_data and update_data["passport_number"] is not None:
+    # D07-R01: passport and nationality are a required pair; an edit may
+    # correct either but never clear it.
+    for field in ("passport_number", "nationality"):
+        if field in update_data and not str(update_data[field] or "").strip():
+            raise HTTPException(status_code=422, detail=f"{field.replace('_', ' ').capitalize()} cannot be cleared")
+    if "nationality" in update_data:
+        try:
+            update_data["nationality"] = normalize_nationality(update_data["nationality"], strict=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    raw = update_data.get("passport_number")
+    if raw is not None or ("nationality" in update_data and profile.passport_number):
         # Registration refuses a passport that identifies nobody, and one that
         # already belongs to someone. Editing had neither check, so the same
         # value could simply be typed in here afterwards — which is how one
@@ -878,37 +967,29 @@ def update_crew_profile(
             validate_passport_number,
         )
 
-        raw = update_data["passport_number"]
-        if str(raw).strip():
+        if raw is not None:
             try:
                 passport = validate_passport_number(raw)
             except CrewIdentityConflict as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
-            owner = passport_already_registered(
-                db, passport, exclude_profile_id=profile.id)
-            if owner is not None:
-                owner_user = db.query(User).filter(User.id == owner.user_id).first()
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        f"This passport number is already linked to "
-                        f"{owner_user.email if owner_user else 'another account'}. "
-                        f"Please sign in with those credentials."
-                    ),
-                )
             update_data["passport_number"] = passport
-    if "nationality" in update_data:
-        try:
-            update_data["nationality"] = normalize_nationality(update_data["nationality"], strict=True)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        else:
+            passport = profile.passport_number
+        owner = passport_already_registered(
+            db, passport, exclude_profile_id=profile.id,
+            nationality=update_data.get("nationality") or profile.nationality)
+        if owner is not None:
+            # F05-06: never reveal the other account's email.
+            raise HTTPException(
+                status_code=409,
+                detail="This passport number is already linked to another account.",
+            )
     if "rank" in update_data:
         update_data["rank"] = normalize_rank(update_data["rank"])
     for field, value in update_data.items():
         setattr(profile, field, value)
         
-    # HPID is intentionally not regenerated when mutable profile fields change.
-    ensure_stable_hpid(db, profile)
+    # F05-07: a profile edit never issues or changes an HPID.
 
     try:
         db.commit()
@@ -945,7 +1026,8 @@ def get_crew_profile(
         if assignment is None:
             raise HTTPException(status_code=409, detail=str(exc))
 
-    output = CrewProfileOut.model_validate(profile)
+    # F05-07: the legacy profile alias stays private; only an own assignment's ref is shown.
+    output = CrewProfileOut.model_validate(profile).model_copy(update={"hpid": None})
     from app.services.shore_leave_eligibility import shore_leave_decision
     from app.services.vessel_lifecycle import call_is_current, effective_vessel_status
     if assignment is None:
@@ -1006,6 +1088,7 @@ def get_crew_profile(
     decision = shore_leave_decision(db, assignment)
     current = call_is_current(call) and assignment.ended_at is None and assignment.signed_off_at is None
     return output.model_copy(update={
+        "hpid": assignment.public_ref,
         "sos_email": assignment.emergency_email,
         "current_port": call.port_name,
         "vessel": call.vessel_name,
@@ -1038,6 +1121,9 @@ class SOSTriggerIn(BaseModel):
     trip_id: str = Field(min_length=1, max_length=64)
     lat: float = Field(ge=-90, le=90)
     lng: float = Field(ge=-180, le=180)
+    location_captured_at: AwareDatetime
+    location_accuracy_m: Optional[float] = Field(default=None, ge=0, allow_inf_nan=False)
+    client_request_id: Optional[str] = Field(default=None, pattern=r"^[A-Za-z0-9_-]{8,64}$")
 
 
 class SosEligibilityOut(BaseModel):
@@ -1050,6 +1136,8 @@ class SosActiveOut(BaseModel):
     active: bool
     id: Optional[int] = None
     status: Optional[str] = None
+    status_version: Optional[int] = None
+    delivery_summary: Optional[dict] = None
     created_at: Optional[datetime] = None
     port_name: Optional[str] = None
     vessel: Optional[str] = None
@@ -1060,6 +1148,10 @@ class SosActiveOut(BaseModel):
 class SosCancelOut(BaseModel):
     status: str
     message: str
+
+class SosCancelIn(BaseModel):
+    sos_id: int = Field(gt=0)
+    status_version: int = Field(gt=0)
 
 class FeedbackIn(BaseModel):
     message: str
@@ -1202,10 +1294,13 @@ def get_active_sos(
     if not active:
         return {"active": False}
 
+    from app.services.sos_delivery_store import summary as delivery_summary
     return {
         "active": True,
         "id": active.id,
         "status": active.status,
+        "status_version": active.status_version,
+        "delivery_summary": delivery_summary(db, active.id),
         "created_at": active.created_at,
         "port_name": active.port_name,
         "vessel": active.vessel,
@@ -1216,6 +1311,7 @@ def get_active_sos(
 
 @router.post("/sos/cancel", response_model=SosCancelOut)
 def cancel_active_sos(
+    body: SosCancelIn,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
@@ -1223,15 +1319,33 @@ def cancel_active_sos(
         raise HTTPException(status_code=403, detail="Only crew can cancel SOS")
 
     active = db.query(CrewSos).filter(
+        CrewSos.id == body.sos_id,
         CrewSos.user_id == current_user.id,
-        CrewSos.status.in_(["ACTIVE", "ACKNOWLEDGED"]),
-    ).order_by(CrewSos.created_at.desc()).first()
+    ).with_for_update().populate_existing().first()
 
     if not active:
-        return {"status": "inactive", "message": "No active SOS request"}
+        raise HTTPException(status_code=404, detail="SOS request not found")
+    current_state = {"X-SOS-Status": active.status, "X-SOS-Status-Version": str(active.status_version)}
+    if body.status_version != active.status_version:
+        raise HTTPException(status_code=409, detail="SOS status changed. Refresh before trying again.", headers=current_state)
+    if active.status not in {"ACTIVE", "ACKNOWLEDGED"}:
+        raise HTTPException(status_code=409, detail="This SOS request is no longer active", headers=current_state)
 
     active.status = "CANCELLED"
-    active.cancelled_at = datetime.utcnow()
+    active.status_version += 1
+    active.cancelled_at = utc_now()
+    from app.services.sos_delivery_store import stop_pending
+    stop_pending(db, active.id)
+    db.add(CrewSosTimelineEvent(
+        sos_id=active.id,
+        source="crew",
+        event_type="CANCELLED",
+        label="SOS cancelled by crew",
+        actor_name=getattr(current_user, "name", None),
+        actor_user_id=current_user.id,
+        actor_role=current_user.role,
+        status_version=active.status_version,
+    ))
     try:
         db.commit()
     except Exception as e:
@@ -1259,12 +1373,30 @@ def trigger_sos(
     if not profile:
         raise HTTPException(status_code=404, detail="Crew profile not found")
 
+    owner = db.query(User.id).filter(User.id == current_user.id).with_for_update().first()
+    if owner is None:
+        raise HTTPException(status_code=401, detail="User not found")
+    if body.client_request_id:
+        prior = db.query(CrewSos).filter(
+            CrewSos.user_id == current_user.id,
+            CrewSos.client_request_id == body.client_request_id,
+        ).first()
+        if prior:
+            if prior.trip_id != body.trip_id.strip():
+                raise HTTPException(status_code=409, detail="SOS request key belongs to another trip")
+            return {"status": "success", "message": "SOS recorded. Alert delivery is not confirmed; contact emergency services directly.",
+                    "id": prior.id, "case_status": prior.status, "incident_id": None, "trip_id": prior.trip_id}
+
     active = db.query(CrewSos).filter(
         CrewSos.user_id == current_user.id,
         CrewSos.status.in_(["ACTIVE", "ACKNOWLEDGED"]),
     ).order_by(CrewSos.created_at.desc()).first()
     if active:
         raise HTTPException(status_code=409, detail="An active SOS request already exists")
+
+    age = utc_now() - body.location_captured_at
+    if age > timedelta(seconds=60) or age < timedelta(seconds=-5):
+        raise HTTPException(status_code=400, detail="A fresh device location is required")
 
     if not (current_user.email or "").strip():
         raise HTTPException(status_code=400, detail="Crew email is required for SOS")
@@ -1296,26 +1428,6 @@ def trigger_sos(
         else None
     )
 
-    # 1. Ship Email
-    recipients = [emergency_email]
-
-    # 2. HeyPorts Support
-    recipients.append("support@heyports.com")
-
-    # Alert the ship's configured SOS email + HeyPorts support. send_sos_alert
-    # never raises — an SMTP outage must not block recording the SOS. Delivers
-    # for real once SMTP_* is configured; logs otherwise.
-    from app.services.email import send_sos_alert
-    send_sos_alert(
-        ship_email=emergency_email,
-        crew_name=profile.full_name or current_user.email,
-        crew_email=current_user.email,
-        vessel=vessel_snapshot,
-        port_name=port_name,
-        lat=body.lat,
-        lng=body.lng,
-    )
-
     # Record SOS request
     new_sos = CrewSos(
         user_id=current_user.id,
@@ -1330,23 +1442,39 @@ def trigger_sos(
         port_id=historical["port_id"],
         context_resolution=historical["context_resolution"],
         trip_id=active_booking.booking_id,
+        client_request_id=body.client_request_id,
         crew_email=current_user.email.strip(),
         sos_email=emergency_email,
         port_name=port_name,
         vessel=vessel_snapshot,
         lat=body.lat,
         lng=body.lng,
+        location_captured_at=body.location_captured_at,
+        location_accuracy_m=body.location_accuracy_m,
         status="ACTIVE",
     )
     db.add(new_sos)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        constraint = getattr(getattr(exc.orig, "diag", None), "constraint_name", None)
+        if constraint in {"uq_crew_sos_active_owner", "uq_crew_sos_owner_request"} or str(exc.orig) in {
+            "UNIQUE constraint failed: crew_sos_requests.user_id",
+            "UNIQUE constraint failed: crew_sos_requests.user_id, crew_sos_requests.client_request_id",
+        }:
+            raise HTTPException(status_code=409, detail="An active SOS request already exists")
+        raise
     db.add(CrewSosTimelineEvent(
         sos_id=new_sos.id,
         source="system",
         event_type="TRIGGERED",
         label="SOS triggered by crew",
-        detail="Location and active trip were verified by the server.",
+        detail="Active trip verified by the server; location reported by the device.",
         actor_name=profile.full_name,
+        actor_user_id=current_user.id,
+        actor_role=current_user.role,
+        status_version=new_sos.status_version,
     ))
 
     location_text = "this location"
@@ -1361,10 +1489,14 @@ def trigger_sos(
         ),
         port_name=port_name or None,
         vessel=vessel_snapshot or None,
+        audience_type="sos",
         created_by=current_user.id,
         sos_id=new_sos.id,
     )
     db.add(sos_notification)
+
+    from app.services.sos_delivery_intents import create_intents
+    create_intents(db, new_sos, active_booking, current_user, profile)
 
     # An SOS is deliberately NOT mirrored into an Incident row.
     #
@@ -1378,102 +1510,17 @@ def trigger_sos(
     # labelled the event "Incident" instead of "SOS".
     try:
         db.commit()
-    except Exception as e:
+    except Exception as exc:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to record SOS: {str(e)}")
+        logger.error("SOS record commit failed error_type=%s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Failed to record SOS")
 
-    try:
-        from app.services.whatsapp import (
-            notify_sos_crew_in_danger,
-            notify_sos_crew_and_admin,
-            notify_sos_aggregator,
-        )
-
-        def _fmt_location(lat, lng):
-            return f"{lat:.5f}, {lng:.5f}" if lat is not None and lng is not None else "Location unavailable"
-
-        location_str = _fmt_location(body.lat, body.lng)
-
-        # 1. Crew member themselves — always fires
-        notify_sos_crew_in_danger(current_user.mobile_number)
-
-        # 2. Historical call owner + all superadmins with a phone on file.
-        trip_id_for_admin = active_booking.booking_id
-        agent_profile = (
-            db.query(AgentProfile)
-            .filter(AgentProfile.id == new_sos.agency_id)
-            .first()
-            if new_sos.agency_id
-            else None
-        )
-        if agent_profile and agent_profile.user:
-            notify_sos_crew_and_admin(
-                agent_profile.user.mobile_number, trip_id_for_admin,
-                profile.full_name, vessel_snapshot or "N/A", location_str,
-            )
-        superadmins = db.query(User).filter(
-            User.role == "superadmin",
-            User.mobile_number.isnot(None),
-            User.mobile_number != "",
-        ).all()
-        for admin in superadmins:
-            notify_sos_crew_and_admin(
-                admin.mobile_number, trip_id_for_admin,
-                profile.full_name, vessel_snapshot or "N/A", location_str,
-            )
-
-        # 2b. Fellow crew on this exact vessel call. Port-wide matching leaked
-        # emergencies to unrelated agencies berthed at the same harbour.
-        from app.db.models.crew_assignment import CrewAssignment
-
-        fellow_profile_ids = []
-        if new_sos.vessel_call_id:
-            fellow_profile_ids = [
-                row[0]
-                for row in db.query(CrewAssignment.crew_profile_id)
-                .filter(
-                    CrewAssignment.vessel_call_id == new_sos.vessel_call_id,
-                    CrewAssignment.ended_at.is_(None),
-                    CrewAssignment.crew_profile_id.isnot(None),
-                    CrewAssignment.crew_profile_id != profile.id,
-                )
-                .all()
-            ]
-        fellow_crew = (
-            db.query(CrewProfile)
-            .join(User, User.id == CrewProfile.user_id)
-            .filter(
-                CrewProfile.id.in_(fellow_profile_ids),
-                User.mobile_number.isnot(None),
-                User.mobile_number != "",
-            )
-            .all()
-            if fellow_profile_ids
-            else []
-        )
-        for fellow in fellow_crew:
-            notify_sos_crew_and_admin(
-                fellow.user.mobile_number, trip_id_for_admin,
-                profile.full_name, vessel_snapshot or "N/A", location_str,
-            )
-
-        # 3. Aggregator on the verified active booking, if any.
-        provider_profile = active_booking.provider or active_booking.aggregator
-        if provider_profile and provider_profile.user:
-            notify_sos_aggregator(
-                provider_profile.user.mobile_number,
-                active_booking.booking_id, location_str,
-                datetime.now().strftime("%I:%M:%S %p"),
-                lat=body.lat, lng=body.lng,
-            )
-    except Exception:
-        logger.exception("WhatsApp SOS notify failed for user %s", current_user.id)
 
     return {
         "status": "success",
-        "message": "SOS Alert sent to all recipients",
+        "message": "SOS recorded. Alert delivery is not confirmed; contact emergency services directly.",
         "id": new_sos.id,
-        "recipients_count": len(set(recipients)),
+        "case_status": new_sos.status,
         "incident_id": None,
         "trip_id": active_booking.booking_id,
     }
@@ -1558,15 +1605,14 @@ def generate_shorepass(
     random_suffix = uuid.uuid4().hex[:8].upper()
     shore_pass_id = f"SP-{port_code}-{vessel_code}-{random_suffix}"
 
-    # Issue once for legacy profiles that do not yet have an HPID. Existing
-    # identities remain stable even when this pass is for a different port.
-    ensure_stable_hpid(db, profile, port=port)
+    # F05-07: no profile HPID is issued here; the pass shows its assignment's public_ref.
 
-    # Generate shore pass
-    existing = db.query(ShorePass).filter(
-        ShorePass.crew_profile_id == profile.id,
-        ShorePass.crew_assignment_id == assignment.id,
-    ).order_by(ShorePass.created_at.desc()).first()
+    # Generate shore pass. F06-04: take the same exact-assignment locks, in the
+    # same order, as verify/agent review, so concurrent generates serialize and
+    # the loser returns the winner's pass instead of a second pending one.
+    from app.services.shore_leave_eligibility import lock_shore_leave_context
+    _, locked_passes = lock_shore_leave_context(db, assignment.id)
+    existing = next((p for p in locked_passes if p.crew_profile_id == profile.id), None)
     if existing:
         return existing
 
@@ -1703,13 +1749,9 @@ def verify_shorepass(
     # Auto-match / Verify logic
     shore_pass.status = "approved"
     shore_pass.is_verified = True
-    
-    # Set default times if agent didn't set them
-    if not shore_pass.out_time:
-        shore_pass.out_time = utc_now()
+    # F06-09: verifying the app card is not leaving or returning to the ship,
+    # so out_time/in_time (movement evidence) are left exactly as they were.
     shore_pass.expires_at = decision.valid_until
-    if not shore_pass.in_time:
-        shore_pass.in_time = shore_pass.expires_at
 
     try:
         db.commit()
@@ -1802,7 +1844,7 @@ def _vehicle_has_provider(
     )
     for provider in providers:
         for driver in provider.drivers or []:
-            if (driver.status or "").lower() == "offline":
+            if not driver_on_duty(driver):
                 continue
             if vehicle_category_matches(db, port_id, vehicle_code, vehicle_name, driver.vehicle_type):
                 return True
@@ -2016,10 +2058,14 @@ def _build_cab_options_for_provider(
                 included_km=rule.included_km,
                 price_per_extra_km=rule.price_per_extra_km,
                 price_per_extra_minute=rule.price_per_extra_minute,
+                price_per_extra_hour=rule.price_per_extra_hour,
                 price_per_extra_stop=rule.price_per_extra_stop,
                 platform_commission_pct=rule.platform_commission_pct,
                 adjustments=rule.adjustments or [],
                 ride_type=booking_ride_type,
+                pricing_rule_id=rule.id,
+                pricing_rule_version=rule.version,
+                included_minutes=selected_duration.duration_minutes if selected_duration else None,
             )
         )
     return result
@@ -2036,7 +2082,10 @@ def _resolve_server_side_fare(
     booking_ride_type: str,
     vehicle_type: str,
     vehicle_name: str,
+    trip_type: str = "coordinated_transfer",
+    quote_out: Optional[dict] = None,
 ) -> tuple[Optional[float], float]:
+    """`quote_out`, when given, receives the matched rule's frozen quote (F07-01)."""
     distance_km, estimated_minutes = _compute_route_metrics(pickup_lat, pickup_lng, drop_lat, drop_lng)
     resolved_port = resolve_port_for_pricing(db, port_value)
     if not resolved_port:
@@ -2044,7 +2093,7 @@ def _resolve_server_side_fare(
 
     ride_type_obj = (
         db.query(PricingRideType)
-        .filter(PricingRideType.code == "coordinated_transfer")
+        .filter(PricingRideType.code == trip_type)
         .first()
     )
     if not ride_type_obj:
@@ -2061,7 +2110,8 @@ def _resolve_server_side_fare(
         pricing_provider_type=pricing_provider_type,
         booking_ride_type=booking_ride_type,
         distance_km=distance_km,
-        estimate_minutes=estimated_minutes,
+        duration_minutes=300 if trip_type == "package_trip" else None,
+        estimate_minutes=300 if trip_type == "package_trip" else estimated_minutes,
     )
     if not options:
         return None, round(distance_km, 2)
@@ -2075,10 +2125,7 @@ def _resolve_server_side_fare(
         ),
         None,
     )
-    if exact:
-        return float(exact.estimated_price), round(distance_km, 2)
-
-    name_match = next(
+    match = exact or next(
         (
             option
             for option in options
@@ -2086,10 +2133,32 @@ def _resolve_server_side_fare(
         ),
         None,
     )
-    if name_match:
-        return float(name_match.estimated_price), round(distance_km, 2)
+    if match is None:
+        return None, round(distance_km, 2)
+    if quote_out is not None:
+        quote_out.update(
+            trip_type=trip_type,
+            quoted_price=float(match.estimated_price),
+            pricing_rule_id=match.pricing_rule_id,
+            pricing_rule_version=match.pricing_rule_version,
+            base_fare=match.base_fare,
+            included_minutes=match.included_minutes,
+            price_per_extra_minute=match.price_per_extra_minute,
+            extra_hour_rate=extra_hour_rate(match),
+            vehicle_code=match.vehicle_code,
+            port_id=resolved_port.id,
+        )
+    return float(match.estimated_price), round(distance_km, 2)
 
-    return float(options[0].estimated_price), round(distance_km, 2)
+
+def extra_hour_rate(option) -> float:
+    """PD-05: the configured per-extra-hour charge; a rule without one keeps
+    billing each started hour at 60 x its per-minute rate."""
+    if option.price_per_extra_hour is not None:
+        return float(option.price_per_extra_hour)
+    if option.price_per_extra_minute is not None:
+        return round(float(option.price_per_extra_minute) * 60, 2)
+    return 0.0
 
 
 @router.get("/cab/options", response_model=CabOptionsResponse)
@@ -2235,7 +2304,10 @@ def _pickup_availability(
     direction: str = DEFAULT_TRANSFER_DIRECTION,
 ) -> dict:
     rule = _port_rule_for(db, port_value)
-    configured_timezone = rule.timezone if rule else None
+    from app.services.port_time import strict_port_timezone
+    configured_timezone = strict_port_timezone(db, port_name=port_value)
+    if not configured_timezone:
+        raise HTTPException(409, "The port time zone is unavailable. Contact port support.")
     clock = port_clock_snapshot(port_value, configured_timezone)
     port_now = clock["port_now"]
 
@@ -2248,11 +2320,14 @@ def _pickup_availability(
     # Package exploration always means "leave now". Ignore any client-supplied
     # scheduled time so a crafted request cannot move the server clock forward
     # past the port's opening time.
-    pickup_at = (
-        as_port_local(scheduled_time, clock["zone"])
-        if trip_type == "coordinated_transfer" and scheduled_time is not None
-        else suggested_pickup
-    )
+    try:
+        pickup_at = (
+            as_port_local(scheduled_time, clock["zone"])
+            if trip_type == "coordinated_transfer" and scheduled_time is not None
+            else suggested_pickup
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
 
     # A return leg is a ride back to the gate, so opening hours, closing time
     # and non-working days must not block it. Crew stranded ashore after the
@@ -2334,6 +2409,23 @@ def _require_booking_entitlement(db, assignment, *, refresh=False):
     return decision
 
 
+def _require_vehicle_capacity(db, port_value, vehicle_name, passengers):
+    port = resolve_port_for_pricing(db, port_value)
+    name = vehicle_name.strip().lower()
+    categories = (
+        db.query(PricingVehicleCategory)
+        .filter(
+            PricingVehicleCategory.port_id == (port.id if port else None),
+            PricingVehicleCategory.is_active.is_(True),
+            or_(func.lower(PricingVehicleCategory.name) == name,
+                func.lower(PricingVehicleCategory.code) == name),
+        )
+        .all()
+    )
+    if len(categories) != 1 or categories[0].seating_capacity < passengers:
+        raise HTTPException(422, "Selected vehicle has insufficient or unverified passenger capacity")
+
+
 @router.post("/cab/book", response_model=CabBookingCreateOut)
 def book_cab(
     body: CabBookingCreateIn,
@@ -2345,6 +2437,8 @@ def book_cab(
     profile = db.query(CrewProfile).filter(CrewProfile.user_id == current_user.id).first()
     if not profile:
         raise HTTPException(status_code=404, detail="Crew profile not found")
+    from app.services.booking_owner_guard import lock_booking_owner, require_no_unfinished_booking
+    lock_booking_owner(db, profile.id)
 
     # Resolve retries before checking availability or broadcasting to
     # providers. A retry may arrive after the port window changed, but must
@@ -2400,6 +2494,8 @@ def book_cab(
             ),
             agent_number=existing_booking.agent_number,
         )
+
+    require_no_unfinished_booking(db, profile.id)
 
     from app.services.historical_context import selected_assignment_for_profile
 
@@ -2578,6 +2674,7 @@ def book_cab(
         body.vehicle_name,
         body.num_passengers,
     )
+    _require_vehicle_capacity(db, port_value, body.vehicle_name, body.num_passengers)
 
     if not is_ride_type_available(
         db,
@@ -2598,6 +2695,7 @@ def book_cab(
     if not broadcast_providers:
         raise HTTPException(status_code=400, detail="No eligible providers available for this ride type and port")
 
+    quote_snapshot: dict = {}
     resolved_price, resolved_distance = _resolve_server_side_fare(
         db,
         pickup_lat=body.pickup_lat,
@@ -2608,8 +2706,13 @@ def book_cab(
         booking_ride_type=ride_type.value,
         vehicle_type=resolved_vehicle_type,
         vehicle_name=body.vehicle_name,
+        # F07-01: price the trip the server admitted, never a package as a transfer.
+        trip_type=resolved_trip_type,
+        quote_out=quote_snapshot,
     )
-    final_price = resolved_price if resolved_price is not None else body.estimated_price
+    if resolved_price is None:
+        raise HTTPException(status_code=409, detail="No current fare for this vehicle and trip")
+    final_price = resolved_price
     final_distance = resolved_distance if resolved_distance > 0 else body.distance_km
 
     booking_id = f"CAB-{uuid.uuid4().hex[:8].upper()}"
@@ -2639,6 +2742,7 @@ def book_cab(
         vehicle_name=body.vehicle_name,
         vehicle_category=body.vehicle_name,
         estimated_price=final_price,
+        quote_snapshot=quote_snapshot or None,
         distance_km=final_distance,
         num_passengers=body.num_passengers,
         port=port_value,
@@ -2699,6 +2803,30 @@ def book_cab(
         },
         event_time=now,
     )
+    # F07-07: delivery intents commit with the booking, recipients frozen to
+    # this broadcast; they are sent after commit and replayed if this process dies.
+    from app.services.booking_notices import add_notice
+
+    trip_type_label = "Package trip" if resolved_trip_type == "package_trip" else "Coordinated Transfer"
+    status_label = STATUS_LABELS.get(new_booking.status, new_booking.status.value)
+    if resolved_trip_type == "package_trip":
+        duration_label = _extract_package_duration_label(new_booking.vehicle_name)
+        add_notice(db, new_booking.id, "booking_created", "crew", profile.id, "crew_package_trip_state",
+                   [status_label, booking_id, trip_type_label, new_booking.pickup_address,
+                    new_booking.num_passengers, duration_label])
+        provider_template = "provider_package_trip_request"
+        provider_params = [booking_id, trip_type_label, new_booking.pickup_address,
+                           new_booking.num_passengers, duration_label]
+    else:
+        add_notice(db, new_booking.id, "booking_created", "crew", profile.id, "crew_transfer_trip_state",
+                   [status_label, booking_id, trip_type_label, new_booking.pickup_address,
+                    new_booking.drop_address, new_booking.num_passengers])
+        provider_template = "provider_transfer_trip_request"
+        provider_params = [booking_id, trip_type_label, new_booking.pickup_address,
+                           new_booking.drop_address, new_booking.num_passengers]
+    for eligible_provider in broadcast_providers:
+        add_notice(db, new_booking.id, "booking_created", "provider", eligible_provider.id,
+                   provider_template, provider_params)
 
     try:
         db.commit()
@@ -2743,42 +2871,9 @@ def book_cab(
         db.rollback()
         raise HTTPException(status_code=500, detail=str(e))
 
-    try:
-        from app.services.whatsapp import (
-            notify_crew_package_trip_state,
-            notify_crew_coordinated_transfer_trip_state,
-            notify_aggregator_trip_request,
-            notify_aggregator_coordinated_transfer_trip_request,
-        )
+    from app.services.booking_notices import deliver
 
-        trip_type_label = "Package trip" if resolved_trip_type == "package_trip" else "Coordinated Transfer"
-        status_label = STATUS_LABELS.get(new_booking.status, new_booking.status.value)
-
-        if resolved_trip_type == "package_trip":
-            duration_label = _extract_package_duration_label(new_booking.vehicle_name)
-            notify_crew_package_trip_state(
-                current_user.mobile_number, status_label, new_booking.booking_id,
-                trip_type_label, new_booking.pickup_address, new_booking.num_passengers, duration_label,
-            )
-            for eligible_provider in broadcast_providers:
-                notify_aggregator_trip_request(
-                    eligible_provider.user.mobile_number if eligible_provider.user else None,
-                    new_booking.booking_id, trip_type_label, new_booking.pickup_address,
-                    new_booking.num_passengers, duration_label,
-                )
-        else:
-            notify_crew_coordinated_transfer_trip_state(
-                current_user.mobile_number, status_label, new_booking.booking_id,
-                trip_type_label, new_booking.pickup_address, new_booking.drop_address, new_booking.num_passengers,
-            )
-            for eligible_provider in broadcast_providers:
-                notify_aggregator_coordinated_transfer_trip_request(
-                    eligible_provider.user.mobile_number if eligible_provider.user else None,
-                    new_booking.booking_id, trip_type_label, new_booking.pickup_address,
-                    new_booking.drop_address, new_booking.num_passengers,
-                )
-    except Exception:
-        logger.exception("WhatsApp notify failed for booking %s", new_booking.booking_id)
+    deliver(db, booking_id=new_booking.id)
 
     return CabBookingCreateOut(
         booking_id=new_booking.booking_id,
@@ -2888,16 +2983,23 @@ def get_booking_details(
     
     from app.services.booking_service import serialize_booking
     serialized = serialize_booking(booking)
+    if is_owner and booking.status.value == "completed":
+        reached = _reviewable_reached_stops(booking)
+        serialized["itinerary_stops"] = [
+            dict(stop, reached=str(stop.get("id")) in reached)
+            for stop in serialized.get("itinerary_stops") or [] if isinstance(stop, dict)
+        ]
     return CabBookingDetailsOut(
         booking_id=booking.booking_id,
         vehicle_name=booking.vehicle_name,
         estimated_price=float(booking.estimated_price),
+        final_fare=serialized.get("final_fare"),
         drop_address=booking.drop_address,
         num_passengers=booking.num_passengers,
         driver_name=serialized.get("driver_name") or "Not Yet Assigned",
         driver_phone=serialized.get("driver_phone") or "Not Yet Assigned",
         assigned_driver_id=serialized.get("assigned_driver_id"),
-        otp=booking.otp,
+        otp=booking.otp if is_owner else None,
         # Historical trip contact is a snapshot from its exact assignment.
         agent_number=booking.agent_number,
         helpline_number=serialized.get("helpline_number"),
@@ -2940,14 +3042,8 @@ def update_booking_fare(
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
 
-    booking.estimated_price = round(float(body.estimated_price), 2)
-    try:
-        db.commit()
-    except Exception as exc:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=f"Failed to update fare: {str(exc)}")
+    raise HTTPException(status_code=409, detail="The saved booking fare cannot be changed here")
 
-    return {"booking_id": booking.booking_id, "estimated_price": float(booking.estimated_price)}
 
 @router.put("/cab/bookings/{booking_id}/cancel")
 def cancel_booking(
@@ -2963,7 +3059,15 @@ def cancel_booking(
     if not profile:
         raise HTTPException(status_code=404, detail="Crew profile not found")
     
-    booking = db.query(CabBooking).filter(CabBooking.booking_id == booking_id).first()
+    # F07-05: lock and re-read so a driver start, arrival or provider action
+    # committed meanwhile is seen; it holds this lock for its own write.
+    booking = (
+        db.query(CabBooking)
+        .filter(CabBooking.booking_id == booking_id)
+        .with_for_update()
+        .populate_existing()
+        .first()
+    )
     
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
@@ -2983,6 +3087,7 @@ def cancel_booking(
 
     if booking.status in {
         BookingStatus.ON_TRIP,
+        BookingStatus.IN_PROGRESS,
         BookingStatus.COMPLETED,
         BookingStatus.PROVIDER_REJECTED,
     }:
@@ -3040,11 +3145,13 @@ def get_booking_history(
         cast(CabBooking.vehicle_type, String).label("vehicle_type"),
         CabBooking.vehicle_name,
         CabBooking.estimated_price,
+        CabBooking.final_fare,
         CabBooking.num_passengers,
         cast(CabBooking.status, String).label("status"),
         CabBooking.scheduled_time,
         CabBooking.created_at,
         CabBooking.crew_id,
+        CabBooking.port,
     ).filter(
         or_(
             CabBooking.crew_id == profile.id,
@@ -3056,6 +3163,8 @@ def get_booking_history(
         query, collection="routes_crew.get_booking_history.1", label="Booking history"
     )
 
+    from app.services.port_time import strict_port_timezone
+    port_clocks = {name: strict_port_timezone(db, port_name=name) for name in {b.port for b in bookings if b.port}}
     return [
         CabBookingOut(
             id=booking.id,
@@ -3065,11 +3174,13 @@ def get_booking_history(
             vehicle_type=(booking.vehicle_type or "").lower(),
             vehicle_name=booking.vehicle_name,
             estimated_price=float(booking.estimated_price),
+            final_fare=float(booking.final_fare) if booking.final_fare is not None else None,
             num_passengers=booking.num_passengers,
             status=(booking.status or "").lower(),
             scheduled_time=booking.scheduled_time,
             created_at=booking.created_at,
             is_owner=booking.crew_id == profile.id,
+            port_timezone=port_clocks.get(booking.port),
         )
         for booking in bookings
     ]
@@ -3297,61 +3408,18 @@ class BookingReviewOut(BaseModel):
         from_attributes = True
 
 
-def _crew_booking_or_404(db: Session, profile, booking_id: str):
-    """The booking this crew member may act on, or a 404 that admits nothing.
-
-    Owner or actively-invited, which is the rule `get_booking_details` already
-    applies, and the same 404 rather than a 403: a booking they have no part in
-    should not be confirmed to exist. Shared because both the review routes got
-    it wrong in the same way, and one of them was a write.
-    """
-    booking = db.query(CabBooking).filter(CabBooking.booking_id == booking_id).first()
-    if booking is None:
-        raise HTTPException(status_code=404, detail="Booking not found")
-    if booking.crew_id == profile.id:
-        return booking
-    invited = db.query(BookingInvitation).filter(
-        BookingInvitation.booking_id == booking.id,
-        BookingInvitation.invited_crew_id == profile.id,
-        BookingInvitation.status == "active",
-    ).first()
-    if invited is None:
-        raise HTTPException(status_code=404, detail="Booking not found")
-    return booking
-
-
-def _may_read_booking_reviews(db: Session, booking, current_user) -> bool:
-    """Whether this caller has any part in the booking whose reviews they ask for.
-
-    The role allowlist that used to stand here checked that the caller was *a*
-    crew member, agent or aggregator — not that they were this booking's. With
-    a booking id in hand, any of them could read its reviews, and a review
-    carries the reviewer's full name.
-    """
-    role = (current_user.role or "").lower()
-    if role == "superadmin":
-        return True
-    if role == "crew":
-        profile = db.query(CrewProfile).filter(CrewProfile.user_id == current_user.id).first()
-        if profile is None:
-            return False
-        if booking.crew_id == profile.id:
-            return True
-        return db.query(BookingInvitation).filter(
-            BookingInvitation.booking_id == booking.id,
-            BookingInvitation.invited_crew_id == profile.id,
-            BookingInvitation.status == "active",
-        ).first() is not None
-    if role == "agent":
-        from app.api.v1.routes_bookings import _agent_may_view_booking
-        return _agent_may_view_booking(db, current_user.id, booking)
-    if role == "aggregator":
-        from app.db.models.aggregator_profile import AggregatorProfile
-        aggregator_id = db.query(AggregatorProfile.id).filter(
-            AggregatorProfile.user_id == current_user.id
-        ).scalar()
-        return aggregator_id is not None and booking.aggregator_id == aggregator_id
-    return False
+def _reviewable_reached_stops(booking) -> dict:
+    link = booking.magic_link
+    if link is None:
+        return {}
+    reached = {event.stop_id for event in link.reach_events}
+    return {
+        str(stop["id"]): stop
+        for stop in link.itinerary_stops or []
+        if isinstance(stop, dict) and str(stop.get("id") or "") in reached
+        and stop.get("type") in {"facility", "drop", "waypoint"}
+        and stop["id"] not in {"pickup", "trip_end", "trip_start"}
+    }
 
 
 @router.post("/cab/bookings/{booking_id}/reviews", response_model=BookingReviewOut)
@@ -3368,68 +3436,48 @@ def submit_booking_review(
     if not profile:
         raise HTTPException(status_code=404, detail="Crew profile not found")
 
-    # Previously any crew member who knew a completed booking's id could review
-    # it — and a driver review recomputes that driver's public rating below, so
-    # the gap moved a number strangers can see.
-    booking = _crew_booking_or_404(db, profile, booking_id)
+    from app.db.models.booking_review import BookingReview
+    from app.db.models.cab_booking import BookingStatus
 
-    raw_status = str(booking.status.value if hasattr(booking.status, 'value') else booking.status).lower()
-    if raw_status != "completed":
+    booking = db.query(CabBooking).filter(
+        CabBooking.booking_id == booking_id, CabBooking.crew_id == profile.id,
+    ).with_for_update().first()
+    if booking is None:
+        raise HTTPException(status_code=404, detail="Booking not found")
+    if booking.status != BookingStatus.COMPLETED:
         raise HTTPException(status_code=400, detail="Can only review completed bookings")
 
-    if body.review_type not in ("driver", "facility_stop"):
-        raise HTTPException(status_code=400, detail="review_type must be 'driver' or 'facility_stop'")
-
-    if body.review_type == "driver" and not body.driver_id:
-        raise HTTPException(status_code=400, detail="driver_id required for driver reviews")
-
-    from app.db.models.booking_review import BookingReview
-
-    existing = None
+    facility_name = None
+    existing = db.query(BookingReview.id).filter_by(
+        booking_id=booking.id, crew_id=profile.id, review_type=body.review_type,
+    )
+    driver = None
     if body.review_type == "driver":
-        existing = db.query(BookingReview).filter(
-            BookingReview.booking_id == booking.id,
-            BookingReview.crew_id == profile.id,
-            BookingReview.review_type == "driver",
-            BookingReview.driver_id == body.driver_id,
-        ).first()
+        if body.driver_id is None or body.driver_id != (booking.assigned_driver_id or booking.driver_id) or body.facility_stop_id:
+            raise HTTPException(status_code=400, detail="Select the assigned driver")
+        driver = db.query(Driver).filter_by(id=body.driver_id).with_for_update().first()
+        if driver is None:
+            raise HTTPException(status_code=400, detail="Assigned driver unavailable")
+        existing = existing.filter_by(driver_id=driver.id)
     elif body.review_type == "facility_stop":
-        if not body.facility_stop_id:
-            raise HTTPException(status_code=400, detail="facility_stop_id required for facility reviews")
-        existing = db.query(BookingReview).filter(
-            BookingReview.booking_id == booking.id,
-            BookingReview.crew_id == profile.id,
-            BookingReview.review_type == "facility_stop",
-            BookingReview.facility_stop_id == body.facility_stop_id,
-        ).first()
-
-    if existing:
-        existing.rating = body.rating
-        existing.review_text = body.review_text
-        if body.facility_name:
-            existing.facility_name = body.facility_name
-            
-        db.flush()
-        if body.review_type == "driver" and body.driver_id:
-            driver = db.query(Driver).filter(Driver.id == body.driver_id).first()
-            if driver:
-                avg = db.query(func.avg(BookingReview.rating)).filter(
-                    BookingReview.driver_id == body.driver_id,
-                    BookingReview.review_type == "driver",
-                ).scalar()
-                if avg is not None:
-                    driver.rating = round(float(avg), 2)
-
-        db.commit()
-        db.refresh(existing)
-        return _serialize_review(existing, db)
+        stop = _reviewable_reached_stops(booking).get(body.facility_stop_id)
+        if stop is None or body.driver_id is not None:
+            raise HTTPException(status_code=400, detail="Select a reached facility on this booking")
+        facility_name = stop.get("name") or stop.get("address") or body.facility_stop_id
+        if str(facility_name).strip().lower() in {"drop", "stop"} and stop.get("address"):
+            facility_name = stop["address"]
+        existing = existing.filter_by(facility_stop_id=body.facility_stop_id)
+    else:
+        raise HTTPException(status_code=400, detail="Unknown review type")
+    if existing.first() is not None:
+        raise HTTPException(status_code=409, detail="A review for this target is already saved")
 
     review = BookingReview(
         booking_id=booking.id,
         crew_id=profile.id,
         review_type=body.review_type,
         driver_id=body.driver_id,
-        facility_name=body.facility_name,
+        facility_name=facility_name,
         facility_stop_id=body.facility_stop_id,
         rating=body.rating,
         review_text=body.review_text,
@@ -3437,15 +3485,11 @@ def submit_booking_review(
     db.add(review)
     db.flush()
 
-    if body.review_type == "driver" and body.driver_id:
-        driver = db.query(Driver).filter(Driver.id == body.driver_id).first()
-        if driver:
-            avg = db.query(func.avg(BookingReview.rating)).filter(
-                BookingReview.driver_id == body.driver_id,
-                BookingReview.review_type == "driver",
-            ).scalar()
-            if avg is not None:
-                driver.rating = round(float(avg), 2)
+    if driver:
+        avg = db.query(func.avg(BookingReview.rating)).filter_by(
+            driver_id=driver.id, review_type="driver",
+        ).scalar()
+        driver.rating = round(float(avg), 2)
 
     db.commit()
     db.refresh(review)
@@ -3461,13 +3505,13 @@ def get_booking_reviews(
     booking = db.query(CabBooking).filter(CabBooking.booking_id == booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    if not _may_read_booking_reviews(db, booking, current_user):
-        # 404, not 403: whether this booking exists is itself none of their
-        # business, and the pair would otherwise be an existence oracle.
-        raise HTTPException(status_code=404, detail="Booking not found")
-
     from app.db.models.booking_review import BookingReview
-    reviews = db.query(BookingReview).filter(BookingReview.booking_id == booking.id).all()
+    reviews = db.query(BookingReview).filter_by(booking_id=booking.id)
+    if current_user.role != "superadmin":
+        profile_id = db.query(CrewProfile.id).filter_by(user_id=current_user.id).scalar() if current_user.role == "crew" else None
+        if profile_id is None or booking.crew_id != profile_id:
+            raise HTTPException(status_code=404, detail="Booking not found")
+        reviews = reviews.filter_by(crew_id=profile_id)
     return [_serialize_review(r, db) for r in reviews]
 
 
