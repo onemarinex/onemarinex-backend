@@ -1483,6 +1483,7 @@ class SuperAdminAgentCreate(BaseModel):
 
 class SuperAdminAgentOut(BaseModel):
     id: int
+    agency_id: Optional[int] = None  # agent profile id; the call agency correction targets it
     name: str
     email: str
     mobile_number: Optional[str]

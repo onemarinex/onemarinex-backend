@@ -159,6 +159,20 @@ class CallAgencyCorrectionTests(_Rolled):
         self.assertEqual([r["id"] for r in listed.json()], [done.json()["id"]])
         self.assertEqual(listed.json()[0]["reason"], REASON)
 
+    def test_agents_list_gives_the_agency_id_the_correction_needs(self):
+        from app.api.v1 import routes_superadmin
+        from app.api.v1.routes_auth import get_current_user
+        from app.db.session import get_db
+
+        api = FastAPI()
+        api.include_router(routes_superadmin.router, prefix="/sa")
+        api.dependency_overrides[get_db] = lambda: self.db
+        api.dependency_overrides[get_current_user] = lambda: self.admin
+        with TestClient(api) as client:
+            rows = client.get("/sa/agents").json()
+        row = next(r for r in rows if r["id"] == self.other.id)
+        self.assertEqual(row["agency_id"], self.other_profile.id)
+
 
 if __name__ == "__main__":
     unittest.main()
