@@ -1,5 +1,7 @@
 """Additive fleet schema guard. Never rewrites legacy claims or operational rows."""
 
+import re
+
 from sqlalchemy import text
 
 CONSTRAINT = "uq_vessel_role_claims_accepted_no_overlap"
@@ -47,6 +49,16 @@ def ensure_fleet_schema(connection):
 
 # PostgreSQL deparses the expressions it actually enforces. Checking both full
 # definitions also distinguishes a half-open timestamp range from a closed one.
+def _shape(definition):
+    """Constraint text with casts, brackets and spaces removed.
+
+    PostgreSQL prints the same WHERE clause with casts in different places
+    after a pg_dump restore, so the raw text cannot be compared exactly.
+    """
+    without_casts = re.sub(r"::(?:character varying|[a-z_]+)(?:\[\])?", "", definition or "")
+    return re.sub(r"[()\s]", "", without_casts)
+
+
 def fleet_guards_ready(db):
     from app.db.fleet_registry_schema import IDENTITY_CONSTRAINT
 
@@ -65,7 +77,7 @@ def fleet_guards_ready(db):
             "WHERE ((((status)::text = ANY ((ARRAY['APPROVED'::character varying, "
             "'AUTO_ACCEPTED'::character varying])::text[])) AND (revoked_at IS NULL)))"
         )
-        if definitions.get(name) != expected:
+        if _shape(definitions.get(name)) != _shape(expected):
             return False
     return bool(db.execute(text("""
         SELECT 1 FROM pg_trigger t JOIN pg_class r ON r.oid = t.tgrelid
