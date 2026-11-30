@@ -1,18 +1,22 @@
 from app.services.collection_pages import page_all
+import asyncio
 import json
 import logging
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional, Set
 
-from fastapi import APIRouter, Depends, Query, WebSocket, WebSocketDisconnect, HTTPException
-from jose import jwt
+from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, HTTPException
 from sqlalchemy.orm import Session, joinedload
+from starlette.websockets import WebSocketState
 
-from app.core.config import settings
+from app.db.models.crew_assignment import CrewAssignment
+from app.db.models.crew_profile import CrewProfile
+from app.db.models.vessel_call import VesselCall
 from app.db.models.chat import ChatMessage
 from app.db.models.port import Port
 from app.db.models.user import User
-from app.db.session import get_db
+from app.db.session import get_db, SessionLocal
+from app.services.chat_eligibility import NO_ACCESS, ChatAccess, chat_access
 from app.services.chat_moderation import moderate_message
 from app.services.moderation_logger import ModerationLogger
 from app.services.moderation_policy import PolicyVerdict, Decision, Category
@@ -91,12 +95,16 @@ def _message_is_editable(
     return current_time < expires_at
 
 
-def _serialize_message(message: ChatMessage) -> dict:
-    """Return the canonical message shape used by history and WebSockets."""
+def _serialize_message(message: ChatMessage, access: Optional[ChatAccess] = None) -> dict:
+    """Return the canonical message shape used by history and WebSockets.
+
+    With `access`, a reply preview whose parent lies outside the viewer's
+    authorized intervals is withheld (INFERRED: see chat_eligibility).
+    """
     edit_expires_at = _edit_expires_at(message)
     reply = message.reply_to
     reply_payload = None
-    if reply:
+    if reply and (access is None or access.can_see(reply.created_at)):
         reply_payload = {
             "id": reply.id,
             "user_id": reply.user_id,
@@ -127,19 +135,29 @@ def _message_query(db: Session):
     )
 
 
+def _crew_chat_enabled(db: Session) -> bool:
+    from app.db.models.chat_moderation_setting import ChatModerationSetting
+
+    setting = db.query(ChatModerationSetting).filter(ChatModerationSetting.id == 1).first()
+    return setting is None or setting.crew_chat_enabled is True
+
+
 class ConnectionManager:
     def __init__(self):
         self.active_connections: Dict[int, Set[WebSocket]] = {}
         self.active_users: Dict[int, Set[int]] = {}
+        self.connection_auth: Dict[WebSocket, tuple[int, str]] = {}
 
-    async def connect(self, websocket: WebSocket, port_id: int, user_id: int):
-        await websocket.accept()
+    async def connect(self, websocket: WebSocket, port_id: int, user_id: int, token: str,
+                      subprotocol: Optional[str] = None):
+        await websocket.accept(subprotocol=subprotocol)
         if port_id not in self.active_connections:
             self.active_connections[port_id] = set()
             self.active_users[port_id] = set()
 
         self.active_connections[port_id].add(websocket)
         self.active_users[port_id].add(user_id)
+        self.connection_auth[websocket] = (user_id, token)
         await self.broadcast_system_message(
             port_id,
             "user_joined",
@@ -152,7 +170,9 @@ class ConnectionManager:
             return
 
         connections.discard(websocket)
-        self.active_users[port_id].discard(user_id)
+        self.connection_auth.pop(websocket, None)
+        if not any(self.connection_auth.get(item, (None,))[0] == user_id for item in connections):
+            self.active_users[port_id].discard(user_id)
         if not connections:
             del self.active_connections[port_id]
             del self.active_users[port_id]
@@ -160,11 +180,53 @@ class ConnectionManager:
     def get_online_count(self, port_id: int) -> int:
         return len(self.active_users.get(port_id, set()))
 
-    async def broadcast_event(self, port_id: int, event_type: str, data: dict):
-        payload = json.dumps({"type": event_type, "data": data})
+    async def _authorized(self, websocket: WebSocket, port_id: int) -> ChatAccess:
+        """Current session, role, pause and port entitlement; falsy when denied."""
+        identity = self.connection_auth.get(websocket)
+        if identity is None:
+            return NO_ACCESS
+        user_id, token = identity
+        try:
+            with SessionLocal() as db:
+                user = get_user_from_token(token, db)
+                allowed = NO_ACCESS
+                if (user is not None and user.id == user_id
+                        and user.role == "crew" and _crew_chat_enabled(db)):
+                    allowed = chat_access(db, user, port_id)
+        except Exception:
+            logger.exception("Chat authorization check failed")
+            allowed = NO_ACCESS
+        if not allowed:
+            self.disconnect(websocket, port_id, user_id)
+            try:
+                await websocket.close(code=1008)
+            except Exception:
+                pass
+        return allowed
+
+    async def broadcast_event(
+        self,
+        port_id: int,
+        event_type: str,
+        data: Optional[dict] = None,
+        message: Optional[ChatMessage] = None,
+    ):
+        """Fan out to currently entitled sockets; a message only to recipients
+        whose intervals contain it, serialized per recipient."""
         for connection in list(self.active_connections.get(port_id, set())):
             try:
-                await connection.send_text(payload)
+                access = await self._authorized(connection, port_id)
+                if not access:
+                    continue
+                if message is not None:
+                    if not access.can_see(message.created_at):
+                        continue
+                    body = _serialize_message(message, access)
+                else:
+                    body = data
+                await connection.send_text(json.dumps({"type": event_type, "data": body}))
+            except WebSocketDisconnect:
+                pass  # peer already gone; its own endpoint loop exits and cleans up
             except Exception:
                 logger.exception("Failed to broadcast %s to port %s", event_type, port_id)
 
@@ -172,7 +234,10 @@ class ConnectionManager:
         payload = json.dumps({"type": "system", "event": event_type, "data": data})
         for connection in list(self.active_connections.get(port_id, set())):
             try:
-                await connection.send_text(payload)
+                if await self._authorized(connection, port_id):
+                    await connection.send_text(payload)
+            except WebSocketDisconnect:
+                pass  # peer already gone; its own endpoint loop exits and cleans up
             except Exception:
                 logger.exception("Failed to broadcast system event to port %s", port_id)
 
@@ -181,10 +246,20 @@ manager = ConnectionManager()
 
 
 @router.get("/channels")
-def get_channels(db: Session = Depends(get_db)):
-    """Fetch active ports as chat channels."""
+def get_channels(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """List only channels this crew member can enter."""
+    if current_user.role != "crew":
+        raise HTTPException(status_code=403, detail="Crew access required")
+    candidates = (
+        db.query(VesselCall.port_id)
+        .join(CrewAssignment, CrewAssignment.vessel_call_id == VesselCall.id)
+        .join(CrewProfile, CrewProfile.id == CrewAssignment.crew_profile_id)
+        .filter(CrewProfile.user_id == current_user.id, CrewAssignment.ended_at.is_(None))
+        .distinct()
+    )
+    eligible = [port_id for (port_id,) in candidates if chat_access(db, current_user, port_id)]
     ports = page_all(
-        db.query(Port).filter(Port.is_active == True),
+        db.query(Port).filter(Port.is_active.is_(True), Port.id.in_(eligible)),
         collection="routes_chat.get_channels.0",
         label="Channels",
     )  # noqa: E712
@@ -204,16 +279,30 @@ def get_chat_history(
     port_id: int,
     limit: int = 50,
     db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
 ):
-    """Fetch the latest messages for a channel, oldest first. Excludes deleted messages."""
+    """Fetch the latest messages for a channel, oldest first. Excludes deleted messages.
+
+    Only while currently entitled to the port, and only messages created inside
+    the caller's authorized intervals (chat_eligibility).
+    """
+    if current_user.role != "crew":
+        raise HTTPException(status_code=403, detail="Crew access required")
+    access = chat_access(db, current_user, port_id)
+    if not access:
+        raise HTTPException(status_code=403, detail="Not entitled to this port channel")
     messages = (
         _message_query(db)
-        .filter(ChatMessage.port_id == port_id, ChatMessage.deleted_at.is_(None))
+        .filter(
+            ChatMessage.port_id == port_id,
+            ChatMessage.deleted_at.is_(None),
+            access.created_at_filter(ChatMessage.created_at),
+        )
         .order_by(ChatMessage.created_at.desc())
         .limit(min(max(limit, 1), 100))
         .all()
     )
-    return [_serialize_message(message) for message in messages[::-1]]
+    return [_serialize_message(message, access) for message in messages[::-1]]
 
 
 @router.get("/moderation-config")
@@ -244,11 +333,9 @@ def get_moderation_config(
 
 def get_user_from_token(token: str, db: Session) -> Optional[User]:
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        email = payload.get("sub")
-        if not email:
-            return None
-        return db.query(User).filter(User.email == email).first()
+        from app.services.auth_sessions import resolve_session
+        resolved = resolve_session(db, token, "user")
+        return resolved[0] if resolved else None
     except Exception:
         logger.exception("WebSocket token decode failed")
         return None
@@ -277,15 +364,32 @@ def _owned_message(
     )
 
 
+CHAT_AUTH_SUBPROTOCOL = "heyports.auth"
+
+
+def _socket_credential(websocket: WebSocket) -> tuple[Optional[str], Optional[str]]:
+    """(token, subprotocol to accept). Browsers offer the subprotocols
+    ["heyports.auth", <token>] so the token stays out of the logged URL; the
+    legacy ?token= query is still accepted for already-loaded clients and is
+    redacted from uvicorn logs in app.main."""
+    offered = websocket.scope.get("subprotocols") or []
+    if len(offered) == 2 and offered[0] == CHAT_AUTH_SUBPROTOCOL:
+        return offered[1], CHAT_AUTH_SUBPROTOCOL
+    return websocket.query_params.get("token"), None
+
+
 @router.websocket("/ws/{port_id}")
 async def websocket_endpoint(
     websocket: WebSocket,
     port_id: int,
-    token: str = Query(...),
     db: Session = Depends(get_db),
 ):
-    user = get_user_from_token(token, db)
-    if not user:
+    token, subprotocol = _socket_credential(websocket)
+    user = get_user_from_token(token, db) if token else None
+    if not user or user.role != "crew":
+        await websocket.close(code=1008)
+        return
+    if not _crew_chat_enabled(db):
         await websocket.close(code=1008)
         return
 
@@ -298,13 +402,26 @@ async def websocket_endpoint(
         logger.error(f"🔴 PORT {port_id} NOT FOUND")
         await websocket.close(code=1008)
         return
+    if not chat_access(db, user, port_id):
+        await websocket.close(code=1008)
+        return
 
-    await manager.connect(websocket, port_id, user.id)
+    await manager.connect(websocket, port_id, user.id, token, subprotocol)
     logger.info("User %s connected to chat port %s", user.id, port_id)
 
     try:
-        while True:
-            raw_data = await websocket.receive_text()
+        # A failed send (e.g. the join broadcast to a peer that already left) or
+        # a policy close marks the socket disconnected; receive would then raise.
+        while websocket.application_state == WebSocketState.CONNECTED:
+            try:
+                raw_data = await asyncio.wait_for(websocket.receive_text(), timeout=30)
+            except asyncio.TimeoutError:
+                if not await manager._authorized(websocket, port_id):
+                    break
+                continue
+            access = await manager._authorized(websocket, port_id)
+            if not access:
+                break
             try:
                 data = json.loads(raw_data)
             except json.JSONDecodeError:
@@ -329,7 +446,7 @@ async def websocket_endpoint(
                     reply_to = None
                     if reply_to_id is not None:
                         reply_to = _owned_message(db, port_id, reply_to_id)
-                        if not reply_to or reply_to.deleted_at:
+                        if not reply_to or reply_to.deleted_at or not access.can_see(reply_to.created_at):
                             await _send_action_error(
                                 websocket,
                                 "The message you are replying to is no longer available.",
@@ -396,14 +513,14 @@ async def websocket_endpoint(
                         chat_message_id=new_message.id,
                     )
 
-                    payload = _serialize_message(
-                        _message_query(db).filter(ChatMessage.id == new_message.id).one()
+                    await manager.broadcast_event(
+                        port_id, "chat_message",
+                        message=_message_query(db).filter(ChatMessage.id == new_message.id).one(),
                     )
-                    await manager.broadcast_event(port_id, "chat_message", payload)
 
                 elif action == "message.edit":
                     message = _owned_message(db, port_id, data.get("message_id"))
-                    if not message or message.deleted_at:
+                    if not message or message.deleted_at or not access.can_see(message.created_at):
                         await _send_action_error(
                             websocket, "This message is no longer available.", "message_not_found"
                         )
@@ -488,14 +605,14 @@ async def websocket_endpoint(
                         chat_message_id=message.id,
                     )
 
-                    payload = _serialize_message(
-                        _message_query(db).filter(ChatMessage.id == message.id).one()
+                    await manager.broadcast_event(
+                        port_id, "message_updated",
+                        message=_message_query(db).filter(ChatMessage.id == message.id).one(),
                     )
-                    await manager.broadcast_event(port_id, "message_updated", payload)
 
                 elif action == "message.delete":
                     message = _owned_message(db, port_id, data.get("message_id"))
-                    if not message or message.deleted_at:
+                    if not message or message.deleted_at or not access.can_see(message.created_at):
                         await _send_action_error(
                             websocket, "This message is already deleted.", "message_not_found"
                         )
@@ -509,10 +626,10 @@ async def websocket_endpoint(
                     message.message = ""
                     message.deleted_at = datetime.now(timezone.utc)
                     db.commit()
-                    payload = _serialize_message(
-                        _message_query(db).filter(ChatMessage.id == message.id).one()
+                    await manager.broadcast_event(
+                        port_id, "message_deleted",
+                        message=_message_query(db).filter(ChatMessage.id == message.id).one(),
                     )
-                    await manager.broadcast_event(port_id, "message_deleted", payload)
 
                 else:
                     await _send_action_error(
@@ -525,6 +642,8 @@ async def websocket_endpoint(
                     websocket, "The chat action could not be completed.", "action_failed"
                 )
     except WebSocketDisconnect:
+        pass
+    finally:
         manager.disconnect(websocket, port_id, user.id)
         logger.info("User %s disconnected from chat port %s", user.id, port_id)
         await manager.broadcast_system_message(

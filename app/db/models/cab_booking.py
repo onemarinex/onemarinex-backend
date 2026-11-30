@@ -100,6 +100,11 @@ class CabBooking(Base):
     vehicle_name = Column(String, nullable=False)
     vehicle_category = Column(String(64), nullable=True)
     estimated_price = Column(Numeric(10, 2), nullable=False)
+    # F07-01/PD-05: pricing rule, rate and included duration frozen at crew
+    # submission; later price-table edits never reach this booking.
+    quote_snapshot = Column(JSON, nullable=True)
+    # F10-04: server-computed once at the first driver-confirmed port return.
+    final_fare = Column(Numeric(10, 2), nullable=True)
     distance_km = Column(Float, nullable=False)
 
     ride_type = Column(SQLEnum(RideType), nullable=True)
@@ -123,6 +128,12 @@ class CabBooking(Base):
     driver_accepted_at = Column(DateTime(timezone=True), nullable=True)
     trip_started_at = Column(DateTime(timezone=True), nullable=True)
     trip_completed_at = Column(DateTime(timezone=True), nullable=True)
+    # F09-03 / PD-07: first driver-confirmed port return (GPS, no geofence).
+    # Written once at completion and never overwritten; it is the fare cutoff,
+    # not proof of reboarding.
+    final_return_latitude = Column(Float, nullable=True)
+    final_return_longitude = Column(Float, nullable=True)
+    final_return_at = Column(DateTime(timezone=True), nullable=True)
 
     aggregator_id = Column(Integer, ForeignKey("aggregator_profiles.id"), nullable=True)
     provider = relationship("AggregatorProfile", foreign_keys=[provider_id])

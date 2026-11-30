@@ -7,9 +7,9 @@ compliance merely because the button exists".
 
 So the properties worth pinning are the negative ones. Asking erases nothing.
 Approving erases nothing. A refusal cannot be given without naming the lawful
-exception the requester is shown. And no module in this feature writes to any
-table it describes — which the last test checks by inspection, because a
-future edit that quietly added one would otherwise pass everything else.
+exception the requester is shown. Requesting and approving still erase nothing. Explicit staff fulfilment now
+erases survey source and publication links atomically; other erasure work
+remains manual. Published group totals remain unchanged.
 """
 
 import unittest
@@ -24,7 +24,7 @@ from sqlalchemy import text
 from app.api.v1 import routes_privacy as privacy
 from app.db.models.data_deletion import DataDeletionRequest
 from app.db.models.user import User
-from app.db.session import SessionLocal
+from app.db.session import SessionLocal, engine
 from app.services import data_deletion as deletion
 
 SUPERADMIN_ROLE = "superadmin"
@@ -36,6 +36,9 @@ def _uniq(p):
 
 class DeletionRequestTests(unittest.TestCase):
     def setUp(self):
+        if (engine.url.host, engine.url.port, engine.url.database, engine.url.username) != (
+                "127.0.0.1", 55957, "company_ops_fixture", "fixture"):
+            self.skipTest("Requires the designated disposable local privacy fixture")
         self.db = SessionLocal()
         self.person = User(email=_uniq("crew") + "@x.com", hashed_password="x", role="crew")
         self.other = User(email=_uniq("other") + "@x.com", hashed_password="x", role="crew")
@@ -78,23 +81,12 @@ class DeletionRequestTests(unittest.TestCase):
                 DataDeletionRequest.id == out.id).one().status,
             "APPROVED")
 
-    def test_no_module_in_this_feature_deletes_or_anonymises_anything(self):
-        """By inspection, because the other tests cannot see a new write.
-
-        The owner's answer forbids immediate destructive deletion and the
-        standing instruction forbids a deliverable that rewrites existing
-        production rows. Both are properties of the *code*, not of one run.
-        """
+    def test_request_and_approval_paths_never_erase_personal_data(self):
         import inspect
-
-        from app.services import data_deletion as service
-
-        for module in (service, privacy):
-            source = inspect.getsource(module)
-            for forbidden in (".delete()", "db.delete(", "DELETE FROM"):
-                self.assertNotIn(
-                    forbidden, source,
-                    f"{module.__name__} must not erase data; found {forbidden!r}")
+        for operation in (deletion.submit, deletion.approve, deletion.begin_review, deletion.cancel):
+            source = inspect.getsource(operation)
+            for forbidden in (".delete(", "db.delete(", "DELETE FROM", "erase_publication_links"):
+                self.assertNotIn(forbidden, source)
 
     # --- the request itself --------------------------------------------------
 
@@ -148,7 +140,7 @@ class DeletionRequestTests(unittest.TestCase):
         again = self._ask()
         self.assertEqual(again.status, "REQUESTED")
 
-    def test_fulfilment_is_recorded_not_performed(self):
+    def test_explicit_fulfilment_erases_survey_links_and_records_manual_work(self):
         out = self._ask()
         privacy.approve(out.id, privacy.AdminDecisionIn(reason="ok"),
                         db=self.db, current_user=self.admin)
@@ -157,6 +149,8 @@ class DeletionRequestTests(unittest.TestCase):
             db=self.db, current_user=self.admin)
         self.assertEqual(done.status, "FULFILLED")
         self.assertIsNotNone(done.fulfilled_at)
+        self.db.refresh(self.person)
+        self.assertTrue(self.person.welfare_publication_opt_out)
         self.assertIsNotNone(
             self.db.query(User).filter(User.id == self.person.id).first())
 

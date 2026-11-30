@@ -36,7 +36,6 @@ from app.services.historical_context import active_vessel_call, finish_vessel_ca
 from app.services.report_snapshots import canonical_payload, create_report_snapshot
 from app.services.vessel_lifecycle import (
     effective_vessel_status,
-    synchronize_vessel_lifecycle,
 )
 
 
@@ -110,23 +109,6 @@ def test_status_uses_server_time_and_five_hour_departing_window():
     vessel.status = "Archived"
     vessel.etd = now + timedelta(days=100)
     assert effective_vessel_status(vessel, now=now) == "Archived"
-
-
-def test_departure_finishes_call_at_etd_and_history_remains_agent_visible(db):
-    now = datetime.now(timezone.utc)
-    agent, agency, vessel, call = _agent_and_vessel(db, etd=now - timedelta(minutes=5))
-    changed = synchronize_vessel_lifecycle(db, [vessel], now=now)
-    db.flush()
-    assert changed
-    assert vessel.status == "Departed"
-    assert call.status == "DEPARTED"
-    assert call.ended_at == vessel.etd
-
-    history = get_agent_vessel_call_history(current_user=agent, db=db)
-    row = next(item for item in history if item["vessel_call_id"] == call.id)
-    assert row["vessel_name"] == vessel.name
-    assert row["status"] == "DEPARTED"
-    assert agency.id == call.agency_id
 
 
 def test_read_models_use_server_time_without_mutating_the_database(db):
@@ -505,9 +487,11 @@ def test_reconciliation_migration_preserves_audit_on_rollback():
     assert "pass" in source.split("def downgrade():", 1)[1]
 
 
-def test_lifecycle_script_uses_one_clock_and_rolls_back_dry_runs():
-    source = (ROOT / "scripts/sync_vessel_lifecycle.py").read_text()
-    assert "now = datetime.now(timezone.utc)" in source
-    assert "effective_vessel_status(vessel, now=now)" in source
-    assert "synchronize_vessel_lifecycle(db, vessels, now=now)" in source
-    assert source.count("db.rollback()") >= 3
+def test_legacy_maintenance_command_rejects_estimated_transitions():
+    import subprocess
+    import sys
+
+    result = subprocess.run([sys.executable, str(ROOT / "scripts/sync_vessel_lifecycle.py"), "--apply"],
+                            capture_output=True, text=True)
+    assert result.returncode != 0
+    assert "confirmed" in result.stderr

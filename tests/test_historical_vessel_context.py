@@ -200,6 +200,8 @@ def test_same_crew_two_agencies_keeps_each_sos_with_its_original_call(db):
     old_sos = _sos(db, crew_user, crew, old_context)
     old_incident = _incident(db, crew, old_context)
 
+    old_sos.status = "CLOSED"
+    db.flush()
     end_manifest_assignment(db, old_manifest)
     finish_vessel_call(db, old_vessel, status="DEPARTED")
     old_vessel.agent_id = None

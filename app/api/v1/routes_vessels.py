@@ -1,9 +1,9 @@
 from app.services.collection_pages import page_all
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import List, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from pydantic import BaseModel
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.db.models.vessel import Vessel
@@ -95,6 +95,7 @@ class CrewProfileOut(BaseModel):
         from_attributes = True
 
 class VesselIn(BaseModel):
+    expected_revision: Optional[datetime] = None
     name: str
     imo_number: str
     vessel_type: str
@@ -376,8 +377,10 @@ def _assignment_for_added_crew(
 ) -> CrewAssignment:
     """Return/create the one active membership for this person and call."""
 
+    from app.services.crew_movement import assignment_on_call_for_passport
     from app.services.historical_context import (
         active_vessel_call,
+        adoptable_for_manifest,
         assignment_for_manifest,
     )
 
@@ -419,30 +422,27 @@ def _assignment_for_added_crew(
             manifest_assignment.crew_profile_id = profile.id
         return manifest_assignment
 
-    if profile is not None:
-        identity_assignment = (
-            db.query(CrewAssignment)
-            .filter(
-                CrewAssignment.vessel_call_id == call.id,
-                CrewAssignment.crew_profile_id == profile.id,
-                CrewAssignment.ended_at.is_(None),
-            )
-            .first()
+    # G01: a person signed on before the manifest row existed holds an open
+    # assignment with no manifest row. Adopt that exact assignment (H20)
+    # instead of refusing; anything else on this call is a real conflict.
+    identity_assignment = (
+        db.query(CrewAssignment)
+        .filter(
+            CrewAssignment.vessel_call_id == call.id,
+            CrewAssignment.crew_profile_id == profile.id,
+            CrewAssignment.ended_at.is_(None),
         )
-    else:
-        passport = normalize_passport_number(crew.passport_number)
-        identity_assignment = (
-            db.query(CrewAssignment)
-            .filter(
-                CrewAssignment.vessel_call_id == call.id,
-                CrewAssignment.crew_profile_id.is_(None),
-                CrewAssignment.ended_at.is_(None),
-                normalized_passport_expression(CrewAssignment.passport_number)
-                == passport,
-            )
-            .first()
-        )
-    if identity_assignment is not None:
+        .first()
+        if profile is not None
+        else None
+    )
+    passport_holder = assignment_on_call_for_passport(
+        db, vessel_call_id=call.id, passport_number=crew.passport_number
+    )
+    held = [row for row in (identity_assignment, passport_holder) if row is not None]
+    if any(not adoptable_for_manifest(row, crew, profile) for row in held) or (
+        len({row.id for row in held}) > 1
+    ):
         raise _add_crew_conflict(
             "This crew identity is already assigned to the vessel call through "
             "another manifest entry"
@@ -453,6 +453,11 @@ def _assignment_for_added_crew(
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Unable to create an active crew assignment for this vessel",
+        )
+    if held and assignment.id != held[0].id:  # Defensive: adopt exactly that row.
+        raise _add_crew_conflict(
+            "This crew identity is already assigned to the vessel call through "
+            "another manifest entry"
         )
     return assignment
 
@@ -852,6 +857,7 @@ def get_crew_profile(hp_id: str, current_user: User = Depends(get_current_user),
     }
 
 class VesselOut(BaseModel):
+    edit_revision: Optional[datetime] = None
     id: int
     name: str
     imo_number: str
@@ -867,6 +873,15 @@ class VesselOut(BaseModel):
     eta: Optional[datetime] = None
     etd: Optional[datetime] = None
     status: str
+    open_call_id: Optional[int] = None
+    actual_revision: int = 0
+    # TZ-02: the latest call's port and its zone, so clients convert per record.
+    port_name: Optional[str] = None
+    call_port_timezone: Optional[str] = None
+    actual_arrival: Optional[datetime] = None
+    arrival_timezone: Optional[str] = None
+    actual_departure: Optional[datetime] = None
+    departure_timezone: Optional[str] = None
     agency_mapping_context: Optional[str] = None
     agency_mapping_call_id: Optional[int] = None
     # One expiry for the whole crew of this port call; crew may override.
@@ -890,9 +905,17 @@ def vessel_out(vessel: Vessel) -> VesselOut:
     agency_name = output.agency_name
     if not agency_name and vessel.agent and getattr(vessel.agent, "agent_profile", None):
         agency_name = vessel.agent.agent_profile.agency_name
+    from sqlalchemy.orm import object_session
+    from app.services.port_time import call_port_timezone
+
+    session = object_session(vessel)
     return output.model_copy(
         update={
+            "port_name": last_call.port_name if last_call else None,
+            "call_port_timezone": call_port_timezone(session, last_call) if session else None,
             "agency_name": agency_name,
+            "open_call_id": last_call.id if last_call and last_call.ended_at is None else None,
+            "actual_revision": 1 if last_call and last_call.status == "ARRIVED" else 0,
             "crew_count": vessel.total_crew,
             "total_crew": vessel.total_crew,
             "status": status,
@@ -925,31 +948,42 @@ def _vessel_by_imo(db: Session, imo_number):
     " 9617741 ". Comparing raw strings would miss the match and let the unique
     constraint reject the insert instead.
     """
-    compact = "".join((imo_number or "").upper().split())
-    if not compact:
-        return None
+    # Called with a validated canonical IMO by all three creation paths.
+    if db.get_bind().dialect.name == "postgresql":
+        from app.services.company_fleet_identity import lock_identity
+        lock_identity(db, imo_number)
+    candidates = [imo_number, *(f"IMO{sep}{imo_number}" for sep in ("", "-", ":", "."))]
+    stored = func.upper(Vessel.imo_number)
+    for separator in (" ", "\t", "\r", "\n"):
+        stored = func.replace(stored, separator, "")
+    matches = db.query(Vessel).filter(stored.in_(candidates)).limit(2).all()
+    if len(matches) > 1:
+        raise HTTPException(409, "Multiple vessel records match this IMO. A master review is required.")
+    return matches[0] if matches else None
 
-    # Match the value as typed, and the same value with an "IMO" prefix added
-    # or removed — but only when what remains is the number itself. Stripping
-    # the three letters unconditionally would corrupt any identifier that
-    # merely begins with them rather than being prefixed by them.
-    candidates = {compact}
-    if compact.startswith("IMO"):
-        rest = compact[3:].lstrip("-:.")
-        if rest.isdigit():
-            candidates.add(rest)
-    elif compact.isdigit():
-        candidates.add(f"IMO{compact}")
 
-    return (
-        db.query(Vessel)
-        .filter(
-            func.replace(func.upper(func.trim(Vessel.imo_number)), " ", "").in_(
-                sorted(candidates)
-            )
-        )
-        .first()
-    )
+def _check_edit_revision(vessel, expected):
+    from app.services.vessel_lifecycle import _aware_utc
+
+    previous = _aware_utc(vessel.edit_revision) if vessel.edit_revision else None
+    if expected is not None and _aware_utc(expected) != previous:
+        raise HTTPException(409, "The vessel has changed. Reload its details before saving.")
+    now = datetime.now(timezone.utc)
+    vessel.updated_at = max(now, previous + timedelta(microseconds=1)) if previous else now
+
+
+def _canonical_master_imo(value, current: Optional[str] = None) -> str:
+    """D01-R01/G05: master writes use the same 7-digit check-digit IMO as
+    company declarations. An edit that resubmits a stored legacy value
+    unchanged is allowed (LEGACY-IMO: no forced remediation of old rows)."""
+    if current is not None and value == current:
+        return current
+    from app.services.company_fleet_declarations import imo
+
+    try:
+        return imo(value)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 def _start_return_call(db: Session, vessel: Vessel, body, *, agent_id, agency_name):
@@ -963,13 +997,10 @@ def _start_return_call(db: Session, vessel: Vessel, body, *, agent_id, agency_na
     current, so an agent who submits twice is told what is already open rather
     than quietly given a duplicate.
     """
-    from app.services.historical_context import active_vessel_call
-    from app.services.vessel_lifecycle import synchronize_vessel_lifecycle
+    from app.services.historical_context import active_vessel_call, raw_open_vessel_call
 
-    # Close an unsynchronized elapsed call using its original ETD before the
-    # authorized return transition changes the canonical voyage dates.
-    synchronize_vessel_lifecycle(db, [vessel])
-    open_call = active_vessel_call(db, vessel, create=False)
+    vessel = db.query(Vessel).filter_by(id=vessel.id).with_for_update().populate_existing().one()
+    open_call = raw_open_vessel_call(db, vessel)
     if open_call is not None:
         started = open_call.started_at.strftime("%d %b %Y") if open_call.started_at else "an earlier date"
         raise HTTPException(
@@ -1023,8 +1054,7 @@ def _start_return_call(db: Session, vessel: Vessel, body, *, agent_id, agency_na
     vessel.status = "Active"
     db.flush()
 
-    active_vessel_call(db, vessel, allow_new_call=True)
-    synchronize_vessel_lifecycle(db, [vessel])
+    active_vessel_call(db, vessel, allow_new_call=True, scheduled=True)
     db.commit()
     db.refresh(vessel)
     return vessel
@@ -1045,6 +1075,7 @@ def create_vessel(body: VesselIn, current_user: User = Depends(get_current_user)
     # new port call against it — it does not create a second vessel, which the
     # unique IMO constraint would refuse anyway with a message that told the
     # agent nothing about why.
+    body.imo_number = _canonical_master_imo(body.imo_number)
     returning = _vessel_by_imo(db, body.imo_number)
     if returning is not None:
         return _start_return_call(
@@ -1069,10 +1100,8 @@ def create_vessel(body: VesselIn, current_user: User = Depends(get_current_user)
     try:
         db.flush()
         from app.services.historical_context import active_vessel_call
-        from app.services.vessel_lifecycle import synchronize_vessel_lifecycle
 
-        active_vessel_call(db, vessel)
-        synchronize_vessel_lifecycle(db, [vessel])
+        active_vessel_call(db, vessel, scheduled=True)
         db.commit()
         db.refresh(vessel)
     except Exception as e:
@@ -1088,15 +1117,16 @@ def create_vessel(body: VesselIn, current_user: User = Depends(get_current_user)
 def update_vessel(vessel_id: int, body: VesselIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if current_user.role not in {"agent", "superadmin"}:
         raise HTTPException(status_code=403, detail="Only agents or superadmins can edit vessels")
-    vessel = db.query(Vessel).filter(Vessel.id == vessel_id).first()
+    vessel = db.query(Vessel).filter(Vessel.id == vessel_id).with_for_update().populate_existing().first()
     if not vessel:
         raise HTTPException(status_code=404, detail="Vessel not found")
     
     if current_user.role == "agent" and vessel.agent_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized to edit this vessel")
         
+    _check_edit_revision(vessel, body.expected_revision)
     vessel.name = body.name
-    vessel.imo_number = body.imo_number
+    vessel.imo_number = _canonical_master_imo(body.imo_number, vessel.imo_number)
     vessel.vessel_type = body.vessel_type
     vessel.berth_assignment = body.berth_assignment
     vessel.flag = body.flag
@@ -1106,10 +1136,8 @@ def update_vessel(vessel_id: int, body: VesselIn, current_user: User = Depends(g
     vessel.eta = body.eta
     vessel.etd = body.etd
     from app.services.historical_context import refresh_active_vessel_call
-    from app.services.vessel_lifecycle import synchronize_vessel_lifecycle
 
     refresh_active_vessel_call(db, vessel)
-    synchronize_vessel_lifecycle(db, [vessel])
         
     try:
         db.commit()
@@ -1240,7 +1268,7 @@ def get_agent_vessel_call_history(
             or_(
                 VesselCall.ended_at.isnot(None),
                 VesselCall.status.in_(["DEPARTED", "ARCHIVED", "REASSIGNED"]),
-                Vessel.etd <= func.now(),
+                and_(VesselCall.status.notin_(("SCHEDULED", "ARRIVED")), Vessel.etd <= func.now()),
             ),
         )
         .order_by(
@@ -1269,6 +1297,7 @@ def get_agent_vessel_call_history(
     sos_counts = _counts(CrewSos)
     report_counts = _counts(ReportSnapshot)
     output = []
+    from app.services.port_time import call_port_timezone
     for call in calls:
         call_status = call.status
         if (
@@ -1284,6 +1313,7 @@ def get_agent_vessel_call_history(
             "imo_number": call.imo_number,
             "flag": call.flag,
             "port_name": call.port_name,
+            "port_timezone": call_port_timezone(db, call),
             "eta": call.eta,
             "etd": call.etd,
             "started_at": call.started_at,
@@ -1301,12 +1331,7 @@ def get_vessel_details(vessel_id: int, current_user: User = Depends(get_current_
     vessel = db.query(Vessel).filter(Vessel.id == vessel_id, Vessel.agent_id == current_user.id).first()
     if not vessel:
         raise HTTPException(status_code=404, detail="Vessel not found")
-    from app.services.vessel_lifecycle import synchronize_vessel_lifecycle
-
-    if synchronize_vessel_lifecycle(db, [vessel]):
-        db.commit()
-        db.refresh(vessel)
-    return vessel
+    return vessel_out(vessel)
 
 @router.get("/{vessel_id}/crew", response_model=List[CrewMemberOut])
 def get_crew_manifest(vessel_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -1643,13 +1668,13 @@ def unlink_vessel_from_agent(
     from app.db.models.agent_roster_event import AgentRosterEvent
     from app.services.historical_context import finish_vessel_call
 
+    finish_vessel_call(db, vessel, status="ARCHIVED")
     db.add(AgentRosterEvent(
         actor_user_id=current_user.id,
         vessel_id=vessel.id,
         action="VESSEL_UNLINKED",
         subject_name=vessel.name,
     ))
-    finish_vessel_call(db, vessel, status="ARCHIVED")
     vessel.agent_id = None
     vessel.status = "Archived"
     db.commit()

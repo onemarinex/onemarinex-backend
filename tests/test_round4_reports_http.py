@@ -3,7 +3,8 @@ import copy
 import hashlib
 import json
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 from urllib.parse import urlencode
 
 import test_company_operations_http as fixture
@@ -11,10 +12,12 @@ import test_welfare_feedback_http as welfare_fixture
 import test_round3_welfare_http as round3_fixture
 from app.api.v1 import routes_company_reports as reports
 from app.api.v1.routes_welfare import statistics
+from app.services.welfare_publication import activate, freeze_next_month
 from app.db.models.company_disclosure import CompanyManagementReport
 from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.crew_profile import CrewProfile
 from app.db.models.port import Port
+from app.db.models.port_rule import PortRule
 from app.db.models.shipping_company import VesselRoleClaim
 from app.db.models.vessel import Vessel
 from app.db.models.vessel_call import VesselCall
@@ -32,17 +35,31 @@ class Round4ReportsHTTP(unittest.TestCase):
     populate = round3_fixture.Round3WelfareHTTP.populate
 
     def setUp(self):
+        clock = patch.object(fixture, "NOW", datetime(2026, 10, 15, 12, tzinfo=timezone.utc))
+        clock.start()
+        self.addCleanup(clock.stop)
         welfare_fixture.WelfareHTTP.setUp(self)
         self.client.app.include_router(reports.router, prefix=BASE)
+        self.db.add(PortRule(port_name=self.port.name, timezone="Asia/Kolkata"))
+        self.db.flush()
+        activate(self.db, datetime(2026, 9, 15, tzinfo=timezone.utc))
+        self.db.commit()
+
+    def publish(self):
+        # Explicit offline fixture release, after source setup and before reads.
+        freeze_next_month(self.db, datetime(2026, 11, 1, tzinfo=timezone.utc))
+        self.db.commit()
 
     def report_body(self, **extra):
         return dict(report_type="WELFARE", start="2026-10-01T00:00:00Z",
                     end="2026-11-01T00:00:00Z", **extra)
 
     def preview(self, **extra):
+        self.publish()
         return self.request("POST", BASE + "/preview", self.admin, self.report_body(**extra)).json()
 
     def dashboard(self, **extra):
+        self.publish()
         return self.request("GET", "/api/v1/shipping-company/welfare-intelligence/summary?" + urlencode(
             dict(start="2026-10-01T00:00:00Z", end="2026-11-01T00:00:00Z", **extra)), self.admin).json()
 
@@ -50,6 +67,7 @@ class Round4ReportsHTTP(unittest.TestCase):
         original = self.db.query(WelfareFeedback).order_by(WelfareFeedback.id).all()
         other, _ = self.person(5)
         port = Port(name="Other authorized port", code="round4-other")
+        self.db.add(PortRule(port_name=port.name, timezone="Asia/Kolkata"))
         vessel = Vessel(name="Other authorized vessel", imo_number="ROUND4-OTHER", vessel_type="Bulk Carrier", status="Active", agent_id=self.agent.id)
         self.db.add_all([port, vessel]); self.db.flush()
         self.db.add(VesselRoleClaim(company_id=self.company.id, vessel_id=vessel.id, role="ISM_MANAGER", effective_start=fixture.JAN, status="APPROVED"))
@@ -84,12 +102,14 @@ class Round4ReportsHTTP(unittest.TestCase):
                 if chart["section"] in ("obstacles", "crew_experience"):
                     self.assertTrue(all(row["value"] is None for row in chart["items"]))
 
-    def test_changed_global_cohort_blocks_saved_json_pdf_and_csv_without_rewriting(self):
+    def test_changed_call_scope_blocks_old_report_without_rewriting_frozen_survey(self):
         self.populate()
+        self.publish()
         saved = self.request("POST", BASE, self.admin, self.report_body(), 201).json()
         original = copy.deepcopy(saved["payload"])
         self.request("GET", BASE + f"/{saved['id']}/preview.pdf", self.admin)
         self.overlap()
+        self.assertEqual(self.preview()["survey"], original["survey"])
         for suffix in ("", "/preview.pdf", "/export?format=pdf", "/export?format=csv"):
             self.request("GET", BASE + f"/{saved['id']}" + suffix, self.admin, status=403)
         self.db.expire_all()
@@ -100,6 +120,7 @@ class Round4ReportsHTTP(unittest.TestCase):
 
     def test_unsafe_legacy_snapshot_cannot_bypass_current_publication_policy(self):
         self.populate(); self.overlap()
+        self.publish()
         saved = self.request("POST", BASE, self.admin, self.report_body(port_id=self.port.id), 201).json()
         row = self.db.get(CompanyManagementReport, saved["id"])
         legacy = copy.deepcopy(row.payload)
@@ -113,9 +134,32 @@ class Round4ReportsHTTP(unittest.TestCase):
         for suffix in ("", "/preview.pdf", "/export?format=csv"):
             self.request("GET", BASE + f"/{saved['id']}" + suffix, self.admin, status=403)
 
-    def test_equal_totals_with_different_people_do_not_revalidate_old_release(self):
+    def test_older_policy_snapshots_are_blocked_at_every_saved_read_sink(self):
+        self.populate()
+        self.publish()
+        saved = self.request("POST", BASE, self.admin, self.report_body(), 201).json()
+        original = copy.deepcopy(saved["payload"])
+        for version in (None, 1):
+            with self.subTest(version=version):
+                legacy = copy.deepcopy(original)
+                if version is None:
+                    legacy.pop("survey_publication_policy", None)
+                else:
+                    legacy["survey_publication_policy"] = version
+                row = self.db.get(CompanyManagementReport, saved["id"])
+                row.payload = legacy
+                row.payload_sha256 = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
+                self.db.commit()
+                for suffix in ("", "/preview.pdf", "/export?format=pdf", "/export?format=csv"):
+                    self.request("GET", BASE + f"/{saved['id']}" + suffix, self.admin, status=403)
+                self.db.refresh(row)
+                self.assertEqual(row.payload, legacy)
+        self.assertEqual(self.request("GET", BASE, self.admin).json()["total"], 1)
+
+    def test_source_deletion_and_replacement_cannot_rewrite_frozen_release(self):
         from app.services.company_report_data import welfare_projection
         self.populate()
+        self.publish()
         saved = self.request("POST", BASE, self.admin, self.report_body(), 201).json()
         self.db.query(WelfareFeedback).delete(); self.db.commit()
         for n in range(5, 10):
@@ -125,17 +169,20 @@ class Round4ReportsHTTP(unittest.TestCase):
             self.request("POST", "/api/v1/crew/welfare-feedback", user, body, 201)
         current = self.preview()
         self.assertEqual(welfare_projection(saved["payload"]), welfare_projection(current))
-        self.assertNotEqual(saved["payload"]["survey_publication_fingerprint"], current["survey_publication_fingerprint"])
-        self.request("GET", BASE + f"/{saved['id']}/export?format=csv", self.admin, status=403)
+        self.assertEqual(saved["payload"]["survey_publication_fingerprint"], current["survey_publication_fingerprint"])
+        self.request("GET", BASE + f"/{saved['id']}/export?format=csv", self.admin)
 
     def test_partial_day_report_labels_canonical_monthly_survey_coverage(self):
         self.populate()
         body = self.report_body()
         body.update(start="2026-10-15T12:00:00Z", end="2026-10-16T00:00:00Z")
+        self.publish()
         report = self.request("POST", BASE + "/preview", self.admin, body).json()
         self.assertEqual(datetime.fromisoformat(report["period"]["start"]), datetime.fromisoformat(body["start"].replace("Z", "+00:00")))
-        self.assertTrue(report["survey"]["period"]["start"].startswith("2026-10-01"))
-        self.assertTrue(report["survey"]["period"]["end"].startswith("2026-11-01"))
+        period = next(row for row in report["survey"]["port_periods"] if row["port_id"] == self.port.id)
+        self.assertEqual(period["timezone"], "Asia/Kolkata")
+        self.assertTrue(period["start"].startswith("2026-10-01"))
+        self.assertTrue(period["end"].startswith("2026-11-01"))
         self.assertEqual(report["survey"]["respondents"], 5)
 
     def test_unknown_port_is_separate_and_never_reuses_all_ports_survey(self):
@@ -152,15 +199,17 @@ class Round4ReportsHTTP(unittest.TestCase):
         self.assertIsNone(row["respondents"])
         self.assertIn("separately from named ports", report["findings"][0])
 
-    def test_no_response_csv_and_safe_saved_snapshot_remain_available(self):
+    def test_protected_empty_csv_and_current_saved_snapshot_remain_available(self):
+        self.publish()
         saved = self.request("POST", BASE, self.admin, self.report_body(), 201).json()
-        self.assertEqual(saved["payload"]["survey"]["status"], "no_responses")
+        self.assertEqual(saved["payload"]["survey"]["status"], "insufficient_sample")
+        self.assertIsNone(saved["payload"]["survey"]["respondents"])
         preview = self.request("GET", BASE + f"/{saved['id']}/preview.pdf", self.admin)
         download = self.request("GET", BASE + f"/{saved['id']}/export?format=pdf", self.admin)
         self.assertEqual(preview.content, download.content)
         csv = self.request("GET", BASE + f"/{saved['id']}/export?format=csv", self.admin).text
-        self.assertIn("No responses", csv)
-        self.assertNotIn("Crew survey,Withheld", csv)
+        self.assertIn("Crew survey,Withheld under survey privacy rules.", csv)
+        self.assertNotIn("Crew survey,No responses", csv)
 
     def test_barriers_rank_positive_counts_before_alphabetical_zero_categories(self):
         self.populate(barriers=["transport_unavailable"])
@@ -190,19 +239,23 @@ class Round4ReportsHTTP(unittest.TestCase):
         self.db.commit()
         self.assertEqual(self.dashboard()["respondents"], 6)
         body = self.report_body(); body.update(report_type="CALL", call_id=self.call.id)
+        self.publish()
         report = self.request("POST", BASE+"/preview", self.admin, body).json()
         self.assertTrue(report["survey"]["suppressed"])
         self.assertIsNone(report["survey"]["respondents"])
 
-    def test_exact_call_with_complete_canonical_cells_keeps_safe_figures(self):
+    def test_exact_call_survey_is_withheld_even_with_complete_source_cell(self):
         self.populate()
         body = self.report_body(); body.update(report_type="CALL", call_id=self.call.id)
+        self.publish()
         report = self.request("POST", BASE+"/preview", self.admin, body).json()
-        self.assertEqual(report["survey"]["respondents"], 5)
-        self.assertFalse(report["survey"]["suppressed"])
+        self.assertIsNone(report["survey"]["respondents"])
+        self.assertTrue(report["survey"]["suppressed"])
 
-    def test_unanswered_question_csv_stays_distinct_from_small_answer_sample(self):
+    def test_unanswered_question_csv_uses_protected_state(self):
         self.populate()
+        self.publish()
         saved = self.request("POST", BASE, self.admin, self.report_body(), 201).json()
         csv = self.request("GET", BASE + f"/{saved['id']}/export?format=csv", self.admin).text
-        self.assertIn("Satisfaction,No responses", csv)
+        self.assertIn("Satisfaction,Withheld under survey privacy rules.", csv)
+        self.assertNotIn("Satisfaction,No responses", csv)

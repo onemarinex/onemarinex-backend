@@ -103,23 +103,25 @@ EVENT_DICTIONARY: dict[str, EventTime] = {
     "shore_pass_exit": EventTime(
         family="shore_pass_exit",
         table="shore_passes",
-        column="out_time",
-        quality=Quality.RECORDED_NOT_OCCURRED,
+        column=None,  # shore_passes.out_time: legacy app verification only
+        quality=Quality.UNAVAILABLE,
         caveat=(
-            "Recorded by a person at the gate, so it is a recording of an exit "
-            "rather than a measurement of one. Only trustworthy where the pass "
-            "is correctly call-attributed."
+            "Legacy app verification, zero movement evidence. The only writer "
+            "was the old app-verify endpoint (out_time = verification time) "
+            "until F06-09 stopped it; no gate ever recorded an exit here. "
+            "Displayed as 'App pass verified (legacy, not movement)'."
         ),
     ),
     "shore_pass_return": EventTime(
         family="shore_pass_return",
         table="shore_passes",
-        column="in_time",
-        quality=Quality.RECORDED_NOT_OCCURRED,
+        column=None,  # shore_passes.in_time: legacy app verification only
+        quality=Quality.UNAVAILABLE,
         caveat=(
-            "Same as the exit, and thinner: of 8 passes in the development "
-            "database, in_time is set on none. Absence is not a return that "
-            "did not happen; it is a return nobody wrote down."
+            "Legacy app verification, zero movement evidence: the old "
+            "app-verify endpoint copied the pass expiry into in_time. It is "
+            "never a return aboard, and its absence is not a crew member "
+            "still ashore."
         ),
     ),
     "incident_occurred": EventTime(

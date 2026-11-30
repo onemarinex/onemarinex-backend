@@ -10,7 +10,7 @@ from app.db.session import get_db
 from app.db.models.user import User
 from app.db.models.order import Order
 from app.db.models.vendor_profile import VendorProfile
-from app.services.auth import decode_subject
+from app.services.auth_sessions import resolve_session
 
 from typing import List, Optional, Literal
 from datetime import datetime
@@ -27,13 +27,10 @@ def get_current_user(
     if not authorization or not authorization.lower().startswith("bearer "):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Missing bearer token")
     token = authorization.split(" ", 1)[1].strip()
-    email = decode_subject(token)
-    if not email:
+    resolved = resolve_session(db, token, "user")
+    if not resolved:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-    user = db.query(User).filter(User.email == email).first()
-    if not user:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
-    return user
+    return resolved[0]
 
 # ---- Schemas ----
 class QuoteItemOut(BaseModel):

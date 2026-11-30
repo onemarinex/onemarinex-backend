@@ -46,6 +46,7 @@ class AgencyRulesScopingTests(unittest.TestCase):
 
         self.db.add(PortRule(
             port_name=PORT,
+            timezone="Asia/Kolkata",
             rules=[{"title": "Port gate", "description": "Closes at 18:00",
                     "icon_type": "time"}],
         ))

@@ -3,7 +3,7 @@
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import or_, func, literal, cast, String, DateTime, select
+from sqlalchemy import case, or_, func, literal, cast, String, DateTime, select
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.db.models.shipping_company import VesselRoleClaim
@@ -40,6 +40,10 @@ def reporting_window(period_start=None, period_end=None):
     return Period(period_start.astimezone(UTC), period_end.astimezone(UTC))
 
 
+def _legacy_departure_estimate():
+    return case((VesselCall.status.notin_(("ARRIVED", "SAILED", "SCHEDULED")), VesselCall.etd), else_=None)
+
+
 def filter_calls(query, *, period=None, port_id=None, vessel_id=None, country=None):
     if port_id is not None:
         query = query.filter(VesselCall.port_id == port_id)
@@ -53,7 +57,7 @@ def filter_calls(query, *, period=None, port_id=None, vessel_id=None, country=No
             select(PortGeography.port_id).where(PortGeography.country_code == code)))
     if period:
         query = query.filter(VesselCall.started_at < period.end,
-            func.coalesce(VesselCall.ended_at, VesselCall.etd, datetime.now(UTC)) > period.start)
+            func.coalesce(VesselCall.ended_at, _legacy_departure_estimate(), datetime.now(UTC)) > period.start)
     return query
 
 
@@ -64,7 +68,7 @@ def calls_query(db, company_id, active=False):
         claim_matches_vessel(VesselCall.vessel_id),
         VesselRoleClaim.status.in_(("APPROVED", "AUTO_ACCEPTED")),
         VesselRoleClaim.revoked_at.is_(None),
-        VesselRoleClaim.effective_start < func.least(func.coalesce(VesselCall.ended_at, now), func.coalesce(VesselCall.etd, now), now),
+        VesselRoleClaim.effective_start < func.least(func.coalesce(VesselCall.ended_at, now), func.coalesce(_legacy_departure_estimate(), now), now),
         or_(
             VesselRoleClaim.effective_end.is_(None),
             VesselRoleClaim.effective_end > VesselCall.started_at,
@@ -78,10 +82,26 @@ def calls_query(db, company_id, active=False):
                 VesselRoleClaim.effective_end > now,
             ),
         )
-    query = db.query(VesselCall).filter(claims.exists(), VesselCall.started_at <= now)
+    query = db.query(VesselCall).filter(claims.exists(), VesselCall.started_at <= now, VesselCall.status != "SCHEDULED")
     if active:
-        query = query.filter(current_call_predicate(now))
+        query = query.filter(or_(current_call_predicate(now), open_operation_predicate()))
     return query
+
+
+def open_operation_predicate():
+    """G10 (D02/D03): a call leaving current operations (elapsed estimate or
+    recorded departure) stays on the current list while a ride on it is under
+    way or an SOS bound to it is still open, so the exception is not hidden."""
+    from app.db.models.crew_sos import CrewSos
+
+    ride = select(CabBooking.id).where(
+        CabBooking.vessel_call_id == VesselCall.id,
+        CabBooking.status.in_((BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS)),
+    ).correlate(VesselCall).exists()
+    sos = select(CrewSos.id).where(
+        CrewSos.vessel_call_id == VesselCall.id, CrewSos.status.in_(("ACTIVE", "ACKNOWLEDGED")),
+    ).correlate(VesselCall).exists()
+    return or_(ride, sos)
 
 
 def selected_call(db, company_id, call_id):
@@ -164,15 +184,11 @@ def call_metrics(db, company_id, call, reporting_period=None):
 
 def call_out(db, company_id, call, metrics=True, reporting_period=None):
     now = datetime.now(UTC)
-    known_ends = [aware(value) for value in (call.ended_at, call.etd) if value is not None and aware(value) <= now]
+    estimate = None if call.status in {"ARRIVED", "SAILED"} else call.etd
+    known_ends = [aware(value) for value in (call.ended_at, estimate) if value is not None and aware(value) <= now]
     port = db.get(Port, call.port_id) if call.port_id else None
-    rule = (
-        db.query(PortRule)
-        .filter(PortRule.port_name.in_([port.code, port.name]))
-        .first()
-        if port
-        else None
-    )
+    from app.services.port_time import strict_port_timezone
+    port_zone = strict_port_timezone(db, port_id=call.port_id, port_name=(port.name if port else call.port_name))
     agency = call.agency_name
     if not agency and call.agency is not None:
         agency = call.agency.agency_name
@@ -195,8 +211,9 @@ def call_out(db, company_id, call, metrics=True, reporting_period=None):
         "effective_ended_at": min(known_ends) if known_ends else None,
         "status": call.status if call_is_current(call) else (str(call.status).upper() if str(call.status).upper() in {"ARCHIVED", "REASSIGNED"} else "DEPARTED"),
         "current_port_call": call_is_current(call),
-        "timezone": rule.timezone if rule and rule.timezone else "UTC",
-        "timezone_recorded": bool(rule and rule.timezone),
+        "timezone": port_zone,
+        "port_timezone": port_zone,
+        "timezone_recorded": bool(port_zone),
     }
     if metrics:
         out["metrics"] = call_metrics(db, company_id, call, reporting_period)

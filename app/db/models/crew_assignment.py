@@ -1,4 +1,6 @@
-from sqlalchemy import Boolean, Column, DateTime, ForeignKey, Index, Integer, String, text
+from datetime import datetime, timezone
+
+from sqlalchemy import event, inspect, Boolean, Column, DateTime, ForeignKey, Index, Integer, String, text
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -88,6 +90,10 @@ class CrewAssignment(Base):
     emergency_email = Column(String(255), nullable=True)
     shore_pass_eligible = Column(Boolean, nullable=False, default=False, server_default="false")
 
+    # Option B (owner): NULL on rows that predate the column, so their chat
+    # window starts at the assignment's own start; new rows record the binding.
+    chat_binding_at = Column(DateTime(timezone=True), nullable=True,
+                             default=lambda: datetime.now(timezone.utc))
     started_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     ended_at = Column(DateTime(timezone=True), nullable=True)
     # When an agent *confirmed* the movement, which is not the same as when
@@ -103,3 +109,10 @@ class CrewAssignment(Base):
     vessel_call = relationship("VesselCall", back_populates="crew_assignments")
     crew_profile = relationship("CrewProfile")
     vessel_crew = relationship("VesselCrew")
+
+
+@event.listens_for(CrewAssignment, "before_update")
+def _record_changed_chat_binding(mapper, connection, assignment):
+    attrs = inspect(assignment).attrs
+    if any(attrs[key].history.has_changes() for key in ("crew_profile_id", "vessel_call_id", "source")):
+        assignment.chat_binding_at = datetime.now(timezone.utc)

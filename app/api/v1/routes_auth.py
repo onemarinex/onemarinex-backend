@@ -19,12 +19,9 @@ from app.db.models.user import User
 from app.services.auth import (
     get_password_hash,
     verify_password,
-    create_access_token,
-    create_refresh_token,
-    decode_subject,
-    verify_refresh_token,
+    require_active_agent,
 )
-from app.core.config import settings
+from app.services.auth_sessions import create_session, resolve_session, revoke_all_sessions, revoke_other_sessions, revoke_session, rotate_session
 
 router = APIRouter()
 
@@ -45,20 +42,14 @@ def get_current_user(
             detail="Missing bearer token",
         )
     token = authorization.split(" ", 1)[1].strip()
-    email = decode_subject(token)
-    if not email:
+    resolved = resolve_session(db, token, "user")
+    if not resolved:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid token",
         )
 
-    user = db.query(User).filter(User.email == email).first()
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User not found",
-        )
-    return user
+    return resolved[0]
 
 
 def get_current_user_optional(
@@ -107,6 +98,18 @@ def authorized_workspaces(response: Response, current_user: User = Depends(get_c
                        "path": "/shipping-company", "membership_role": membership.role})
     elif role == "shipping_company":
         spaces.append({"id": "company", "label": "Shipping company registration", "path": "/shipping-company"})
+    from app.db.models.welfare_organization import WelfareMembership, WelfareOrganization, WelfareScope
+    now = datetime.now(timezone.utc)
+    welfare = (db.query(WelfareMembership, WelfareOrganization)
+               .join(WelfareOrganization, WelfareOrganization.id == WelfareMembership.organization_id)
+               .join(WelfareScope, WelfareScope.organization_id == WelfareOrganization.id)
+               .filter(WelfareMembership.user_id == current_user.id, WelfareMembership.enabled.is_(True),
+                       WelfareOrganization.status == "ACTIVE", WelfareScope.effective_from <= now,
+                       (WelfareScope.effective_until.is_(None) | (WelfareScope.effective_until > now)))
+               .order_by(WelfareOrganization.id).all())
+    for membership, organization in welfare:
+        spaces.append({"id": f"welfare:{organization.id}", "label": organization.legal_name,
+                       "path": f"/welfare-organization/{organization.id}", "membership_role": membership.role})
     return {"identity": {"name": current_user.name, "email": current_user.email, "base_role": role},
             "workspaces": spaces}
 
@@ -118,7 +121,8 @@ class SignupIn(BaseModel):
     name: Optional[str] = Field(default=None, max_length=120)
     email: EmailStr
     password: str = Field(min_length=6)
-    role: str = Field(pattern="^(shipping_company|vendor|agent)$")
+    # G03/D04: no public Agent issuer. Agents are provisioned (approved) by a Super Admin.
+    role: str = Field(pattern="^(shipping_company|vendor)$")
 
 
 class LoginIn(BaseModel):
@@ -133,9 +137,15 @@ class AuthOut(BaseModel):
     token_type: str = "bearer"
     role: str
     must_change_password: Optional[bool] = False
+    # F05-09: crew signup only; PENDING/FAILED means linkage awaits a retry.
+    linkage_status: Optional[str] = None
 
 class RefreshIn(BaseModel):
     refresh_token: str
+
+
+class LogoutIn(BaseModel):
+    refresh_token: Optional[str] = None
 
 
 # ----------------------------
@@ -156,18 +166,9 @@ def signup(body: SignupIn, db: Session = Depends(get_db)):
         role=body.role,
     )
     db.add(user)
+    db.flush()
+    token, refresh_token = create_session(db, user, "user")
     db.commit()
-    db.refresh(user)
-
-    # ⬇️ issue token immediately so user can continue onboarding
-    token = create_access_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
-    )
-    refresh_token = create_refresh_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES),
-    )
     return AuthOut(access_token=token, refresh_token=refresh_token, role=user.role)
 
 
@@ -214,7 +215,6 @@ def _check_credential(db: Session, row, password: str, hashed: str) -> bool:
 
     if verify_password(password, hashed):
         attempt_limits.record_success(row, fields=attempt_limits.AUTH)
-        db.commit()
         return True
 
     locked = attempt_limits.record_failure(row, now=now, fields=attempt_limits.AUTH)
@@ -227,18 +227,13 @@ def _check_credential(db: Session, row, password: str, hashed: str) -> bool:
 @router.post("/login", response_model=AuthOut)
 def login(body: LoginIn, db: Session = Depends(get_db)):
     email = body.email.lower().strip()
-    user = db.query(User).filter(User.email == email).first()
+    user = db.query(User).filter(User.email == email).with_for_update().first()
     if not _check_credential(db, user, body.password, user.hashed_password if user else ""):
         raise HTTPException(status_code=401, detail="Invalid credentials")
+    require_active_agent(db, user)
 
-    token = create_access_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
-    )
-    refresh_token = create_refresh_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES),
-    )
+    token, refresh_token = create_session(db, user, "user")
+    db.commit()
     record_login(db, role=user.role, email=user.email, user_id=user.id)
     return AuthOut(
         access_token=token,
@@ -255,16 +250,11 @@ def login_unified(body: LoginIn, db: Session = Depends(get_db)):
     email = body.email.lower().strip()
 
     # First, check the users table (crew, agent, aggregator, superadmin)
-    user = db.query(User).filter(User.email == email).first()
+    user = db.query(User).filter(User.email == email).with_for_update().first()
     if _check_credential(db, user, body.password, user.hashed_password if user else ""):
-        token = create_access_token(
-            subject=user.email,
-            expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
-        )
-        refresh_token = create_refresh_token(
-            subject=user.email,
-            expires_delta=timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES),
-        )
+        require_active_agent(db, user)
+        token, refresh_token = create_session(db, user, "user")
+        db.commit()
         record_login(db, role=user.role, email=user.email, user_id=user.id)
         return {
             "access_token": token,
@@ -275,16 +265,10 @@ def login_unified(body: LoginIn, db: Session = Depends(get_db)):
         }
 
     # If not in users table, check the drivers table
-    driver = db.query(Driver).filter(Driver.email == email).first()
+    driver = db.query(Driver).filter(Driver.email == email).with_for_update().first()
     if _check_credential(db, driver, body.password, driver.hashed_password if driver else ""):
-        token = create_access_token(
-            subject=driver.email,
-            expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
-        )
-        refresh_token = create_refresh_token(
-            subject=driver.email,
-            expires_delta=timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES),
-        )
+        token, refresh_token = create_session(db, driver, "driver")
+        db.commit()
         record_login(db, role="driver", email=driver.email, driver_id=driver.id)
         return {
             "access_token": token,
@@ -301,23 +285,23 @@ def login_unified(body: LoginIn, db: Session = Depends(get_db)):
 
 @router.post("/refresh", response_model=AuthOut)
 def refresh_token(body: RefreshIn, db: Session = Depends(get_db)):
-    email = verify_refresh_token(body.refresh_token)
-    if not email:
+    result = rotate_session(db, body.refresh_token, "user")
+    if not result:
         raise HTTPException(status_code=401, detail="Invalid refresh token")
-
-    user = db.query(User).filter(User.email == email).first()
-    if not user:
-        raise HTTPException(status_code=401, detail="User not found")
-
-    access_token = create_access_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
-    )
-    refresh_token = create_refresh_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES),
-    )
+    user, (access_token, refresh_token) = result
+    db.commit()
     return AuthOut(access_token=access_token, refresh_token=refresh_token, role=user.role)
+
+
+@router.post("/logout", status_code=204)
+def logout(body: LogoutIn, db: Session = Depends(get_db), authorization: Optional[str] = Header(None)):
+    resolved = resolve_session(db, body.refresh_token, "user", "refresh", lock=True, require_active=False, allow_rotated_refresh=True) if body.refresh_token else None
+    if not resolved and authorization and authorization.lower().startswith("bearer "):
+        resolved = resolve_session(db, authorization.split(" ", 1)[1].strip(), "user", lock=True, require_active=False)
+    if resolved:
+        revoke_session(resolved[1])
+        db.commit()
+    return Response(status_code=204)
 
 class ChangePasswordIn(BaseModel):
     old_password: str
@@ -327,20 +311,24 @@ class ChangePasswordIn(BaseModel):
 def change_password(
     body: ChangePasswordIn,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    authorization: Optional[str] = Header(None),
 ):
+    current_user = db.query(User).filter(User.id == current_user.id).populate_existing().with_for_update().first()
+    if current_user is None:
+        raise HTTPException(status_code=401, detail="Invalid session")
     if not verify_password(body.old_password, current_user.hashed_password):
         raise HTTPException(status_code=400, detail="Incorrect old password")
         
     current_user.hashed_password = get_password_hash(body.new_password)
     current_user.must_change_password = False
+    revoke_other_sessions(db, current_user.id, "user", authorization)
     db.commit()
     return {"message": "Password updated successfully"}
 
 
 # ---------- forgot password (email a 6-digit reset code) ----------
 
-from datetime import datetime, timedelta
 import secrets
 
 from app.db.models.password_reset import PasswordReset
@@ -363,7 +351,7 @@ class ResetPasswordIn(BaseModel):
 def forgot_password(body: ForgotPasswordIn, db: Session = Depends(get_db)):
     """Email a short-lived reset code. Always returns 200 so the endpoint
     can't be used to probe which emails are registered."""
-    user = db.query(User).filter(User.email == body.email.lower()).first()
+    user = db.query(User).filter(User.email == body.email.lower()).with_for_update().first()
     if user:
         # Invalidate any previous codes for this user.
         db.query(PasswordReset).filter(PasswordReset.user_id == user.id).delete()
@@ -381,22 +369,25 @@ def forgot_password(body: ForgotPasswordIn, db: Session = Depends(get_db)):
 @router.post("/reset-password")
 def reset_password(body: ResetPasswordIn, db: Session = Depends(get_db)):
     generic_error = HTTPException(status_code=400, detail="Invalid or expired reset code")
-    user = db.query(User).filter(User.email == body.email.lower()).first()
+    user = db.query(User).filter(User.email == body.email.lower()).with_for_update().first()
     if not user:
         raise generic_error
     reset = (
         db.query(PasswordReset)
         .filter(PasswordReset.user_id == user.id)
         .order_by(PasswordReset.id.desc())
+        .with_for_update()
         .first()
     )
     if not reset or reset.expires_at < datetime.utcnow():
         raise generic_error
-    if not verify_password(body.code, reset.token):
+    # F05-04: wrong codes count against the account's shared attempt lockout (429 once locked).
+    if not _check_credential(db, user, body.code, reset.token):
         raise generic_error
 
     user.hashed_password = get_password_hash(body.new_password)
     user.must_change_password = False
+    revoke_all_sessions(db, user.id, "user")
     db.query(PasswordReset).filter(PasswordReset.user_id == user.id).delete()
     db.commit()
     return {"message": "Password reset successfully. You can now log in."}

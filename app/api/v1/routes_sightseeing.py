@@ -12,6 +12,7 @@ from app.services.vendor_ranking import (
     vendor_category_text,
 )
 from typing import List, Optional
+from app.services.port_time import normalize_working_days, strict_port_timezone
 
 router = APIRouter()
 
@@ -146,11 +147,19 @@ def get_sightseeing_by_filters(
 # Get sightseeing by id
 @router.get("/{id}")
 def get_single_sightseeing(id: int, db: Session = Depends(get_db)):
-    v = db.query(Vendors).filter(Vendors.id == id, vendor_category_text().ilike("sightseeing")).first()
+    # F06-06: detail follows the list's Active rule, like facilities do.
+    v = db.query(Vendors).filter(
+        Vendors.id == id, vendor_category_text().ilike("sightseeing"), Vendors.status == "Active"
+    ).first()
     if not v:
         raise HTTPException(status_code=404, detail="Sightseeing not found")
     other = v.other_information or {}
     return {
+        # Opening hours are the port's wall clock in port_timezone.
+        "open_time": other.get("open_time"),
+        "close_time": other.get("close_time"),
+        "working_days": normalize_working_days(other.get("working_days")),
+        "port_timezone": strict_port_timezone(db, port_id=v.port_id) if v.port_id else None,
         "id": v.id,
         "port_id": v.port_id,
         "name": v.name,

@@ -82,6 +82,7 @@ def prepare(params, anchor):
     call_rows = []
     for call in calls:
         c = dict(call)
+        c["port_timezone"] = "Asia/Kolkata"
         c["metrics"] = {
             "total_booked_rides": sum(t["call_id"] == call["id"] for t in booked),
             "crew_participation": sum(t["seats"] for t in started if t["call_id"] == call["id"]),
@@ -116,6 +117,8 @@ def prepare(params, anchor):
                 "calls_with_shore_leave": len({t["call_id"] for t in started if t["call_id"] in own_ids}),
                 "coverage": "Fictional recorded activity"})
     result = {
+        "port_timezone": "Asia/Kolkata",
+        "port_timezones": [{"port_id": port["id"], "port_name": port["name"], "timezone": "Asia/Kolkata"} for port in PORTS if params.get("port_id") in (None, port["id"])],
         "report_type": kind, "title": REPORT_TYPES[kind], "configuration": configuration,
         "company_name": "OneMarineX", "branding": branding(),
         "data_mode": "DEMO", "generated_at": anchor.isoformat(),
@@ -183,7 +186,13 @@ def survey_statistics(rows):
     publication = {"population": public_ids}
     publication.update({"question:"+key: public_ids for key in QUESTIONS})
     publication.update({"rate:"+key: public_ids for key in ("difficulty", "extra_charge", "went_ashore", "satisfaction")})
-    return statistics(records, suppress=True, publication_ids=publication)
+    result = statistics(records, suppress=True, publication_ids=publication)
+    if not records:
+        # Public synthetic fixtures have no hidden population; this exception never receives live rows.
+        result["status"], result["respondents"] = "no_responses", 0
+        for question in result["questions"].values():
+            question["status"] = "no_responses"
+    return result
 
 
 def survey_trend_item(month, rows):

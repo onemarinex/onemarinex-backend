@@ -2,39 +2,47 @@ from datetime import timedelta, date, datetime
 from typing import Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
 from app.db.models.user import User
 from app.db.models.crew_profile import CrewProfile
-from app.db.models.agent_profile import AgentProfile
 from app.db.models.aggregator_profile import AggregatorProfile
 from app.db.models.email_verification import EmailVerification
-from app.services.auth import get_password_hash, verify_password, create_access_token, create_refresh_token
-from app.services.crew_service import generate_unique_hpid
+from app.services.auth import get_password_hash, verify_password
+from app.services.auth_sessions import create_session, revoke_all_sessions
 from app.services.email import send_email_verification_code
 from app.services.crew_reference import normalize_nationality, normalize_rank
 from app.api.v1.routes_auth import AuthOut
-from app.core.config import settings
+from app.api.v1.deps import require_roles
 import random
 import string
 import secrets
+import logging
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 # --- Email OTP (verify-at-registration / "block") ---
 OTP_TTL_MINUTES = 10
+OTP_RESEND_COOLDOWN_SECONDS = 60
 OTP_MAX_ATTEMPTS = 5
 
 
-def _consume_valid_otp(db: Session, email: str, code: str) -> bool:
-    """Authoritative OTP check used at account creation. Verifies the latest
-    unexpired code for `email`, and on success deletes all codes for that email
-    (single-use). Returns False on missing/expired/wrong/over-attempts."""
+def _check_otp_locked(db: Session, email: str, code: str) -> bool:
+    """Authoritative OTP check used at account creation (F05-02 / PD-01).
+
+    Locks the latest challenge row and verifies it WITHOUT consuming it. A wrong
+    code is counted and committed (monotonic attempts). On success the row lock
+    stays held so a concurrent submit waits; the caller deletes the challenge in
+    the same transaction that creates the account, so a correctable 409/422 or a
+    failed commit leaves the challenge usable for the corrected retry."""
     rec = (
         db.query(EmailVerification)
         .filter(EmailVerification.email == email)
         .order_by(EmailVerification.id.desc())
+        .with_for_update()
         .first()
     )
     if not rec or rec.expires_at < datetime.utcnow() or rec.attempts >= OTP_MAX_ATTEMPTS:
@@ -43,8 +51,6 @@ def _consume_valid_otp(db: Session, email: str, code: str) -> bool:
         rec.attempts += 1
         db.commit()
         return False
-    db.query(EmailVerification).filter(EmailVerification.email == email).delete()
-    db.commit()
     return True
 
 class CrewRegistrationIn(BaseModel):
@@ -114,15 +120,15 @@ class AggregatorUpdate(BaseModel):
     email: Optional[EmailStr] = None
     mobile_number: Optional[str] = None
     password: Optional[str] = Field(default=None, min_length=6)
-    company_name: Optional[str]
+    company_name: Optional[str] = None
     provider_type: Optional[str] = Field(default=None, pattern="^(partnered_driver|aggregator)$")
-    contact_person: Optional[str]
-    operating_port_id: Optional[int]
-    gst_number: Optional[str]
+    contact_person: Optional[str] = None
+    operating_port_id: Optional[int] = None
+    gst_number: Optional[str] = None
     status: Optional[str] = Field(default=None, pattern="^(Active|Suspended|Inactive)$")
 
-    fleet: Optional[List[FleetItem]]
-    documents: Optional[List[str]]
+    fleet: Optional[List[FleetItem]] = None
+    documents: Optional[List[str]] = None
 
 @router.post("/send-otp", status_code=status.HTTP_200_OK)
 def send_registration_otp(body: SendOtpIn, db: Session = Depends(get_db)):
@@ -133,13 +139,24 @@ def send_registration_otp(body: SendOtpIn, db: Session = Depends(get_db)):
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=409, detail="Email already registered")
 
+    # F05-03: serialise resends per address; a resend neither resets the guess
+    # budget of a live code nor fires more than once a minute.
+    if db.bind.dialect.name == "postgresql":
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:e))"), {"e": "signup-otp:" + email})
+    now = datetime.utcnow()
+    previous = db.query(EmailVerification).filter(EmailVerification.email == email).order_by(EmailVerification.id.desc()).first()
+    if previous and previous.created_at and now - previous.created_at < timedelta(seconds=OTP_RESEND_COOLDOWN_SECONDS):
+        raise HTTPException(status_code=429, detail="Please wait a minute before requesting another code.",
+                            headers={"Retry-After": str(OTP_RESEND_COOLDOWN_SECONDS)})
+    carried = previous.attempts if previous and previous.expires_at > now else 0
     # Invalidate any previous codes for this email.
     db.query(EmailVerification).filter(EmailVerification.email == email).delete()
     code = f"{secrets.randbelow(1_000_000):06d}"
     db.add(EmailVerification(
         email=email,
         code_hash=get_password_hash(code),
-        expires_at=datetime.utcnow() + timedelta(minutes=OTP_TTL_MINUTES),
+        expires_at=now + timedelta(minutes=OTP_TTL_MINUTES),
+        attempts=carried,
     ))
     db.commit()
     send_email_verification_code(to=email, code=code)
@@ -174,8 +191,9 @@ def verify_registration_otp(body: VerifyOtpIn, db: Session = Depends(get_db)):
 def register_crew(body: CrewRegistrationIn, db: Session = Depends(get_db)):
     email = body.email.lower().strip()
 
-    # Block account creation until the emailed OTP is verified (single-use).
-    if not _consume_valid_otp(db, email, body.otp):
+    # Block account creation until the emailed OTP is verified. It is consumed
+    # only together with the account commit below (single-use, F05-02).
+    if not _check_otp_locked(db, email, body.otp):
         raise HTTPException(status_code=400, detail="Invalid or expired verification code")
 
     # Check if user already exists
@@ -195,26 +213,39 @@ def register_crew(body: CrewRegistrationIn, db: Session = Depends(get_db)):
     # around permanently. Sign-up checked the email and the mobile number and
     # nothing else, which is how accounts under "U" and "NOT_PROVIDED" exist —
     # three different people share the first of those.
-    passport = None
-    if body.passport_number is not None and str(body.passport_number).strip():
-        from app.services.crew_identity import (
-            CrewIdentityConflict,
-            passport_already_registered,
-            validate_passport_number,
+    # D07-R01: passport and nationality are both required and identify a person
+    # as a normalized pair; the same passport under a different nationality is
+    # a different person.
+    from app.services.crew_identity import (
+        CrewIdentityConflict,
+        passport_already_registered,
+        validate_passport_number,
+    )
+
+    try:
+        passport = validate_passport_number(body.passport_number)
+    except CrewIdentityConflict as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    # Two concurrent sign-ups for one (passport, nationality) pair would both
+    # pass the check below. A transaction lock serializes them without a
+    # unique index, which existing duplicate legacy rows would refuse.
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {"key": f"crew-signup:{nationality.upper()}:{passport}"},
+        )
+    if passport_already_registered(db, passport, nationality=nationality) is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "An account already exists for this passport number. "
+                "Sign in instead, or reset the password on that account."
+            ),
         )
 
-        try:
-            passport = validate_passport_number(body.passport_number)
-        except CrewIdentityConflict as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if passport_already_registered(db, passport) is not None:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "An account already exists for this passport number. "
-                    "Sign in instead, or reset the password on that account."
-                ),
-            )
+    # Every correctable check passed: consume the challenge in the same
+    # transaction as the account so a failed commit restores it.
+    db.query(EmailVerification).filter(EmailVerification.email == email).delete()
 
     # 1. Create User
     user = User(
@@ -235,123 +266,44 @@ def register_crew(body: CrewRegistrationIn, db: Session = Depends(get_db)):
         nationality=nationality,
         # Canonical form, so a later comparison is not defeated by spacing.
         passport_number=passport,
-        date_of_birth=body.date_of_birth
+        date_of_birth=body.date_of_birth,
+        # F05-07: no HPID at signup; the public reference is the assignment's.
+        # F05-09: committed with the account so a failed link stays recoverable.
+        linkage_status="PENDING",
     )
     db.add(crew_profile)
     db.flush() # Get crew_profile.id
 
-    # 3. Generate HPID using Passport Number
-    crew_profile.hpid = generate_unique_hpid(
-        db, passport, nationality, "port_general",
-        unique_fallback=user.id, exclude_profile_id=crew_profile.id,
-    )
-
     try:
+        token, refresh_token = create_session(db, user, "user")
         db.commit()
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
 
     db.refresh(crew_profile)
-    try:
-        from app.api.v1.routes_crew import sync_crew_manifest_helper
-        sync_crew_manifest_helper(crew_profile, db)
-    except Exception as e:
-        # The account is already committed above; a manifest-sync failure must
-        # not fail the signup. Roll back the (now-aborted) transaction so the
-        # session is usable for the refresh/token issuance below.
-        db.rollback()
-        print(f"Error during registration crew manifest sync: {e}")
+    # Manifest and historical linkage run after the account commit (so a link
+    # fault cannot lose the account) and their outcome is persisted and
+    # returned instead of reporting success-as-linked.
+    from app.api.v1.routes_crew import run_signup_linkage
 
-    try:
-        # The sync above walks VesselCrew, which is a *current* roster -- every
-        # row is deleted when the vessel departs. So someone registering after
-        # signing off matches nothing, and the assignments that are theirs keep
-        # crew_profile_id NULL for ever. This attaches those, and only the ones
-        # that are unambiguously theirs.
-        from app.services.historical_linkage import link_historical_assignments
-
-        # Historical registration is a proposal for evidence-backed review.
-        # Active-call matching already happened above; never auto-attach history.
-        link_historical_assignments(db, crew_profile, require_review=True)
-        db.commit()
-    except Exception as e:
-        db.rollback()
-        print(f"Error during registration historical linkage: {e}")
-
+    linkage_status = run_signup_linkage(db, crew_profile)
     db.refresh(user)
 
-    # 3. Issue Token
-    token = create_access_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
-    )
-    refresh_token = create_refresh_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES),
-    )
-
-    return AuthOut(access_token=token, refresh_token=refresh_token, role=user.role)
+    return AuthOut(access_token=token, refresh_token=refresh_token, role=user.role, linkage_status=linkage_status)
 
 @router.post("/agent", response_model=AuthOut, status_code=status.HTTP_201_CREATED)
 def register_agent(body: AgentRegistrationIn, db: Session = Depends(get_db)):
-    email = body.email.lower().strip()
+    raise HTTPException(status_code=403, detail="Agent accounts are created by a Super Admin")
 
-    # Check if user already exists
-    if db.query(User).filter(User.email == email).first():
-        raise HTTPException(status_code=409, detail="Email already registered")
-
-    if body.mobile_number and db.query(User).filter(User.mobile_number == body.mobile_number).first():
-        raise HTTPException(status_code=409, detail="Mobile number already registered")
-
-    # 1. Create User
-    user = User(
-        name=body.full_name,
-        email=email,
-        mobile_number=body.mobile_number,
-        hashed_password=get_password_hash(body.password),
-        role="agent"
-    )
-    db.add(user)
-    db.flush()
-
-    # 2. Create Agent Profile
-    agent_id = body.agent_identifier
-    if not agent_id:
-        rand_part = ''.join(random.choices(string.digits, k=4))
-        agent_id = f"AGT-{random.randint(10000, 99999)}-{rand_part}"
-
-    agent_profile = AgentProfile(
-        user_id=user.id,
-        agency_name=body.agency_name,
-        location=body.location,
-        agent_identifier=agent_id,
-        assigned_port=body.assigned_port
-    )
-    db.add(agent_profile)
-    
-    try:
-        db.commit()
-    except Exception as e:
-        db.rollback()
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
-
-    db.refresh(user)
-
-    # 3. Issue Token
-    token = create_access_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
-    )
-    refresh_token = create_refresh_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES),
-    )
-    
-    return AuthOut(access_token=token, refresh_token=refresh_token, role=user.role)
-
-@router.post("/aggregator", response_model=AuthOut, status_code=status.HTTP_201_CREATED)
-def register_aggregator(body: AggregatorRegistrationIn, db: Session = Depends(get_db)):
+@router.post("/aggregator", status_code=status.HTTP_201_CREATED)
+def register_aggregator(
+    body: AggregatorRegistrationIn,
+    db: Session = Depends(get_db),
+    # PD-09 / F08-01 / F08-06: Central Super Admin is the only actor that onboards aggregators.
+    # A dependency, so auth is decided before the body is validated.
+    current_user: User = Depends(require_roles(["superadmin"])),
+):
     email = body.email.lower().strip()
 
     # Check if user already exists
@@ -395,19 +347,10 @@ def register_aggregator(body: AggregatorRegistrationIn, db: Session = Depends(ge
         db.rollback()
         raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
 
-    db.refresh(user)
-
-    # 3. Issue Token
-    token = create_access_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES),
-    )
-    refresh_token = create_refresh_token(
-        subject=user.email,
-        expires_delta=timedelta(minutes=settings.REFRESH_TOKEN_EXPIRE_MINUTES),
-    )
-
-    return AuthOut(access_token=token, refresh_token=refresh_token, role=user.role)
+    db.refresh(aggregator_profile)
+    logger.info("aggregator_created actor=%s aggregator=%s user=%s", current_user.id, aggregator_profile.id, user.id)
+    # No session is issued: the admin must not receive the new account's tokens.
+    return {"message": "Aggregator created successfully", "data": aggregator_profile}
 
 @router.post("/check", response_model=RegistrationCheckOut)
 def registration_check(body: RegistrationCheckIn, db: Session = Depends(get_db)):
@@ -432,33 +375,51 @@ def registration_check(body: RegistrationCheckIn, db: Session = Depends(get_db))
 def update_aggregator(
     agg_id: int,
     payload: AggregatorUpdate,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    # PD-09 / F08-01: only the Central Super Admin edits identity, credentials, status and port.
+    current_user: User = Depends(require_roles(["superadmin"])),
 ):
-    aggregator = db.query(AggregatorProfile).filter(AggregatorProfile.id == agg_id).first()
+    aggregator = db.query(AggregatorProfile).filter(AggregatorProfile.id == agg_id).with_for_update().first()
 
     if not aggregator:
         raise HTTPException(status_code=404, detail="Aggregator not found")
 
     update_data = payload.dict(exclude_unset=True)
+    # Explicit nulls must not blank NOT NULL profile columns.
+    for key in ("company_name", "provider_type", "operating_port_id", "status"):
+        if update_data.get(key, "") is None:
+            update_data.pop(key)
 
     # email/mobile_number/password live on the linked User row, not AggregatorProfile
     user_fields = {"email", "mobile_number", "password"}
     user_updates = {k: update_data.pop(k) for k in list(update_data.keys()) if k in user_fields}
     if user_updates:
-        user = db.query(User).filter(User.id == aggregator.user_id).first()
+        user = db.query(User).filter(User.id == aggregator.user_id).with_for_update().first()
         if user:
             if user_updates.get("email"):
+                if user_updates["email"].lower().strip() != user.email:
+                    revoke_all_sessions(db, user.id, "user")
                 user.email = user_updates["email"].lower().strip()
             if user_updates.get("mobile_number"):
                 user.mobile_number = user_updates["mobile_number"]
             if user_updates.get("password"):
                 user.hashed_password = get_password_hash(user_updates["password"])
+                revoke_all_sessions(db, user.id, "user")
+
+    # Leaving Active ends existing sessions so old bearers cannot keep operating.
+    if update_data.get("status") and update_data["status"] != "Active" and aggregator.status != update_data["status"]:
+        revoke_all_sessions(db, aggregator.user_id, "user")
 
     for key, value in update_data.items():
         setattr(aggregator, key, value)
 
     db.commit()
     db.refresh(aggregator)
+    # shortcut: audit is a structured log line (field names only, never values); a durable aggregator audit table needs an approved migration.
+    logger.info(
+        "aggregator_updated actor=%s aggregator=%s fields=%s",
+        current_user.id, aggregator.id, sorted(set(update_data) | set(user_updates)),
+    )
 
     return {
         "message": "Aggregator updated successfully",

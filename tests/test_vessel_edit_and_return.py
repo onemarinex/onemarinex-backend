@@ -40,6 +40,12 @@ def _uniq(prefix):
     return f"{prefix}-{uuid.uuid4().hex[:10]}"
 
 
+def _imo():
+    """A random synthetic IMO with a valid check digit (D01-R01)."""
+    six = str(100000 + uuid.uuid4().int % 900000)
+    return six + str(sum(int(d) * (7 - i) for i, d in enumerate(six)) % 10)
+
+
 NOW = datetime.now(timezone.utc)
 
 
@@ -73,7 +79,7 @@ class _Base(unittest.TestCase):
     def vessel(self, *, imo=None, status="Active", agent=True):
         v = Vessel(
             agent_id=self.agent_user.id if agent else None,
-            name=_uniq("MV"), imo_number=imo or _uniq("IMO"),
+            name=_uniq("MV"), imo_number=imo or _imo(),
             vessel_type="Bulk Carrier", status=status,
             agency_name=self.profile.agency_name,
             eta=NOW - timedelta(days=2), etd=NOW + timedelta(days=2),
@@ -125,6 +131,25 @@ class VesselEditTests(_Base):
             db=self.db, current_user=self.superadmin,
         )
 
+    def test_stale_master_revision_requires_reload(self):
+        from app.api.v1.routes_vessels import VesselIn, update_vessel
+
+        vessel = self.vessel()
+        call = self.call_for(vessel)
+        revision = vessel.edit_revision
+        self._edit(vessel, name="First accepted name", expected_revision=revision)
+        payload = VesselIn(name="Second accepted name", imo_number=vessel.imo_number,
+                           vessel_type=vessel.vessel_type, expected_revision=revision)
+        with self.assertRaises(HTTPException) as stale:
+            update_vessel(vessel.id, payload, self.agent_user, self.db)
+        self.assertEqual(stale.exception.status_code, 409)
+        self.db.refresh(vessel)
+        self.assertEqual(vessel.name, "First accepted name")
+        payload.expected_revision = vessel.edit_revision
+        update_vessel(vessel.id, payload, self.agent_user, self.db)
+        self.assertEqual(vessel.name, "Second accepted name")
+        self.assertEqual([c.id for c in self.calls(vessel)], [call.id])
+
     def test_changing_the_etd_does_not_start_a_new_call(self):
         """The reported defect."""
         vessel = self.vessel()
@@ -169,37 +194,15 @@ class VesselEditTests(_Base):
 
         self.assertEqual(len(self.open_calls(vessel)), 0)
 
-    def test_extending_a_departed_vessels_etd_reopens_the_same_call(self):
-        """The ship never left; the estimate expired.
-
-        Status is derived from ETD, so a date in the past departs the vessel and
-        the sync closes its call. Pushing that date forward says the departure
-        did not happen — the agent is extending the stay, not recording a new
-        voyage. Leaving the call closed stranded the vessel as Active with no
-        call at all, and crew, trips and reports all hang off the call.
-
-        Reopening is not the defect this file was written for. That one opened a
-        *second* call, which arrived carrying a duplicate of the crew roster;
-        the assertion on the total count below is what guards it.
-        """
+    def test_editing_an_etd_preserves_a_call_ended_exactly_at_its_estimate(self):
         vessel = self.vessel(status="Departed", agent=True)
         call = self.call_for(vessel, ended=True)
-
+        original_end, original_estimate = call.ended_at, call.etd
         self._edit(vessel, etd=NOW + timedelta(days=12))
-
-        self.assertEqual(len(self.calls(vessel)), 1)
-        self.assertEqual([c.id for c in self.open_calls(vessel)], [call.id])
-
-    def test_reopening_carries_the_new_etd_onto_the_call(self):
-        vessel = self.vessel(status="Departed", agent=True)
-        call = self.call_for(vessel, ended=True)
-        wanted = NOW + timedelta(days=12)
-
-        self._edit(vessel, etd=wanted)
-
         self.db.refresh(call)
-        self.assertIsNone(call.ended_at)
-        self.assertEqual(call.etd.replace(microsecond=0), wanted.replace(microsecond=0))
+        self.assertEqual(call.ended_at, original_end)
+        self.assertEqual(call.etd, original_estimate)
+        self.assertEqual(self.open_calls(vessel), [])
 
     def test_a_call_ended_by_hand_is_not_reopened_by_an_etd_edit(self):
         """Only a departure the clock caused is undone by moving the clock.
@@ -300,7 +303,7 @@ class ReturningVesselTests(_Base):
 
     def test_the_imo_is_matched_despite_spacing_and_prefix(self):
         """Agents type it by hand: "9617741", "IMO 9617741", " 9617741 "."""
-        number = str(9000000 + int(uuid.uuid4().int % 999999))
+        number = _imo()
         first = self.vessel(imo=number, status="Departed", agent=False)
         self.call_for(first, ended=True)
 
@@ -308,14 +311,42 @@ class ReturningVesselTests(_Base):
 
         self.assertEqual(returned.id, first.id)
 
-    def test_an_identifier_merely_beginning_with_imo_is_not_mangled(self):
-        """Stripping the three letters unconditionally corrupted these."""
-        first = self.vessel(imo="IMOSPECIAL-4471", status="Departed", agent=False)
+    def test_a_legacy_punctuated_master_blocks_a_second_canonical_master(self):
+        """M01-03 reverse: stored 'IMO-<n>' then bare '<n>' reuses the hull."""
+        number = _imo()
+        first = self.vessel(imo=f"IMO-{number}", status="Departed", agent=False)
         self.call_for(first, ended=True)
 
-        returned = self._add(imo="imospecial-4471")
+        returned = self._add(imo=number)
 
         self.assertEqual(returned.id, first.id)
+        self.assertEqual(first.imo_number, f"IMO-{number}")  # legacy row unchanged
+
+    def test_ambiguous_legacy_master_requires_review(self):
+        number = _imo()
+        legacy = self.vessel(imo=f"IMO-\t{number}", status="Departed", agent=False)
+        other = self.vessel(imo=number, status="Departed", agent=False)
+        first_call = self.call_for(legacy, ended=True)
+        second_call = self.call_for(other, ended=True)
+        with self.assertRaises(HTTPException) as conflict:
+            self._add(imo=number)
+        self.assertEqual(conflict.exception.status_code, 409)
+        self.assertEqual([c.id for c in self.calls(legacy)], [first_call.id])
+        self.assertEqual([c.id for c in self.calls(other)], [second_call.id])
+
+    def test_an_invalid_imo_is_refused_before_any_write(self):
+        """M01-02: a bad check digit (9876503) or a non-IMO identifier is 422."""
+        before = self.db.query(Vessel).count()
+        for bad in ("9876503", "IMOSPECIAL-4471", "123456"):
+            with self.assertRaises(HTTPException) as ctx:
+                self._add(imo=bad)
+            self.assertEqual(ctx.exception.status_code, 422)
+        self.assertEqual(self.db.query(Vessel).count(), before)
+
+    def test_a_new_imo_is_stored_canonically(self):
+        number = _imo()
+        created = self._add(imo=f"IMO {number}")
+        self.assertEqual(created.imo_number, number)
 
     def _add_as_superadmin(self, *, imo, name=None):
         from app.api.v1.routes_superadmin import (
@@ -436,7 +467,7 @@ class ReturningVesselTests(_Base):
     def test_a_genuinely_new_imo_still_creates_a_vessel(self):
         before = self.db.query(Vessel).count()
 
-        created = self._add(imo=_uniq("IMO"))
+        created = self._add(imo=_imo())
 
         self.assertEqual(self.db.query(Vessel).count(), before + 1)
         self.assertEqual(len(self.open_calls(created)), 1)

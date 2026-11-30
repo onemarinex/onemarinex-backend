@@ -45,17 +45,42 @@ def ensure_fleet_schema(connection):
     )
 
 
+# PostgreSQL deparses the expressions it actually enforces. Checking both full
+# definitions also distinguishes a half-open timestamp range from a closed one.
+def fleet_guards_ready(db):
+    from app.db.fleet_registry_schema import IDENTITY_CONSTRAINT
+
+    rows = db.execute(text("""
+        SELECT c.conname, pg_get_constraintdef(c.oid)
+        FROM pg_constraint c JOIN pg_index i ON i.indexrelid = c.conindid
+        WHERE c.conrelid = to_regclass('vessel_role_claims') AND c.contype = 'x'
+          AND c.convalidated AND i.indisvalid AND i.indisready
+          AND c.conname IN (:vessel, :identity)
+    """), {"vessel": CONSTRAINT, "identity": IDENTITY_CONSTRAINT})
+    definitions = dict(rows.all())
+    for name, key in ((CONSTRAINT, "vessel_id"), (IDENTITY_CONSTRAINT, "fleet_identity_key")):
+        expected = (
+            f"EXCLUDE USING gist ({key} WITH =, role WITH =, "
+            "tstzrange(effective_start, effective_end, '[)'::text) WITH &&) "
+            "WHERE ((((status)::text = ANY ((ARRAY['APPROVED'::character varying, "
+            "'AUTO_ACCEPTED'::character varying])::text[])) AND (revoked_at IS NULL)))"
+        )
+        if definitions.get(name) != expected:
+            return False
+    return bool(db.execute(text("""
+        SELECT 1 FROM pg_trigger t JOIN pg_class r ON r.oid = t.tgrelid
+          JOIN pg_proc p ON p.oid = t.tgfoid
+        WHERE t.tgrelid = to_regclass('vessel_role_claims')
+          AND t.tgname = 'company_fleet_identity_guard'
+          AND t.tgenabled IN ('O', 'A') AND NOT t.tgisinternal
+          AND t.tgtype = 23 AND t.tgqual IS NULL AND t.tgnargs = 0
+          AND t.tgattr = ''::int2vector
+          AND p.pronamespace = r.relnamespace AND p.proname = 'guard_company_fleet_identity'
+    """)).scalar())
+
+
 def require_fleet_constraint(db):
-    if not db.execute(
-        text(
-            """SELECT 1 FROM pg_constraint WHERE conname=:name AND conrelid='vessel_role_claims'::regclass
-            AND EXISTS (SELECT 1 FROM pg_constraint WHERE conname='uq_fleet_identity_role_period'
-                AND conrelid='vessel_role_claims'::regclass)
-            AND EXISTS (SELECT 1 FROM pg_trigger WHERE tgname='company_fleet_identity_guard'
-                AND tgrelid='vessel_role_claims'::regclass AND tgenabled='O')"""
-        ),
-        {"name": CONSTRAINT},
-    ).first():
+    if not fleet_guards_ready(db):
         from fastapi import HTTPException
 
         raise HTTPException(

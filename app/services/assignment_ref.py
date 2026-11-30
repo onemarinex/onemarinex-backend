@@ -113,3 +113,21 @@ def resolve_crew_identifier(db: Session, value: str) -> str:
     if assignment is None or not assignment.hpid:
         return value
     return assignment.hpid
+
+
+def assignment_for_ref(db: Session, value: str):
+    """The exact CrewAssignment an opaque reference names, or None (HP-07).
+
+    No translation to the legacy hpid and no "latest" substitution: the caller
+    gets the one assignment, and through it the one VesselCall. Like the
+    translator above it grants nothing; the caller must authorise the call.
+    """
+    from app.db.models.crew_assignment import CrewAssignment
+
+    if not looks_like_assignment_ref(value):
+        return None
+    return (
+        db.query(CrewAssignment)
+        .filter(CrewAssignment.public_ref == value.strip().upper())
+        .first()
+    )

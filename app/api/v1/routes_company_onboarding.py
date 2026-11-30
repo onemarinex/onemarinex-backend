@@ -13,13 +13,12 @@ from app.db.models.user import User
 from app.db.models.shipping_company import (
     ShippingCompany,
     CompanyUserMembership,
-    CompanyAuditEvent,
 )
 from app.db.models.company_profile import CompanyProfile, CompanyOnboardingDraft
 from app.db.models.company_invitation import CompanyInvitation
 from app.api.v1.routes_auth import get_current_user
 from app.api.v1.routes_shipping_company import _normalized
-from app.api.v1.routes_company_staff import digest
+from app.api.v1.routes_company_staff import aware, deliver_invitation, digest
 from app.services import company_verification as verification, email as mail
 from app.core.config import settings
 
@@ -103,9 +102,115 @@ def create(body: DraftIn, db: Session = Depends(get_db), actor=Depends(admin)):
     return out(row)
 
 
+def first_admin(db, company_id):
+    """Status of the onboarding first-admin invitation, and whether it can be reissued.
+
+    Super Admin may reissue only to the onboarded address and only until the company
+    has an enabled administrator; after that, the company's administrators own staff invites.
+    """
+    initial = (
+        db.query(CompanyInvitation)
+        .filter_by(company_id=company_id, role="ADMIN")
+        .order_by(CompanyInvitation.id)
+        .first()
+    )
+    if initial is None:
+        return None
+    latest = (
+        db.query(CompanyInvitation)
+        .filter_by(company_id=company_id, role="ADMIN", email=initial.email)
+        .order_by(CompanyInvitation.id.desc())
+        .first()
+    )
+    company = db.get(ShippingCompany, company_id)
+    has_admin = (
+        db.query(CompanyUserMembership.id)
+        .filter_by(company_id=company_id, role="ADMIN", enabled=True)
+        .first()
+        is not None
+    )
+    state = (
+        "ACCEPTED" if latest.accepted_at
+        else "REVOKED" if latest.revoked_at
+        else "EXPIRED" if aware(latest.expires_at) <= datetime.now(timezone.utc)
+        else "PENDING"
+    )
+    return {
+        "email": latest.email,
+        "state": state,
+        "expires_at": latest.expires_at,
+        "delivery_status": latest.delivery_status,
+        "can_resend": company.status == "VERIFIED" and not has_admin,
+    }
+
+
+def detailed(db, row):
+    data = out(row)
+    if row.company_id:
+        data["first_admin_invitation"] = first_admin(db, row.company_id)
+    return data
+
+
 @router.get("/{draft_id}")
 def detail(draft_id: int, db: Session = Depends(get_db), actor=Depends(admin)):
-    return out(load(db, draft_id))
+    return detailed(db, load(db, draft_id))
+
+
+@router.post("/{draft_id}/invitation/resend", status_code=201)
+def resend_first_admin(draft_id: int, db: Session = Depends(get_db), actor=Depends(admin)):
+    row = load(db, draft_id)
+    if row.status != "COMPLETED" or not row.company_id:
+        raise HTTPException(409, "Complete onboarding before resending the invitation.")
+    # Serialize with invitation acceptance and staff invites, which lock the company row.
+    company = (
+        db.query(ShippingCompany).filter_by(id=row.company_id).with_for_update().one()
+    )
+    status = first_admin(db, company.id)
+    if status is None:
+        raise HTTPException(404, "No administrator invitation is recorded for this company.")
+    if company.status != "VERIFIED":
+        raise HTTPException(409, "The company is not active. Reinstate it before resending.")
+    if not status["can_resend"]:
+        raise HTTPException(
+            409, "The company has an administrator. Its administrators manage invitations."
+        )
+    if not mail.is_configured():
+        raise HTTPException(503, "Configure email delivery before resending the invitation.")
+    address = status["email"]
+    user = db.query(User).filter(func.lower(User.email) == address).first()
+    if user and db.query(CompanyUserMembership.id).filter_by(user_id=user.id, enabled=True).first():
+        # Acceptance would refuse it, so do not send a link that cannot work.
+        raise HTTPException(409, "The proposed administrator already belongs to a company.")
+    stamp = datetime.now(timezone.utc)
+    # Only one usable link: earlier unaccepted links for this address are
+    # superseded once this one is delivered; a failed send leaves them valid.
+    token = secrets.token_urlsafe(32)
+    invitation = CompanyInvitation(
+        company_id=company.id,
+        email=address,
+        role="ADMIN",
+        token_hash=digest(token),
+        invited_by_user_id=actor.id,
+        expires_at=stamp + timedelta(hours=48),
+        delivery_status="PENDING",
+        delivery_attempts=0,
+    )
+    db.add(invitation)
+    db.commit()  # F13-02: deliver only what has committed
+    link = settings.APP_PUBLIC_BASE_URL.rstrip("/") + "/company-invitation#" + quote(token)
+    after = {"email": address, "role": "ADMIN"}
+    deliver_invitation(
+        db,
+        invitation,
+        "Your HeyPorts company administrator invitation",
+        f"A new administrator invitation for {company.legal_name} was issued. Earlier links no longer work. Set your credentials or sign in through {link}. The link expires in 48 hours.",
+        dict(actor_user_id=actor.id, company_id=company.id, target_type="company_membership",
+             target_id=invitation.id, action="initial_administrator_reinvited", after_state=after),
+        dict(actor_user_id=actor.id, company_id=company.id, target_type="company_membership",
+             target_id=invitation.id, after_state=after),
+        "The invitation was not sent. The previous link is unchanged; try again.",
+    )
+    return detailed(db, row)
 
 
 @router.put("/{draft_id}")
@@ -124,7 +229,7 @@ def update(
 def complete(draft_id: int, db: Session = Depends(get_db), actor=Depends(admin)):
     row = load(db, draft_id, True)
     if row.status == "COMPLETED":
-        return out(row)
+        return detailed(db, row)
     data = row.payload
     required = [
         "legal_name",
@@ -201,39 +306,36 @@ def complete(draft_id: int, db: Session = Depends(get_db), actor=Depends(admin))
             token_hash=digest(token),
             invited_by_user_id=actor.id,
             expires_at=datetime.now(timezone.utc) + timedelta(hours=48),
+            delivery_status="PENDING",
+            delivery_attempts=0,
         )
         db.add(invitation)
-        db.flush()
-        link = (
-            settings.APP_PUBLIC_BASE_URL.rstrip("/")
-            + "/company-invitation#"
-            + quote(token)
-        )
-        if not mail.send_email(
-            address,
-            "Your HeyPorts company administrator invitation",
-            f"Your company has been onboarded to HeyPorts. Set your credentials or sign in through {link}. The link expires in 48 hours.",
-        ):
-            db.rollback()
-            raise HTTPException(
-                503, "The invitation was not sent. Onboarding was not completed."
-            )
-        db.add(
-            CompanyAuditEvent(
-                company_id=company.id,
-                actor_user_id=actor.id,
-                target_type="company_membership",
-                target_id=invitation.id,
-                action="initial_administrator_invited",
-                after_state={"email": address, "role": "ADMIN"},
-            )
-        )
         row.company_id = company.id
         row.status = "COMPLETED"
+        # F13-02: the company and its invitation commit before any email goes
+        # out. A failed send leaves a completed onboarding whose undelivered
+        # link is revoked; Super Admin recovers it with the first-admin resend.
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(
             409, "The company or administrator changed. Review the draft and retry."
         ) from None
-    return out(row)
+    link = (
+        settings.APP_PUBLIC_BASE_URL.rstrip("/")
+        + "/company-invitation#"
+        + quote(token)
+    )
+    after = {"email": address, "role": "ADMIN"}
+    deliver_invitation(
+        db,
+        invitation,
+        "Your HeyPorts company administrator invitation",
+        f"Your company has been onboarded to HeyPorts. Set your credentials or sign in through {link}. The link expires in 48 hours.",
+        dict(actor_user_id=actor.id, company_id=company.id, target_type="company_membership",
+             target_id=invitation.id, action="initial_administrator_invited", after_state=after),
+        dict(actor_user_id=actor.id, company_id=company.id, target_type="company_onboarding_draft",
+             target_id=draft_id, after_state=after),
+        "Onboarding was completed but the administrator invitation was not sent. Resend it from this onboarding record.",
+    )
+    return detailed(db, row)
