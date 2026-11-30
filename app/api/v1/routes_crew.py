@@ -154,6 +154,23 @@ def _extract_package_duration_label(vehicle_name: str) -> str:
     return f"{match.group(1)} hours" if match else "N/A"
 
 
+_VEHICLE_LABEL_SUFFIX = re.compile(r"\s*(?:\(.*\)|•.*|\d+(?:\.\d+)?\s*h\s*package.*)$", re.IGNORECASE)
+
+
+def _vehicle_names(label: Optional[str]) -> tuple:
+    """The booked label, then its category name. The app books with labels
+    such as "Sedan (Guaranteed)" or "Sedan 4h Package (Aggregator)"."""
+    full = " ".join((label or "").split()).lower()
+    base = _VEHICLE_LABEL_SUFFIX.sub("", full).strip()
+    return (full, base) if base and base != full else (full,)
+
+
+def _package_minutes(vehicle_name: Optional[str]) -> int:
+    """The package length booked, from its label; 5 hours when it carries none."""
+    match = re.search(r"(\d+(?:\.\d+)?)\s*h\s*Package", vehicle_name or "", re.IGNORECASE)
+    return int(round(float(match.group(1)) * 60)) if match else 300
+
+
 def is_partnered_agency(agency_name: Optional[str]) -> bool:
     if not agency_name:
         return False
@@ -1790,8 +1807,11 @@ _PRICING_TYPE_TO_BOOKING: dict[str, str] = {
     "partner_drivers": "partnered_driver",
     "aggregators": "aggregator",
 }
-# Reverse: booking provider_type → pricing rule provider_type
-_BOOKING_TYPE_TO_PRICING: dict[str, str] = {v: k for k, v in _PRICING_TYPE_TO_BOOKING.items()}
+# Booking ride class → pricing rule provider_type (the same pairing /cab/options uses).
+_RIDE_TYPE_TO_PRICING: dict[str, str] = {
+    "flexible_ride": "partner_drivers",
+    "guaranteed_coordinated_ride": "aggregators",
+}
 
 
 def _has_active_provider_for_port(
@@ -2084,9 +2104,17 @@ def _resolve_server_side_fare(
     vehicle_name: str,
     trip_type: str = "coordinated_transfer",
     quote_out: Optional[dict] = None,
+    distance_km_hint: float = 0,
 ) -> tuple[Optional[float], float]:
-    """`quote_out`, when given, receives the matched rule's frozen quote (F07-01)."""
-    distance_km, estimated_minutes = _compute_route_metrics(pickup_lat, pickup_lng, drop_lat, drop_lng)
+    """`quote_out`, when given, receives the matched rule's frozen quote (F07-01).
+
+    Without coordinates (all zero) the trip distance the client was quoted is used.
+    """
+    if not any((pickup_lat, pickup_lng, drop_lat, drop_lng)) and distance_km_hint and distance_km_hint > 0:
+        distance_km = float(distance_km_hint)
+        estimated_minutes = _estimate_minutes_from_distance(distance_km)
+    else:
+        distance_km, estimated_minutes = _compute_route_metrics(pickup_lat, pickup_lng, drop_lat, drop_lng)
     resolved_port = resolve_port_for_pricing(db, port_value)
     if not resolved_port:
         return None, round(distance_km, 2)
@@ -2099,10 +2127,12 @@ def _resolve_server_side_fare(
     if not ride_type_obj:
         return None, round(distance_km, 2)
 
-    pricing_provider_type = _BOOKING_TYPE_TO_PRICING.get(booking_ride_type)
+    # booking_ride_type is the ride class, not the provider type the old lookup expected.
+    pricing_provider_type = _RIDE_TYPE_TO_PRICING.get(booking_ride_type)
     if not pricing_provider_type:
         return None, round(distance_km, 2)
 
+    package_minutes = _package_minutes(vehicle_name) if trip_type == "package_trip" else None
     options = _build_cab_options_for_provider(
         db,
         port_id=resolved_port.id,
@@ -2110,29 +2140,22 @@ def _resolve_server_side_fare(
         pricing_provider_type=pricing_provider_type,
         booking_ride_type=booking_ride_type,
         distance_km=distance_km,
-        duration_minutes=300 if trip_type == "package_trip" else None,
-        estimate_minutes=300 if trip_type == "package_trip" else estimated_minutes,
+        duration_minutes=package_minutes,
+        estimate_minutes=package_minutes if package_minutes else estimated_minutes,
     )
     if not options:
         return None, round(distance_km, 2)
 
-    resolved_vehicle = map_dynamic_vehicle_type(vehicle_type, vehicle_name, 1)
-    exact = next(
-        (
-            option
-            for option in options
-            if (option.vehicle_code or "").lower() == resolved_vehicle
-        ),
-        None,
-    )
-    match = exact or next(
-        (
-            option
-            for option in options
-            if (option.vehicle_name or "").strip().lower() == (vehicle_name or "").strip().lower()
-        ),
-        None,
-    )
+    match = None
+    for name in _vehicle_names(vehicle_name):
+        match = next((option for option in options
+                      if name in {(option.vehicle_name or "").strip().lower(), (option.vehicle_code or "").lower()}),
+                     None)
+        if match:
+            break
+    if match is None:
+        resolved_vehicle = map_dynamic_vehicle_type(vehicle_type, vehicle_name, 1)
+        match = next((option for option in options if (option.vehicle_code or "").lower() == resolved_vehicle), None)
     if match is None:
         return None, round(distance_km, 2)
     if quote_out is not None:
@@ -2411,17 +2434,20 @@ def _require_booking_entitlement(db, assignment, *, refresh=False):
 
 def _require_vehicle_capacity(db, port_value, vehicle_name, passengers):
     port = resolve_port_for_pricing(db, port_value)
-    name = vehicle_name.strip().lower()
-    categories = (
-        db.query(PricingVehicleCategory)
-        .filter(
-            PricingVehicleCategory.port_id == (port.id if port else None),
-            PricingVehicleCategory.is_active.is_(True),
-            or_(func.lower(PricingVehicleCategory.name) == name,
-                func.lower(PricingVehicleCategory.code) == name),
+    categories = []
+    for name in _vehicle_names(vehicle_name):
+        categories = (
+            db.query(PricingVehicleCategory)
+            .filter(
+                PricingVehicleCategory.port_id == (port.id if port else None),
+                PricingVehicleCategory.is_active.is_(True),
+                or_(func.lower(PricingVehicleCategory.name) == name,
+                    func.lower(PricingVehicleCategory.code) == name),
+            )
+            .all()
         )
-        .all()
-    )
+        if categories:
+            break
     if len(categories) != 1 or categories[0].seating_capacity < passengers:
         raise HTTPException(422, "Selected vehicle has insufficient or unverified passenger capacity")
 
@@ -2709,6 +2735,7 @@ def book_cab(
         # F07-01: price the trip the server admitted, never a package as a transfer.
         trip_type=resolved_trip_type,
         quote_out=quote_snapshot,
+        distance_km_hint=body.distance_km,
     )
     if resolved_price is None:
         raise HTTPException(status_code=409, detail="No current fare for this vehicle and trip")
