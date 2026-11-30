@@ -3,6 +3,8 @@
 from contextvars import ContextVar
 import json
 
+from sqlalchemy.types import JSON as SAJSON
+
 _context = ContextVar("collection_page", default=None)
 DEFAULT_PAGE_SIZE = 2000
 HTTP_PAGE_SIZE = 100
@@ -66,8 +68,10 @@ def page_all(query, *, collection, label="Results"):
     if whole is not None and hasattr(whole, "id"):
         query = query.order_by(whole.id.desc())
     else:
+        # JSON has no ordering operator in PostgreSQL; ordering by it is a 500.
         expressions = [
-            d["expr"] for d in descriptions if hasattr(d.get("expr"), "desc")
+            d["expr"] for d in descriptions
+            if hasattr(d.get("expr"), "desc") and not isinstance(d.get("type"), SAJSON)
         ]
         if not expressions:
             raise RuntimeError("Paginated query requires a deterministic selected key")
