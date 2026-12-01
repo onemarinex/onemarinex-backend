@@ -6,6 +6,19 @@ import batcha_observer
 assert engine.url.host=='127.0.0.1' and engine.url.port==55957 and engine.url.database=='company_ops_fixture'
 app.include_router(registration.router,prefix='/api/v1/registration')
 batcha_observer.install(app)
+# Outbound transport boundary only; feature settings and business handlers remain genuine.
+# The CI network namespace has no external interface as a second isolation layer.
+from app.services import whatsapp
+import httpx
+WHATSAPP_OUTBOX=[]
+def capture_http(url, **kwargs):
+    payload=kwargs.get('json') or {}
+    WHATSAPP_OUTBOX.append({'to':payload.get('to'),'template':payload.get('template',{}).get('name')})
+    return httpx.Response(200,json={'messages':[{'id':'qa-sink-'+str(len(WHATSAPP_OUTBOX))}]},request=httpx.Request('POST',url))
+whatsapp.httpx.post=capture_http
+@app.get('/__fixture/reverify/whatsapp-outbox')
+def whatsapp_outbox():
+    return {'enabled':whatsapp.settings.WHATSAPP_ENABLED,'transport':'capture_http','attempts':WHATSAPP_OUTBOX}
 @app.get('/__fixture/reverify/contracts')
 def contracts():
     return {'synthetic_only':True,'routes':[{'path':r.path,'methods':sorted(r.methods or [])} for r in app.routes if hasattr(r,'methods')], 'schema_setup':'Existing metadata/fleet fixture; this does not certify migration acceptance.'}
@@ -35,7 +48,7 @@ def reset_synthetic_only():
     reset.db.execute(text("select setval(pg_get_serial_sequence('vessel_calls','id'),1000000,false)"))
     reset.db.commit()
     result={'agent_id':reset.agent.id,'agency_id':reset.agency.id,'company_id':reset.company.id,'port_id':reset.port.id,'port_name':reset.port.name}
-    reset.tearDown();outbox.clear()
+    reset.tearDown();outbox.clear();WHATSAPP_OUTBOX.clear()
     return result
 
 from pydantic import BaseModel
