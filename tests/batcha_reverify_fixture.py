@@ -28,6 +28,12 @@ def reset_synthetic_only():
     reset.agency2.assigned_port=reset.port.code
     reset.db.add(PortRule(port_name=reset.port.name,timezone='Asia/Kolkata'))
     reset.db.commit()
+    # Reserve a high id block for live calls so seeded history can be genuinely
+    # chronological (older calls inserted with lower ids than the live call).
+    # No application code or schema is changed; ids stay opaque to the tests.
+    from sqlalchemy import text
+    reset.db.execute(text("select setval(pg_get_serial_sequence('vessel_calls','id'),1000000,false)"))
+    reset.db.commit()
     result={'agent_id':reset.agent.id,'agency_id':reset.agency.id,'company_id':reset.company.id,'port_id':reset.port.id,'port_name':reset.port.name}
     reset.tearDown();outbox.clear()
     return result
@@ -42,6 +48,7 @@ from app.db.models.incident import Incident,IncidentType
 from app.db.models.shipping_company import VesselRoleClaim
 class HistorySeed(BaseModel):
     vessel_id:int
+    out_of_order:bool=False
 @app.post('/__fixture/reverify/history')
 def seed_history(body:HistorySeed):
     with SessionLocal() as db:
@@ -54,8 +61,12 @@ def seed_history(body:HistorySeed):
         other_agency=db.query(AgentProfile).filter_by(user_id=other_user.id).one()
         existing_history=db.query(VesselCall).filter(VesselCall.vessel_id==v.id,VesselCall.ended_at.isnot(None)).all()
         if not existing_history:
-            for days,agency in [(20,w.agency_id),(10,other_agency.id)]:
-                db.add(VesselCall(vessel_id=v.id,agency_id=agency,port_id=w.port_id,vessel_name=v.name,imo_number=v.imo_number,agency_name='QA historical agency',port_name=w.port_name,port_timezone='Asia/Kolkata',started_at=now-timedelta(days=days),ended_at=now-timedelta(days=days-1),status='DEPARTED'))
+            for index,(days,agency) in enumerate([(20,w.agency_id),(10,other_agency.id)]):
+                # Chronological default: older calls keep lower ids than the live
+                # call (normal insertion order). out_of_order preserves the former
+                # fixture shape for the negative max(id) regression.
+                synthetic_id={} if body.out_of_order else {'id':900000+v.id*2+index}
+                db.add(VesselCall(**synthetic_id,vessel_id=v.id,agency_id=agency,port_id=w.port_id,vessel_name=v.name,imo_number=v.imo_number,agency_name='QA historical agency',port_name=w.port_name,port_timezone='Asia/Kolkata',started_at=now-timedelta(days=days),ended_at=now-timedelta(days=days-1),status='DEPARTED'))
         if db.get(VesselCallActual,(w.id,'ATA')) is None:
             db.add(VesselCallActual(call_id=w.id,event='ATA',occurred_at=now-timedelta(hours=1),actor_id=user.id,evidence_reference='QA synthetic fixture actual',port_timezone='Asia/Kolkata'))
         b=CabBooking(booking_id='QA-history-'+str(v.id),vessel_id=v.id,vessel_call_id=w.id,agency_id=w.agency_id,context_resolution='CONFIRMED_AGENCY',pickup_address='QA Gate',pickup_lat=17.72,pickup_lng=83.31,drop_address='QA Town',drop_lat=17.73,drop_lng=83.32,vehicle_type='ac',vehicle_name='QA Sedan',estimated_price=0,distance_km=1,status='completed',num_passengers=1,created_at=now,trip_completed_at=now)
