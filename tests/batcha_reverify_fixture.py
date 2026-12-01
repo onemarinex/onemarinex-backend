@@ -5,6 +5,10 @@ from app.api.v1 import registration
 import batcha_observer
 assert engine.url.host=='127.0.0.1' and engine.url.port==55957 and engine.url.database=='company_ops_fixture'
 app.include_router(registration.router,prefix='/api/v1/registration')
+from app.api.v1 import routes_trips,routes_bookings,routes_sos,routes_chat,routes_notifications,routes_pricing_controls
+# Match genuine production router mounts required by the Batch A acceptance lanes.
+for router,prefix in [(routes_trips.router,'/api/v1/trips'),(routes_bookings.router,'/api/v1/bookings'),(routes_sos.router,'/api/v1/sos'),(routes_chat.router,'/api/v1/chat'),(routes_notifications.router,'/api/v1/notifications'),(routes_pricing_controls.router,'/api/v1/superadmin')]:
+    app.include_router(router,prefix=prefix)
 batcha_observer.install(app)
 # Outbound transport boundary only; feature settings and business handlers remain genuine.
 # The CI network namespace has no external interface as a second isolation layer.
@@ -19,6 +23,12 @@ whatsapp.httpx.post=capture_http
 @app.get('/__fixture/reverify/whatsapp-outbox')
 def whatsapp_outbox():
     return {'enabled':whatsapp.settings.WHATSAPP_ENABLED,'transport':'capture_http','attempts':WHATSAPP_OUTBOX}
+
+@app.post('/__fixture/reverify/sos-dispatch')
+def sos_dispatch():
+    from app.services.sos_delivery_worker import run_pending
+    run_pending(limit=25)
+    return {'fixture_only':True,'worker':'sos_delivery_worker.run_pending','limit':25,'whatsapp_enabled':whatsapp.settings.WHATSAPP_ENABLED}
 @app.get('/__fixture/reverify/contracts')
 def contracts():
     return {'synthetic_only':True,'routes':[{'path':r.path,'methods':sorted(r.methods or [])} for r in app.routes if hasattr(r,'methods')], 'schema_setup':'Existing metadata/fleet fixture; this does not certify migration acceptance.'}

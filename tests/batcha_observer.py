@@ -31,6 +31,7 @@ HIDDEN = {"hashed_password", "password", "code_hash", "ride_otp", "token",
 LOG = []
 LOCK = threading.Lock()
 GATE = None
+HOLD = None
 SINK = {"email_failures": 0, "whatsapp_failures": 0, "attempts": []}
 FAULT = {"match": None, "remaining": 0, "events": []}
 
@@ -60,11 +61,66 @@ def install(app):
     def sink_evidence():
         return SINK
 
+    class HoldInput(BaseModel):
+        match: str
+        lock_only: bool = False
+
+    @app.post("/__fixture/batch/hold")
+    def arm_hold(body: HoldInput):
+        global HOLD
+        if body.match not in {"from crew_assignments", "from vessels"}:
+            raise HTTPException(400, "Unsupported synthetic transaction hold")
+        with LOCK:
+            if HOLD and HOLD["entered_pid"] is not None and not HOLD["release"].is_set():
+                raise HTTPException(409, "Release the existing transaction hold first")
+            HOLD = {"match": body.match, "lock_only": body.lock_only,
+                    "entered_pid": None, "statement": None, "timed_out": False,
+                    "release": threading.Event()}
+        return {"armed": True, "match": body.match, "lock_only": body.lock_only,
+                "timeout_seconds": 30, "parameters_collected": False}
+
+    @app.get("/__fixture/batch/hold")
+    def hold_state():
+        with LOCK:
+            current = HOLD
+            return {"armed": current is not None,
+                    "entered_pid": current["entered_pid"] if current else None,
+                    "statement": current["statement"] if current else None,
+                    "released": current["release"].is_set() if current else False,
+                    "timed_out": current["timed_out"] if current else False,
+                    "parameters_collected": False}
+
+    @app.post("/__fixture/batch/hold/release")
+    def release_hold():
+        current = HOLD
+        if current is None:
+            raise HTTPException(409, "No synthetic transaction hold armed")
+        current["release"].set()
+        log("directed-hold-release-request", pid=current["entered_pid"])
+        return {"released": True, "entered_pid": current["entered_pid"]}
+
     @event.listens_for(engine, "before_cursor_execute")
     def observe(conn, cursor, statement, parameters, context, executemany):
         global GATE
         pid = conn.connection.driver_connection.get_backend_pid()
         sql = statement.lower()
+        held = HOLD
+        if held and sql.lstrip().startswith("select") and held["match"] in sql and (
+            not held["lock_only"] or "for update" in sql
+        ):
+            with LOCK:
+                first_held = held["entered_pid"] is None
+                if first_held:
+                    held["entered_pid"] = pid
+                    held["statement"] = statement[:600]
+            if first_held:
+                log("directed-hold-entered", pid=pid, match=held["match"],
+                    lock_only=held["lock_only"])
+                if not held["release"].wait(timeout=30):
+                    held["timed_out"] = True
+                    log("directed-hold-timeout", pid=pid)
+                else:
+                    log("directed-hold-released", pid=pid)
         if FAULT["remaining"] and sql.lstrip().startswith(FAULT["match"]):
             FAULT["remaining"] -= 1
             log("one-shot-database-fault", pid=pid, match=FAULT["match"])
