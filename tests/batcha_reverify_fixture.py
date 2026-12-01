@@ -110,3 +110,17 @@ def read_clock():return observed_clocks()
 def advance_clock(body:ClockInput):
     if body.absolute_utc.tzinfo is None or not 2026<=body.absolute_utc.year<=2028:raise HTTPException(400,'Bound synthetic 2026-2028 clock only')
     set_clock(body.absolute_utc);return observed_clocks()
+
+@app.post('/__fixture/reverify/package-driver')
+def package_driver():
+    """Set credentials only on the existing disposable fixture driver."""
+    from app.db.models.driver import Driver
+    from app.services.auth import get_password_hash
+    with SessionLocal() as db:
+        driver=db.query(Driver).filter_by(vehicle_number='FIXTURE').one()
+        driver.email='qa.package.driver@example.com'
+        driver.hashed_password=get_password_hash('fixture-only-secret')
+        driver.is_temp_password=0
+        driver.status='Busy'
+        db.commit()
+        return {'driver_id':driver.id,'aggregator_id':driver.aggregator_id,'email':driver.email}
