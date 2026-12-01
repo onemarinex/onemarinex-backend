@@ -124,3 +124,43 @@ def package_driver():
         driver.status='Busy'
         db.commit()
         return {'driver_id':driver.id,'aggregator_id':driver.aggregator_id,'email':driver.email}
+
+@app.get('/__fixture/reverify/auth-counts')
+def auth_counts():
+    from app.db.base import Base
+    from sqlalchemy import select,func
+    with engine.connect() as conn:
+        return {t.name:conn.execute(select(func.count()).select_from(t)).scalar_one()
+                for t in Base.metadata.sorted_tables
+                if any(word in t.name for word in ('session','refresh','token'))}
+
+@app.post('/__fixture/reverify/package-pricing')
+def package_pricing():
+    """Published synthetic five-hour fare and serving provider, no route replacement."""
+    from app.db.models.driver import Driver
+    from app.db.models.aggregator_profile import AggregatorProfile
+    from app.db.models.pricing_controls import PricingRideType,PricingVehicleCategory,PricingDuration,PricingRule
+    with SessionLocal() as db:
+        port=db.query(Port).filter_by(code='port_visakhapatnam').one()
+        driver=db.query(Driver).filter_by(vehicle_number='FIXTURE').one()
+        driver.vehicle_type='ac';driver.vehicle_name='QA Sedan';driver.status='Available'
+        provider=db.get(AggregatorProfile,driver.aggregator_id)
+        provider.provider_type='partnered_driver';provider.status='Active'
+        ride=db.query(PricingRideType).filter_by(code='package_trip').first()
+        if ride is None:
+            ride=PricingRideType(code='package_trip',name='QA five hour package',pricing_mode='package',supports_duration=True,is_active=True)
+            db.add(ride);db.flush()
+        vehicle=db.query(PricingVehicleCategory).filter_by(port_id=port.id,code='ac').first()
+        if vehicle is None:
+            vehicle=PricingVehicleCategory(port_id=port.id,code='ac',name='QA Sedan',seating_capacity=4,is_active=True)
+            db.add(vehicle);db.flush()
+        duration=db.query(PricingDuration).filter_by(port_id=port.id,ride_type_id=ride.id,duration_minutes=300).first()
+        if duration is None:
+            duration=PricingDuration(port_id=port.id,ride_type_id=ride.id,name='5 hours',duration_minutes=300,is_active=True)
+            db.add(duration);db.flush()
+        rule=db.query(PricingRule).filter_by(port_id=port.id,ride_type_id=ride.id,vehicle_category_id=vehicle.id,provider_type='partner_drivers',duration_id=duration.id).first()
+        if rule is None:
+            rule=PricingRule(port_id=port.id,ride_type_id=ride.id,vehicle_category_id=vehicle.id,provider_type='partner_drivers',duration_id=duration.id,base_fare=100,included_km=50,price_per_extra_hour=20,is_active=True,is_archived=False,version=1,created_by='QA isolated fixture')
+            db.add(rule)
+        db.commit()
+        return {'rule_id':rule.id,'provider_id':provider.id,'driver_id':driver.id,'vehicle_name':'QA Sedan 5 hours','duration_minutes':300}

@@ -24,6 +24,7 @@ SEED_TABLES = {
     "cab_bookings", "crew_sos_requests", "crew_sos_timeline_events", "incidents", "agent_profiles",
     "users",
     "company_user_memberships", "vessel_role_claims", "aggregator_profiles", "booking_invitations",
+    "shipping_companies", "report_snapshots", "agency_transfers",
 }
 HIDDEN = {"hashed_password", "password", "code_hash", "ride_otp", "token",
           "access_token", "refresh_token", "secret", "magic_token"}
@@ -194,7 +195,7 @@ def install(app):
 
     @app.post("/__fixture/batch/fault")
     def fault(body: Fault):
-        if body.match not in {"insert into crew_sos_requests", "update crew_assignments"}:
+        if body.match not in {"insert into crew_sos_requests", "update crew_assignments", "update cab_bookings", "update crew_sos_requests"}:
             raise HTTPException(400, "Unsupported isolated fault boundary")
         FAULT.update(match=body.match, remaining=1, events=[])
         return {"armed": True, "match": body.match, "remaining": 1}
