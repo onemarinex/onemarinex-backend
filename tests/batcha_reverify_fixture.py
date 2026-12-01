@@ -18,6 +18,7 @@ from test_company_operations_http import OperationsHTTP
 @app.post('/__fixture/reverify/reset')
 def reset_synthetic_only():
     assert engine.url.database=='company_ops_fixture' and engine.url.host=='127.0.0.1'
+    if CLOCK.is_file():set_clock(datetime(2027,1,19,8,0,tzinfo=timezone.utc))
     reset=OperationsHTTP(); reset.setUp()
     reset.port.name='Visakhapatnam'
     reset.port.code='port_visakhapatnam'
@@ -49,6 +50,12 @@ def seed_history(body:HistorySeed):
         w=db.query(VesselCall).filter_by(vessel_id=v.id,ended_at=None).one()
         user=db.query(User).filter_by(email='agent@example.com').one()
         now=datetime.now(timezone.utc)
+        other_user=db.query(User).filter_by(email='otheragent@example.com').one()
+        other_agency=db.query(AgentProfile).filter_by(user_id=other_user.id).one()
+        existing_history=db.query(VesselCall).filter(VesselCall.vessel_id==v.id,VesselCall.ended_at.isnot(None)).all()
+        if not existing_history:
+            for days,agency in [(20,w.agency_id),(10,other_agency.id)]:
+                db.add(VesselCall(vessel_id=v.id,agency_id=agency,port_id=w.port_id,vessel_name=v.name,imo_number=v.imo_number,agency_name='QA historical agency',port_name=w.port_name,port_timezone='Asia/Kolkata',started_at=now-timedelta(days=days),ended_at=now-timedelta(days=days-1),status='DEPARTED'))
         if db.get(VesselCallActual,(w.id,'ATA')) is None:
             db.add(VesselCallActual(call_id=w.id,event='ATA',occurred_at=now-timedelta(hours=1),actor_id=user.id,evidence_reference='QA synthetic fixture actual',port_timezone='Asia/Kolkata'))
         b=CabBooking(booking_id='QA-history-'+str(v.id),vessel_id=v.id,vessel_call_id=w.id,agency_id=w.agency_id,context_resolution='CONFIRMED_AGENCY',pickup_address='QA Gate',pickup_lat=17.72,pickup_lng=83.31,drop_address='QA Town',drop_lat=17.73,drop_lng=83.32,vehicle_type='ac',vehicle_name='QA Sedan',estimated_price=0,distance_km=1,status='completed',num_passengers=1,created_at=now,trip_completed_at=now)
@@ -65,3 +72,30 @@ def seed_history(body:HistorySeed):
         db.add(VesselRoleClaim(company_id=company_id,vessel_id=v.id,role='ISM_MANAGER',effective_start=now-timedelta(days=1),status='APPROVED'))
         db.commit()
         return {'vessel_id':v.id,'call_id':w.id,'booking_id':b.id,'incident_id':incident.id,'port_id':port.id,'port_code':port.code}
+
+# Shared process/database/browser wall-clock source, enabled only in the guarded CI namespace.
+import os,time
+from pathlib import Path
+from sqlalchemy import text
+CLOCK=Path('/tmp/heyports-qa-clock-offset')
+def set_clock(target):
+    if not CLOCK.is_file() or os.getenv('FAKETIME_TIMESTAMP_FILE')!=str(CLOCK):
+        raise HTTPException(503,'Shared QA clock was not enabled by isolated runner')
+    offset=float(CLOCK.read_text().strip().removesuffix('s'))
+    real_now=time.time()-offset
+    new_offset=target.timestamp()-real_now
+    temporary=CLOCK.with_suffix('.new')
+    temporary.write_text(f'{new_offset:+.6f}s')
+    temporary.chmod(0o644);os.replace(temporary,CLOCK)
+def observed_clocks():
+    with engine.connect() as c:
+        database=c.execute(text('select clock_timestamp()')).scalar_one()
+    return {'api_utc':datetime.now(timezone.utc).isoformat(),'postgres_utc':database.isoformat(),'offset':CLOCK.read_text().strip() if CLOCK.is_file() else None,'mechanism':'isolated LD_PRELOAD libfaketime relative offset; monotonic clock remains real'}
+class ClockInput(BaseModel):
+    absolute_utc:datetime
+@app.get('/__fixture/reverify/clock')
+def read_clock():return observed_clocks()
+@app.post('/__fixture/reverify/clock')
+def advance_clock(body:ClockInput):
+    if body.absolute_utc.tzinfo is None or not 2026<=body.absolute_utc.year<=2028:raise HTTPException(400,'Bound synthetic 2026-2028 clock only')
+    set_clock(body.absolute_utc);return observed_clocks()
