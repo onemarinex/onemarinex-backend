@@ -19,6 +19,8 @@ from test_company_operations_http import OperationsHTTP
 def reset_synthetic_only():
     assert engine.url.database=='company_ops_fixture' and engine.url.host=='127.0.0.1'
     reset=OperationsHTTP(); reset.setUp()
+    reset.port.name='Visakhapatnam'
+    reset.port.code='port_visakhapatnam'
     reset.agency.assigned_port=reset.port.code
     reset.agency2.assigned_port=reset.port.code
     reset.db.add(PortRule(port_name=reset.port.name,timezone='Asia/Kolkata'))
