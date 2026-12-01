@@ -21,6 +21,8 @@ def reset_synthetic_only():
     reset=OperationsHTTP(); reset.setUp()
     reset.port.name='Visakhapatnam'
     reset.port.code='port_visakhapatnam'
+    reset.agency.agent_identifier='AG-QA-001'
+    reset.agency2.agent_identifier='AG-QA-002'
     reset.agency.assigned_port=reset.port.code
     reset.agency2.assigned_port=reset.port.code
     reset.db.add(PortRule(port_name=reset.port.name,timezone='Asia/Kolkata'))
@@ -53,7 +55,7 @@ def seed_history(body:HistorySeed):
         db.add(b)
         incident=Incident(incident_id='QA-HISTORY-'+str(v.id),type=IncidentType.CREW,title='QA historical event',description='Synthetic pre-existing stamp',vessel_id=v.id,vessel_call_id=w.id,agency_id=w.agency_id,context_resolution='CONFIRMED_AGENCY',created_at=now)
         db.add(incident)
-        port=db.query(Port).filter_by(code='qa_other').first()
+        port=db.query(Port).filter_by(code='port_qaother').first()
         if port is None:
             port=Port(name='QA Other Port',code='qa_other');db.add(port);db.flush()
             db.add(PortRule(port_name=port.name,timezone='Asia/Kolkata'))
