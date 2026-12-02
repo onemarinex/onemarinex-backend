@@ -7,6 +7,18 @@ from app.db.models.driver_magic_link import DriverMagicLink,DriverMagicLinkReach
 assert engine.url.host=='127.0.0.1' and engine.url.port==55957 and engine.url.database=='company_ops_fixture'
 
 def install(app):
+    @app.post('/__fixture/batchb/pass-venue')
+    def pass_venue():
+        from app.db.models.vendors import Vendors
+        from app.db.models.port import Port
+        from app.db.models.user import User
+        from app.db.models.crew_profile import CrewProfile
+        with SessionLocal() as db:
+            port=db.query(Port).filter_by(code='port_visakhapatnam').one();port.is_active=True;port.crew_visible=True
+            user=db.query(User).filter_by(email='collision@example.com').one()
+            db.query(CrewProfile).filter_by(user_id=user.id).update({'current_port':port.name})
+            v=Vendors(port_id=port.id,name='QA Pass Only Venue',location_name='QA quay',distance_from_port=1,rating=4,lat=17.74,lng=83.35,phone='5550101004',status='Active',category='restaurant',images=[])
+            db.add(v);db.commit();return {'venue_id':v.id,'port_id':port.id,'port_code':port.code,'no_trip_seeded':True}
     @app.post('/__fixture/batchb/review-ui')
     def review_ui():
         from app.db.models.crew_profile import CrewProfile
