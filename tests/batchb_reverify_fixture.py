@@ -118,7 +118,7 @@ def auth_state():
     with SessionLocal() as db:
         return {'challenges':[{'id':r.id,'email':r.email,'attempts':r.attempts,'expires_at':r.expires_at,'verified':r.verified} for r in db.query(EmailVerification)],
                 'resets':[{'id':r.id,'user_id':r.user_id,'expires_at':r.expires_at} for r in db.query(PasswordReset)],
-                'credentials':[{'id':r.id,'email':r.email,'original_password_valid':verify_password(PASSWORD,r.hashed_password),'changed_password_valid':verify_password('QA-Changed-Only-2027!',r.hashed_password),'reset_password_valid':verify_password('QA-Reset-Only-2027!',r.hashed_password)} for r in db.query(User).filter(User.email.in_(['collision@example.com','qa.auth.q@example.com']))]}
+                'credentials':[{'id':r.id,'email':r.email,'original_credential_matches':verify_password(PASSWORD,r.hashed_password),'changed_credential_matches':verify_password('QA-Changed-Only-2027!',r.hashed_password),'reset_credential_matches':verify_password('QA-Reset-Only-2027!',r.hashed_password)} for r in db.query(User).filter(User.email.in_(['collision@example.com','qa.auth.q@example.com']))]}
 
 @app.post('/__fixture/batchb/expired-credential')
 def expired_credential():
@@ -150,3 +150,63 @@ def mail_mode(body:MailMode):
     global MAIL_FAIL
     MAIL_FAIL=body.fail
     return {'synthetic_transport_failure':MAIL_FAIL}
+
+# Production-mounted standalone review router; fixture observes genuine policy.
+from app.api.v1 import routes_reviews
+app.include_router(routes_reviews.router,prefix='/api/v1/reviews')
+
+class Facilities(BaseModel):
+    inactive:bool=False
+@app.post('/__fixture/batchb/facilities')
+def facility_seed(body:Facilities):
+    from app.db.models.port import Port
+    from app.db.models.port_rule import PortRule
+    from app.db.models.vendors import Vendors
+    from app.db.models.venue_review import VenueReview
+    from app.db.models.cab_booking import CabBooking,BookingStatus
+    from app.db.models.vessel import Vessel
+    from app.db.models.vessel_call import VesselCall
+    from app.db.models.port_service_request import PortServiceRequest
+    with SessionLocal() as db:
+        vz=db.query(Port).filter_by(code='port_visakhapatnam').one()
+        vz.is_active=True;vz.crew_visible=True
+        mb=Port(name='Mumbai',code='port_mumbai',is_active=True,crew_visible=True)
+        hidden=Port(name='QA Not Yet Live',code='qa_not_yet_live',is_active=False,crew_visible=False)
+        db.add_all([mb,hidden]);db.flush()
+        db.add(PortRule(port_name=mb.code,timezone='Asia/Kolkata'))
+        shared=db.query(PortRule).filter(PortRule.port_name.in_([vz.name,vz.code])).first()
+        shared.opening_time='08:00';shared.closing_time='22:00'
+        from app.db.models.aggregator_profile import AggregatorProfile
+        other=db.query(User).filter_by(email='otherprovider@example.com').one()
+        db.query(AggregatorProfile).filter_by(user_id=other.id).update({'operating_port_id':mb.id})
+        p=db.query(User).filter_by(email='collision@example.com').one()
+        q=db.query(User).filter_by(email='qa.auth.q@example.com').one()
+        p.name=None
+        for user,port in [(p,vz),(q,mb)]:
+            db.query(CrewProfile).filter_by(user_id=user.id).update({'current_port':port.name})
+        def venue(port,name,status):
+            v=Vendors(port_id=port.id,name=name,location_name='QA maritime facility',distance_from_port=1,rating=4,lat=17.74,lng=83.35,phone='5550101004',email='qa.venue@example.com',status=status,category='restaurant',images=[])
+            db.add(v);db.flush();return v
+        fx=venue(vz,'QA VZ Facility','Inactive' if body.inactive else 'Active')
+        fy=venue(mb,'QA MB Facility','Active')
+        off=venue(vz,'QA Inactive Facility','Inactive')
+        db.add(VenueReview(venue_type='restaurant',venue_id=fx.id,user_id=p.id,rating=4,review_text='QA retained legacy review'))
+        profile=db.query(CrewProfile).filter_by(user_id=p.id).one()
+        driver=db.query(Driver).filter_by(vehicle_number='FIXTURE').one()
+        vessel=db.query(Vessel).filter_by(name='Fixture MV').one()
+        call=db.query(VesselCall).filter_by(vessel_id=vessel.id).one()
+        booking=CabBooking(booking_id='QA-B-REVIEW',crew_id=profile.id,port_id=vz.id,port=vz.code,vessel_id=vessel.id,vessel_call_id=call.id,agency_id=call.agency_id,context_resolution='CONFIRMED_AGENCY',pickup_address='QA Gangway',pickup_lat=17.69,pickup_lng=83.29,drop_address=fx.name,drop_lat=17.74,drop_lng=83.35,vehicle_type='ac',vehicle_name='QA Sedan',estimated_price=2000,final_fare=2000,distance_km=6,status=BookingStatus.COMPLETED,assigned_driver_id=driver.id,provider_id=driver.aggregator_id,trip_started_at=datetime.now(timezone.utc)-timedelta(hours=5),trip_completed_at=datetime.now(timezone.utc),final_return_at=datetime.now(timezone.utc),final_return_latitude=17.69,final_return_longitude=83.29,num_passengers=1)
+        db.add(booking);db.commit()
+        return {'vz':{'id':vz.id,'code':vz.code},'mb':{'id':mb.id,'code':mb.code},'hidden':{'id':hidden.id,'code':hidden.code},'fx':fx.id,'fy':fy.id,'inactive':off.id,'booking_id':booking.booking_id,'driver_id':driver.id,'legacy_review_ids':[r.id for r in db.query(VenueReview)],'owner_profile_id':profile.id,'caller_port':vz.name}
+
+class Interest(BaseModel):
+    port_code:str
+    count:int
+@app.post('/__fixture/batchb/interest')
+def interest_seed(body:Interest):
+    from app.db.models.port_service_request import PortServiceRequest
+    if body.port_code not in {'port_qa_not_yet_live','port_visakhapatnam'} or body.count not in {0,20}:raise HTTPException(400,'Bound synthetic count/port only')
+    with SessionLocal() as db:
+        db.query(PortServiceRequest).filter_by(port_code=body.port_code).delete()
+        for i in range(body.count):db.add(PortServiceRequest(port_code=body.port_code,email=f'qa.interest{i}@example.com',request_type='service_request'))
+        db.commit();return {'actual_rows':body.count,'port_code':body.port_code}
