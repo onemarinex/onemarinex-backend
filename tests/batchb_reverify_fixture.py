@@ -365,3 +365,93 @@ def active_trip(body:ActiveTrip):
         link.itinerary_stops=[{'id':'pickup','name':'QA Gangway','type':'pickup','lat':17.69,'lng':83.29},{'id':'f1','name':'QA Planned Facility','type':'facility','lat':17.74,'lng':83.35},{'id':'trip_end','name':'Trip End (Port)','type':'trip_end','lat':17.69,'lng':83.29}]
         db.commit()
         return {'booking_id':booking.booking_id,'booking_pk':booking.id,'driver_id':booking.assigned_driver_id,'magic_link_id':link.id,'token':link.token,'otp':booking.otp,'started_at':start,'port_id':port.id,'assignment_id':assignment.id,'seed_limit':'Existing saved quotation and assigned/on-trip state only; actual API transitions tested separately'}
+
+
+def _m0824_provider(db,email,company,provider_type='aggregator',status='Active',port_id=None,driver=None):
+    """Create/refresh one synthetic provider with an on-duty matching driver."""
+    from app.db.models.aggregator_profile import AggregatorProfile
+    user=db.query(User).filter_by(email=email).first()
+    if not user:
+        user=User(email=email,name=company,role='aggregator',hashed_password=get_password_hash(PASSWORD))
+        db.add(user);db.flush()
+    profile=db.query(AggregatorProfile).filter_by(user_id=user.id).first()
+    if not profile:
+        profile=AggregatorProfile(user_id=user.id,company_name=company,provider_type=provider_type,operating_port_id=port_id,status=status)
+        db.add(profile);db.flush()
+    profile.company_name=company;profile.provider_type=provider_type
+    profile.operating_port_id=port_id;profile.status=status
+    row=db.query(Driver).filter_by(aggregator_id=profile.id).first()
+    if not row:
+        row=Driver(aggregator_id=profile.id,name=company+' driver',phone=driver or '5550824000',vehicle_number='QA-M0824-'+str(profile.id),vehicle_type='ac',status='Available')
+        db.add(row);db.flush()
+    row.vehicle_type='ac';row.status='Available'
+    return user,profile,row
+
+
+@app.post('/__fixture/batchb/eligibility-audience')
+def eligibility_audience():
+    """Seed one crew-direct pending booking whose first broadcast froze P1+P2 only.
+
+    P3 is created after the broadcast and P4 is agency-only/private; neither was
+    in the original audience. The genuine decline, accept, suspension and owner
+    guard code paths stay mounted for the test to exercise.
+    """
+    from app.db.models.port import Port
+    from app.db.models.port_rule import PortRule
+    from app.db.models.cab_booking import CabBooking,BookingStatus,RideType,VehicleType
+    from app.db.models.booking_timeline import BookingTimeline,TimelineEventType
+    from app.db.models.vessel import Vessel
+    from app.db.models.vessel_call import VesselCall
+    with SessionLocal() as db:
+        vz=db.query(Port).filter_by(code='port_visakhapatnam').one()
+        if not db.query(PortRule).filter(PortRule.port_name.in_([vz.name,vz.code])).first():
+            db.add(PortRule(port_name=vz.code,timezone='Asia/Kolkata'));db.flush()
+        _,p1,d1=_m0824_provider(db,'provider@example.com','QA M08-24 P1',port_id=vz.id)
+        _,p2,d2=_m0824_provider(db,'otherprovider@example.com','QA M08-24 P2',port_id=vz.id,driver='5550824002')
+        _,p3,d3=_m0824_provider(db,'qa.m0824.p3@example.com','QA M08-24 P3',status='Inactive',port_id=vz.id,driver='5550824003')
+        _,p4,d4=_m0824_provider(db,'qa.m0824.p4@example.com','QA M08-24 P4',provider_type='partnered_driver',port_id=vz.id,driver='5550824004')
+        crew_user=db.query(User).filter_by(email='collision@example.com').one()
+        crew=db.query(CrewProfile).filter_by(user_id=crew_user.id).one()
+        vessel=db.query(Vessel).filter_by(name='Fixture MV').one()
+        call=db.query(VesselCall).filter_by(vessel_id=vessel.id,ended_at=None).one()
+        now=datetime.now(timezone.utc)
+        booking=CabBooking(
+            booking_id='QA-M0824-AUDIENCE',crew_id=crew.id,port_id=vz.id,port=vz.code,
+            vessel_id=vessel.id,vessel_call_id=call.id,agency_id=call.agency_id,
+            context_resolution='assignment',pickup_address='QA M08-24 Gangway',
+            pickup_lat=17.69,pickup_lng=83.29,drop_address='QA M08-24 City',
+            drop_lat=17.74,drop_lng=83.35,vehicle_type=VehicleType.AC,
+            vehicle_name='QA Sedan',estimated_price=2000,distance_km=6,
+            ride_type=RideType.GUARANTEED_COORDINATED_RIDE,trip_type='package_trip',
+            num_passengers=1,status=BookingStatus.PENDING_PROVIDER_RESPONSE,
+            quote_snapshot={'trip_type':'package_trip','quoted_price':2000,'base_fare':2000,'included_minutes':300,'extra_hour_rate':100,'pricing_rule_version':1,'fixture_origin':'frozen broadcast audience prerequisite'},
+            created_at=now,
+        )
+        db.add(booking);db.flush()
+        db.add(BookingTimeline(booking_id=booking.id,event_type=TimelineEventType.BOOKING_CREATED.value,actor_id=crew.id,actor_type='crew',event_time=now,event_metadata={'ride_type':RideType.GUARANTEED_COORDINATED_RIDE.value}))
+        db.add(BookingTimeline(booking_id=booking.id,event_type=TimelineEventType.PROVIDER_NOTIFIED.value,actor_id=None,actor_type='system',event_time=now,event_metadata={'eligible_provider_count':2,'eligible_provider_ids':[p1.id,p2.id]}))
+        db.commit()
+        return {
+            'booking_id':booking.booking_id,'booking_pk':booking.id,'crew_id':crew.id,
+            'crew_user_id':crew_user.id,'port_id':vz.id,
+            'p1_id':p1.id,'p2_id':p2.id,'p3_id':p3.id,'p4_id':p4.id,
+            'driver_ids':[d1.id,d2.id,d3.id,d4.id],
+            'frozen_audience':[p1.id,p2.id],
+            'seed_limit':'Booking and first-broadcast audience are synthetic prerequisites; decline, suspension, accept and owner-guard transitions use the mounted genuine handlers',
+        }
+
+
+class UnfinishedGuard(BaseModel):
+    crew_id:int
+    excluding_id:int|None=None
+@app.post('/__fixture/batchb/unfinished-guard')
+def unfinished_guard(body:UnfinishedGuard):
+    """Run the genuine unfinished-booking guard without creating a booking."""
+    from app.services.booking_owner_guard import require_no_unfinished_booking
+    with SessionLocal() as db:
+        try:
+            require_no_unfinished_booking(db,body.crew_id,excluding_id=body.excluding_id)
+            blocked=False;detail=None
+        except HTTPException as exc:
+            blocked=True;detail=exc.detail
+    return {'blocked':blocked,'detail':detail,'scope':'genuine booking_owner_guard on a read-only session','fixture_only':True}
