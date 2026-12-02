@@ -472,3 +472,5 @@ def legacy_authors(body:LegacyAuthors):
             u=User(email=email_address,name=None if i%2==0 else '',role='crew',hashed_password=get_password_hash(PASSWORD));db.add(u);db.flush()
             db.add(VenueReview(venue_type='restaurant',venue_id=venue.id,user_id=u.id,rating=4,review_text='QA retained legacy '+str(i)))
         db.commit();return {'count':body.count,'venue_id':venue.id,'null_or_empty_names':True,'historical_only':True}
+from batchb_review_ui_fixture import install as install_review_ui
+install_review_ui(app)
