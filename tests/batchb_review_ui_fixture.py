@@ -1,12 +1,49 @@
 """Synthetic review targets only; genuine owner review routes remain unchanged."""
 from datetime import datetime,timezone
 import secrets
+from datetime import timedelta
+from pydantic import BaseModel
+from fastapi import HTTPException
 from app.db.session import SessionLocal,engine
 from app.db.models.cab_booking import CabBooking
 from app.db.models.driver_magic_link import DriverMagicLink,DriverMagicLinkReachEvent
 assert engine.url.host=='127.0.0.1' and engine.url.port==55957 and engine.url.database=='company_ops_fixture'
 
+class RetirementSetup(BaseModel):
+    active:bool=False
+    transfer_assignment_id:int
+
 def install(app):
+    @app.post('/__fixture/batchb/retirement-history')
+    def retirement_history(body:RetirementSetup):
+        from app.db.models.driver import Driver
+        from app.db.models.crew_profile import CrewProfile
+        from app.db.models.user import User
+        from app.db.models.agency_transfer import AgencyTransfer,AgencyTransferEvent
+        from app.db.models.crew_assignment import CrewAssignment
+        with SessionLocal() as db:
+            b=db.query(CabBooking).filter_by(booking_id='QA-B-REVIEW').one();now=datetime.now(timezone.utc)
+            d=db.get(Driver,b.assigned_driver_id);d.vehicle_type='ac';d.vehicle_name='QA Sedan';d.status='Busy' if body.active else 'Available'
+            fields={c.name:getattr(b,c.name) for c in CabBooking.__table__.columns if c.name not in {'id','booking_id'}}
+            historical=CabBooking(**fields,booking_id='QA-RETIRED-HISTORY-2');historical.driver_id=d.id;historical.assigned_driver_id=d.id;historical.created_at=now-timedelta(hours=5);historical.trip_started_at=now-timedelta(hours=4);historical.started_at=historical.trip_started_at;historical.trip_completed_at=now-timedelta(hours=3);historical.completed_at=historical.trip_completed_at;historical.final_return_at=historical.trip_completed_at;db.add(historical)
+            q=db.query(CrewProfile).join(User).filter(User.email=='qa.auth.q@example.com').one()
+            new=dict(fields);new.update(crew_id=q.id,status='provider_accepted',provider_id=d.aggregator_id,aggregator_id=d.aggregator_id,driver_id=None,assigned_driver_id=None,trip_started_at=None,started_at=None,trip_completed_at=None,completed_at=None,final_return_at=None,final_return_latitude=None,final_return_longitude=None,final_fare=None)
+            unstarted=CabBooking(**new,booking_id='QA-RETIRED-NEW-WORK');db.add(unstarted)
+            assignment=db.get(CrewAssignment,body.transfer_assignment_id)
+            if assignment is None or assignment.vessel_call_id!=b.vessel_call_id:raise HTTPException(400,'Synthetic historical transfer requires matching call assignment')
+            agent=db.query(User).filter_by(email='agent@example.com').one()
+            transfer=AgencyTransfer(agency_id=b.agency_id,vessel_call_id=b.vessel_call_id,provider_id=d.aggregator_id,assignment_ids=[assignment.id],movement_type='SIGN_ON',pickup='QA Historical Airport',destination='QA Historical Gangway',travel_at=now-timedelta(hours=2.5),status='COMPLETED',driver_id=d.id,started_at=now-timedelta(hours=2.5),completed_at=now-timedelta(hours=2),created_by_user_id=agent.id)
+            db.add(transfer);db.flush();db.add(AgencyTransferEvent(transfer_id=transfer.id,actor_user_id=agent.id,action='complete',previous_state={'status':'ON_TRIP'},next_state={'status':'COMPLETED','driver_id':d.id},reason='QA retained historical transport audit'))
+            b.driver_id=d.id;b.created_at=now-timedelta(hours=2);b.trip_started_at=now-timedelta(minutes=90);b.started_at=b.trip_started_at;b.trip_completed_at=now-timedelta(minutes=60);b.completed_at=b.trip_completed_at;b.final_return_at=b.trip_completed_at
+            link=db.query(DriverMagicLink).filter_by(booking_id=b.id).one()
+            for e in db.query(DriverMagicLinkReachEvent).filter_by(magic_link_id=link.id):e.reached_at=now-timedelta(minutes={'pickup':90,'f1':80,'f3':70,'trip_end':60}.get(e.stop_id,75))
+            if body.active:
+                b.status='on_trip';b.driver_id=d.id;b.trip_started_at=now-timedelta(minutes=30);b.started_at=b.trip_started_at;b.trip_completed_at=None;b.completed_at=None;b.final_return_at=None;b.final_return_latitude=None;b.final_return_longitude=None;b.final_fare=None
+                b.quote_snapshot={**(b.quote_snapshot or {}),'trip_type':'package_trip'}
+                link=db.query(DriverMagicLink).filter_by(booking_id=b.id).one();link.otp_verified_at=b.trip_started_at
+                db.query(DriverMagicLinkReachEvent).filter_by(magic_link_id=link.id,stop_id='trip_end').delete()
+                for e in db.query(DriverMagicLinkReachEvent).filter_by(magic_link_id=link.id):e.reached_at=now-timedelta(minutes={'pickup':30,'f1':20,'f3':10}.get(e.stop_id,15))
+            db.commit();return {'driver_id':d.id,'provider_id':d.aggregator_id,'booking_id':b.booking_id,'booking_pk':b.id,'historical_booking_id':historical.booking_id,'new_booking_id':unstarted.booking_id,'historical_transfer_id':transfer.id,'active':body.active,'context':'Saved chronological historical/ongoing state prerequisite only;retirement and completion remain genuine app operations'}
     @app.post('/__fixture/batchb/pass-venue')
     def pass_venue():
         from app.db.models.vendors import Vendors
@@ -17,7 +54,7 @@ def install(app):
             port=db.query(Port).filter_by(code='port_visakhapatnam').one();port.is_active=True;port.crew_visible=True
             user=db.query(User).filter_by(email='collision@example.com').one()
             db.query(CrewProfile).filter_by(user_id=user.id).update({'current_port':port.name})
-            v=Vendors(port_id=port.id,name='QA Pass Only Venue',location_name='QA quay',distance_from_port=1,rating=4,lat=17.74,lng=83.35,phone='5550101004',status='Active',category='restaurant',images=[])
+            v=Vendors(port_id=port.id,name='QA Pass Only Venue',email='qa.pass.venue@example.com',location_name='QA quay',distance_from_port=1,rating=4,lat=17.74,lng=83.35,phone='5550101004',status='Active',category='restaurant',images=[])
             db.add(v);db.commit();return {'venue_id':v.id,'port_id':port.id,'port_code':port.code,'no_trip_seeded':True}
     @app.post('/__fixture/batchb/review-ui')
     def review_ui():
