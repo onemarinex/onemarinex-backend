@@ -205,7 +205,8 @@ class Interest(BaseModel):
 @app.post('/__fixture/batchb/interest')
 def interest_seed(body:Interest):
     from app.db.models.port_service_request import PortServiceRequest
-    if body.port_code not in {'port_qa_not_yet_live','port_visakhapatnam'} or body.count not in {0,20}:raise HTTPException(400,'Bound synthetic count/port only')
+    from app.services.port_identity import canonical_port_code
+    if body.port_code not in {canonical_port_code('QA Not Yet Live'),'port_visakhapatnam'} or body.count not in {0,20}:raise HTTPException(400,'Bound synthetic count/port only')
     with SessionLocal() as db:
         db.query(PortServiceRequest).filter_by(port_code=body.port_code).delete()
         for i in range(body.count):db.add(PortServiceRequest(port_code=body.port_code,email=f'qa.interest{i}@example.com',request_type='service_request'))
