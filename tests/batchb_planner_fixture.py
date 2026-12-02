@@ -13,6 +13,8 @@ METRICS=[]
 class Inventory(BaseModel):
     count:int=Field(ge=20,le=1000)
 def install(app):
+    from app.api.v1 import routes_itinerary
+    app.include_router(routes_itinerary.router,prefix='/api/v1/itinerary')
     if not tracemalloc.is_tracing():tracemalloc.start(1)
     @event.listens_for(engine,'before_cursor_execute')
     def observe_sql(conn,cursor,statement,parameters,context,executemany):

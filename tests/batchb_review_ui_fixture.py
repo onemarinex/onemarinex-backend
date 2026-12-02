@@ -16,6 +16,16 @@ class RetirementSetup(BaseModel):
 def install(app):
     from batchb_planner_fixture import install as install_planner
     install_planner(app)
+    @app.post('/__fixture/batchb/shared-return-prerequisite')
+    def shared_return_prerequisite():
+        with SessionLocal() as db:
+            b=db.query(CabBooking).filter_by(booking_id='QA-B-REVIEW').one()
+            if b.status!='on_trip':raise HTTPException(400,'Synthetic shared return requires saved started trip')
+            link=db.query(DriverMagicLink).filter_by(booking_id=b.id).one()
+            if db.query(DriverMagicLinkReachEvent).filter_by(magic_link_id=link.id).count():raise HTTPException(400,'Synthetic shared return requires no prior reaches')
+            from app.services.magic_link_service import _normalize_itinerary_stops
+            link.itinerary_stops=_normalize_itinerary_stops(b,[{'id':'pickup','name':'QA Gangway','type':'pickup'},{'id':'f1','name':'QA Shared F1','type':'facility'},{'id':'f3','name':'QA Shared F3 Unreached','type':'facility'},{'id':'trip_end','name':'Trip End (Port)','type':'trip_end'}])
+            b.num_passengers=1;db.commit();return {'booking_id':b.booking_id,'fixture_only':True,'scope':'Saved semantic itinerary prerequisite only;actual reach,return,fare,movement and completion handlers unchanged'}
     @app.post('/__fixture/batchb/retirement-history')
     def retirement_history(body:RetirementSetup):
         from app.db.models.driver import Driver
