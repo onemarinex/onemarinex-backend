@@ -14,6 +14,8 @@ class RetirementSetup(BaseModel):
     transfer_assignment_id:int
 
 def install(app):
+    from batchb_planner_fixture import install as install_planner
+    install_planner(app)
     @app.post('/__fixture/batchb/retirement-history')
     def retirement_history(body:RetirementSetup):
         from app.db.models.driver import Driver
