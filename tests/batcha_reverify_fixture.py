@@ -112,27 +112,32 @@ import os,time
 from pathlib import Path
 from sqlalchemy import text
 CLOCK=Path('/tmp/heyports-qa-clock-offset')
-def set_clock(target):
+def set_clock(target,freeze=False):
     if not CLOCK.is_file() or os.getenv('FAKETIME_TIMESTAMP_FILE')!=str(CLOCK):
         raise HTTPException(503,'Shared QA clock was not enabled by isolated runner')
-    offset=float(CLOCK.read_text().strip().removesuffix('s'))
-    real_now=time.time()-offset
-    new_offset=target.timestamp()-real_now
+    import subprocess,sys
+    # Read the host clock in a child with no preload when restoring ticking mode.
+    # An absolute frozen timestamp cannot be parsed as a relative offset.
+    clean={k:v for k,v in os.environ.items() if k!='LD_PRELOAD' and not k.startswith('FAKETIME')}
+    real_now=float(subprocess.check_output([sys.executable,'-c','import time;print(time.time())'],env=clean,text=True).strip())
+    value=target.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S.%f') if freeze else f'{target.timestamp()-real_now:+.6f}s'
     temporary=CLOCK.with_suffix('.new')
-    temporary.write_text(f'{new_offset:+.6f}s')
+    temporary.write_text(value)
     temporary.chmod(0o644);os.replace(temporary,CLOCK)
 def observed_clocks():
     with engine.connect() as c:
         database=c.execute(text('select clock_timestamp()')).scalar_one()
-    return {'api_utc':datetime.now(timezone.utc).isoformat(),'postgres_utc':database.isoformat(),'offset':CLOCK.read_text().strip() if CLOCK.is_file() else None,'mechanism':'isolated LD_PRELOAD libfaketime relative offset; monotonic clock remains real'}
+    value=CLOCK.read_text().strip() if CLOCK.is_file() else None
+    return {'api_utc':datetime.now(timezone.utc).isoformat(),'postgres_utc':database.isoformat(),'offset':value,'frozen':bool(value and not value.startswith(('+','-','@'))),'mechanism':'isolated LD_PRELOAD libfaketime absolute frozen or relative ticking wall clock; monotonic clock remains real'}
 class ClockInput(BaseModel):
     absolute_utc:datetime
+    freeze:bool=False
 @app.get('/__fixture/reverify/clock')
 def read_clock():return observed_clocks()
 @app.post('/__fixture/reverify/clock')
 def advance_clock(body:ClockInput):
     if body.absolute_utc.tzinfo is None or not 2026<=body.absolute_utc.year<=2028:raise HTTPException(400,'Bound synthetic 2026-2028 clock only')
-    set_clock(body.absolute_utc);return observed_clocks()
+    set_clock(body.absolute_utc,freeze=body.freeze);return observed_clocks()
 
 @app.post('/__fixture/reverify/package-driver')
 def package_driver():
