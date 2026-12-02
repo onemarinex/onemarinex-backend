@@ -210,3 +210,55 @@ def interest_seed(body:Interest):
         db.query(PortServiceRequest).filter_by(port_code=body.port_code).delete()
         for i in range(body.count):db.add(PortServiceRequest(port_code=body.port_code,email=f'qa.interest{i}@example.com',request_type='service_request'))
         db.commit();return {'actual_rows':body.count,'port_code':body.port_code}
+
+from app.api.v1 import routes_payments
+app.include_router(routes_payments.router,prefix='/api/v1/crew/payments')
+from app.services import payments
+PAYMENT_CALLS=[]
+def fake_order(*args,**kwargs):
+    PAYMENT_CALLS.append({'operation':'create_order','amount':args[0] if args else None})
+    return {'order_id':'order_qa_adapter','currency':'INR','amount_paise':200000,'key_id':'qa-disabled-adapter','mock':False}
+def fake_verify(*args,**kwargs):
+    PAYMENT_CALLS.append({'operation':'verify_payment_signature'})
+    return False
+payments.create_order=fake_order
+payments.verify_payment_signature=fake_verify
+@app.get('/__fixture/batchb/payment-adapter')
+def payment_adapter():return {'calls':PAYMENT_CALLS,'transport':'synthetic no-egress adapter; genuine router guard retained'}
+
+@app.post('/__fixture/batchb/booking-guards')
+def booking_guards():
+    import secrets
+    from app.db.models.cab_booking import CabBooking
+    from app.db.models.payment import Payment
+    from app.db.models.booking_invitation import BookingInvitation
+    from app.db.models.driver_magic_link import DriverMagicLink,DriverMagicLinkReachEvent
+    from app.db.models.aggregator_profile import AggregatorProfile
+    PAYMENT_CALLS.clear()
+    with SessionLocal() as db:
+        p=db.query(User).filter_by(email='collision@example.com').one()
+        q=db.query(User).filter_by(email='qa.auth.q@example.com').one()
+        owner=db.query(CrewProfile).filter_by(user_id=p.id).one()
+        invitee=db.query(CrewProfile).filter_by(user_id=q.id).one()
+        r=User(email='qa.auth.r@example.com',name='QA foreign crew',role='crew',hashed_password=get_password_hash(PASSWORD))
+        db.add(r);db.flush()
+        foreign=CrewProfile(user_id=r.id,full_name='QA Foreign R',rank='AB',nationality='PH',passport_number='QA887799')
+        db.add(foreign)
+        provider_user=db.query(User).filter_by(email='otherprovider@example.com').one()
+        provider=db.query(AggregatorProfile).filter_by(user_id=provider_user.id).one()
+        other_driver=Driver(aggregator_id=provider.id,name='QA foreign driver',phone='5550101005',vehicle_number='QA-FOREIGN',rating=3.5)
+        db.add(other_driver);db.flush()
+        booking=db.query(CabBooking).filter_by(booking_id='QA-B-REVIEW').one()
+        booking.quote_snapshot={'base_fare':2000,'quoted_price':2000,'included_minutes':300,'extra_hour_rate':100,'pricing_rule_version':1,'fixture_origin':'saved historical quotation'}
+        db.add(BookingInvitation(booking_id=booking.id,invited_crew_id=invitee.id,invited_by_id=owner.id,status='active'))
+        stops=[{'id':'pickup','name':'QA gangway','type':'pickup'},{'id':'f1','name':'QA reached facility','type':'facility'},{'id':'f2','name':'QA planned unvisited facility','type':'facility'},{'id':'f3','name':'QA manually added reached stop','type':'waypoint'},{'id':'trip_end','name':'QA return port','type':'port'}]
+        link=DriverMagicLink(booking_id=booking.id,token=secrets.token_urlsafe(32),created_by_aggregator_id=booking.provider_id,itinerary_stops=stops,otp_verified_at=booking.trip_started_at,expires_at=datetime.now(timezone.utc)+timedelta(hours=1))
+        db.add(link);db.flush()
+        for stop_id in ['pickup','f1','f3','trip_end']:
+            db.add(DriverMagicLinkReachEvent(magic_link_id=link.id,stop_id=stop_id,stop_name=next(s['name'] for s in stops if s['id']==stop_id),latitude=17.74,longitude=83.35,reached_at=datetime.now(timezone.utc)-timedelta(minutes=1)))
+        records=[]
+        for profile,order,status in [(owner,'order_qa_unpaid','created'),(invitee,'order_qa_foreign','created'),(owner,'order_qa_old_paid','paid')]:
+            row=Payment(crew_id=profile.id,purpose='cab',reference=booking.booking_id,amount=2000,currency='INR',razorpay_order_id=order,status=status,is_mock=0,razorpay_payment_id='pay_qa_historical' if status=='paid' else None,paid_at=datetime.now(timezone.utc)-timedelta(days=1) if status=='paid' else None)
+            db.add(row);db.flush();records.append({'id':row.id,'order_id':order,'status':status})
+        db.commit()
+        return {'booking_id':booking.booking_id,'booking_pk':booking.id,'driver_id':booking.assigned_driver_id,'foreign_driver_id':other_driver.id,'unpaid':records[0],'foreign_payment':records[1],'historical_paid':records[2],'invitee_profile_id':invitee.id,'foreign_profile_id':foreign.id,'reached_stops':['f1','f3'],'unreached_stop':'f2'}
