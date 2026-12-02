@@ -118,7 +118,8 @@ def signup_fault():
 def auth_state():
     with SessionLocal() as db:
         return {'challenges':[{'id':r.id,'email':r.email,'attempts':r.attempts,'expires_at':r.expires_at,'verified':r.verified} for r in db.query(EmailVerification)],
-                'resets':[{'id':r.id,'user_id':r.user_id,'expires_at':r.expires_at} for r in db.query(PasswordReset)],
+                'resets':[{'id':r.id,'user_id':r.user_id,'driver_id':r.driver_id,'expires_at':r.expires_at,'storage_is_one_way_hash':bool(r.token and r.token.startswith(('$2a$','$2b$','$2y$')))} for r in db.query(PasswordReset)],
+                'driver_credentials':[{'id':r.id,'usable_credential_present':bool(r.hashed_password),'enrollment_pending':r.is_temp_password==1} for r in db.query(Driver)],
                 'credentials':[{'id':r.id,'email':r.email,'original_credential_matches':verify_password(PASSWORD,r.hashed_password),'changed_credential_matches':verify_password('QA-Changed-Only-2027!',r.hashed_password),'reset_credential_matches':verify_password('QA-Reset-Only-2027!',r.hashed_password)} for r in db.query(User).filter(User.email.in_(['collision@example.com','qa.auth.q@example.com']))]}
 
 @app.post('/__fixture/batchb/expired-credential')
