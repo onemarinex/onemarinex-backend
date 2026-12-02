@@ -77,7 +77,7 @@ class Schedule(BaseModel):
     match:str
 @app.post('/__fixture/batchb/barrier')
 def schedule(body:Schedule):
-    if body.match not in {'from email_verifications','from users','from password_resets','from driver_magic_links'}:raise HTTPException(400,'Unsupported isolated scheduling boundary')
+    if body.match not in {'from email_verifications','from users','from password_resets','from driver_magic_links','from aggregator_profiles'}:raise HTTPException(400,'Unsupported isolated scheduling boundary')
     STATE['gate']={'match':body.match,'pids':[],'barrier':threading.Barrier(2)}
     return {'armed':True,'match':body.match,'placement':'before database SELECT; lock acquisition remains genuine','participants':2}
 
@@ -392,7 +392,7 @@ def _m0824_provider(db,email,company,provider_type='aggregator',status='Active',
 def eligibility_audience():
     """Seed one crew-direct pending booking whose first broadcast froze P1+P2 only.
 
-    P3 is created after the broadcast and P4 is agency-only/private; neither was
+    P3 is initially inactive and P4 has a different provider type; neither was
     in the original audience. The genuine decline, accept, suspension and owner
     guard code paths stay mounted for the test to exercise.
     """
