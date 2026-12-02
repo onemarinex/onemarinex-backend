@@ -16,6 +16,8 @@ class RetirementSetup(BaseModel):
 def install(app):
     from batchb_planner_fixture import install as install_planner
     install_planner(app)
+    from batchb_history_fixture import install as install_history
+    install_history(app)
     @app.post('/__fixture/batchb/shared-return-prerequisite')
     def shared_return_prerequisite():
         with SessionLocal() as db:

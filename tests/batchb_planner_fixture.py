@@ -24,7 +24,7 @@ def install(app):
             if statement.lstrip().split(None,1)[0].upper() in {'INSERT','UPDATE','DELETE'}:m['sql_writes']+=1
     @app.middleware('http')
     async def observe_planner(request,call_next):
-        if request.url.path not in {'/api/v1/itinerary/catalog','/api/v1/itinerary/suggest'}:return await call_next(request)
+        if request.url.path not in {'/api/v1/itinerary/catalog','/api/v1/itinerary/suggest','/api/v1/crew/cab/history'} and not request.url.path.startswith('/api/v1/crew/cab/bookings/'):return await call_next(request)
         m={'path':request.url.path,'sql_count':0,'sql_writes':0};token=ACTIVE.set(m)
         start=time.perf_counter();before=tracemalloc.get_traced_memory()[0];tracemalloc.reset_peak()
         try:
