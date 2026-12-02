@@ -18,6 +18,7 @@ from app.db.models.email_verification import EmailVerification
 from app.db.models.password_reset import PasswordReset
 from app.services.auth import get_password_hash, verify_password
 from app.services.auth_sessions import create_session
+from app.api.v1 import registration
 
 assert engine.url.host=='127.0.0.1' and engine.url.port==55957 and engine.url.database=='company_ops_fixture'
 PASSWORD='fixture-only-secret'
@@ -263,3 +264,47 @@ def booking_guards():
             db.add(row);db.flush();records.append({'id':row.id,'order_id':order,'status':status})
         db.commit()
         return {'booking_id':booking.booking_id,'booking_pk':booking.id,'driver_id':booking.assigned_driver_id,'foreign_driver_id':other_driver.id,'unpaid':records[0],'foreign_payment':records[1],'historical_paid':records[2],'invitee_profile_id':invitee.id,'foreign_profile_id':foreign.id,'reached_stops':['f1','f3'],'unreached_stop':'f2'}
+
+# Capture the genuine structured registration logger at its transport boundary.
+# This does not certify production log retention or a durable DB audit table.
+import logging
+REGISTRATION_AUDIT=[]
+class RegistrationSink(logging.Handler):
+    def emit(self,record):
+        if record.msg in {'aggregator_created actor=%s aggregator=%s user=%s','aggregator_updated actor=%s aggregator=%s fields=%s'}:
+            REGISTRATION_AUDIT.append({'event':str(record.msg).split(' actor=')[0],'actor_id':record.args[0],'aggregator_id':record.args[1],'fields':record.args[2] if 'updated' in str(record.msg) else None})
+registration.logger.addHandler(RegistrationSink())
+registration.logger.setLevel(logging.INFO)
+
+class ProviderSecurity(BaseModel):
+    empty_profiles:bool=False
+@app.post('/__fixture/batchb/provider-security')
+def provider_security(body:ProviderSecurity):
+    from app.db.models.aggregator_profile import AggregatorProfile
+    from app.db.models.agent_profile import AgentProfile
+    from app.db.models.port import Port
+    from app.db.models.cab_booking import CabBooking,BookingStatus
+    from app.db.models.vessel_call import VesselCall
+    REGISTRATION_AUDIT.clear()
+    with SessionLocal() as db:
+        vz=db.query(Port).filter_by(code='port_visakhapatnam').one();vz.crew_visible=True;vz.is_active=True
+        mb=Port(name='Mumbai',code='port_mumbai',is_active=True,crew_visible=True);db.add(mb);db.flush()
+        agent3=User(email='agent3@example.com',name='QA agency3 actor',role='agent',hashed_password=get_password_hash(PASSWORD));db.add(agent3);db.flush()
+        agency3=AgentProfile(user_id=agent3.id,agency_name='QA agency3',location='Visakhapatnam',assigned_port=vz.code,status='Active',agent_identifier='AG-QA-003');db.add(agency3);db.flush()
+        agency1=db.query(AgentProfile).join(User).filter(User.email=='agent@example.com').one()
+        agency2=db.query(AgentProfile).join(User).filter(User.email=='otheragent@example.com').one()
+        if body.empty_profiles:
+            db.query(Driver).delete();db.query(AggregatorProfile).delete();db.commit()
+            return {'port_id':vz.id,'mb_port_id':mb.id,'agency_ids':[agency1.id,agency2.id,agency3.id],'profiles_at_start':0}
+        provider=db.query(AggregatorProfile).join(User).filter(User.email=='provider@example.com').one()
+        foreign=db.query(AggregatorProfile).join(User).filter(User.email=='otherprovider@example.com').one()
+        driver=db.query(Driver).filter_by(vehicle_number='FIXTURE').one();driver.email='provider@example.com';driver.hashed_password=get_password_hash('QA-Driver-Only-2027!');driver.is_temp_password=0;driver.status='Available'
+        call=db.query(VesselCall).first();owner=db.query(CrewProfile).join(User).filter(User.email=='collision@example.com').one()
+        booking=CabBooking(booking_id='QA-B-PROVIDER-OWNED',crew_id=owner.id,port_id=vz.id,port=vz.code,vessel_id=call.vessel_id,vessel_call_id=call.id,agency_id=call.agency_id,context_resolution='CONFIRMED_AGENCY',pickup_address='QA Gangway',pickup_lat=17.69,pickup_lng=83.29,drop_address='QA City',drop_lat=17.74,drop_lng=83.35,vehicle_type='ac',vehicle_name='QA Sedan',estimated_price=2000,distance_km=6,status=BookingStatus.PROVIDER_ACCEPTED,provider_id=provider.id,aggregator_id=provider.id,num_passengers=1)
+        db.add(booking);db.commit()
+        return {'port_id':vz.id,'mb_port_id':mb.id,'agency_ids':[agency1.id,agency2.id,agency3.id],'provider_id':provider.id,'foreign_provider_id':foreign.id,'driver_id':driver.id,'booking_id':booking.booking_id,'profiles_at_start':2}
+
+@app.get('/__fixture/batchb/provider-contract')
+def provider_contract():
+    from app.db.models.aggregator_profile import AggregatorProfile
+    return {'create_fields':list(registration.AggregatorRegistrationIn.model_fields),'update_fields':list(registration.AggregatorUpdate.model_fields),'profile_columns':list(AggregatorProfile.__table__.columns.keys()),'profile_relationships':list(AggregatorProfile.__mapper__.relationships.keys()),'registration_log_events':REGISTRATION_AUDIT,'audit_capture_scope':'QA logging handler captures genuine field-name-only audit events; production retention not established'}
