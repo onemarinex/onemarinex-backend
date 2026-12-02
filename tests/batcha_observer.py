@@ -34,6 +34,7 @@ GATE = None
 HOLD = None
 SINK = {"email_failures": 0, "whatsapp_failures": 0, "attempts": []}
 FAULT = {"match": None, "remaining": 0, "events": []}
+FAULT_AFTER = threading.local()
 
 
 def log(kind, **values):
@@ -125,9 +126,12 @@ def install(app):
             FAULT["remaining"] -= 1
             log("one-shot-database-fault", pid=pid, match=FAULT["match"])
             FAULT["events"].append({"pid": pid, "match": FAULT["match"], "sequence": len(LOG)})
-            # A real Postgres statement error aborts only this transaction.
-            # No business handler, return value or commit method is mocked.
-            cursor.execute("SELECT 1 / 0")
+            # Defer to after_cursor_execute: a real Postgres statement error on a
+            # separate cursor aborts only this transaction and keeps the DBAPI
+            # connection protocol intact. Re-entering the executing cursor from
+            # before_cursor_execute desynchronised psycopg2 and reset the HTTP
+            # connection, killing the observer used by the fault-result check.
+            FAULT_AFTER.fire = True
         if sql.lstrip().startswith(("insert", "update", "delete")):
             # SQL values are deliberately not collected.
             log("statement", pid=pid, sql=statement[:600])
@@ -144,6 +148,17 @@ def install(app):
                     log("barrier-released", pid=pid)
                 except threading.BrokenBarrierError:
                     log("barrier-timeout", pid=pid)
+
+    @event.listens_for(engine, "after_cursor_execute")
+    def fault_after(conn, cursor, statement, parameters, context, executemany):
+        if not getattr(FAULT_AFTER, "fire", False):
+            return
+        FAULT_AFTER.fire = False
+        bad = conn.connection.cursor()
+        try:
+            bad.execute("SELECT 1 / 0")
+        finally:
+            bad.close()
 
     @event.listens_for(engine, "commit")
     def commit(conn):
