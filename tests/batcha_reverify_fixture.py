@@ -186,4 +186,4 @@ def package_pricing():
             rule=PricingRule(port_id=port.id,ride_type_id=ride.id,vehicle_category_id=vehicle.id,provider_type='partner_drivers',duration_id=duration.id,base_fare=100,included_km=50,price_per_extra_hour=20,is_active=True,is_archived=False,version=1,created_by='QA isolated fixture')
             db.add(rule)
         db.commit()
-        return {'rule_id':rule.id,'provider_id':provider.id,'driver_id':driver.id,'vehicle_name':'QA Sedan 5 hours','duration_minutes':300}
+        return {'rule_id':rule.id,'provider_id':provider.id,'driver_id':driver.id,'vehicle_name':'QA Sedan 5h Package','duration_minutes':300}
