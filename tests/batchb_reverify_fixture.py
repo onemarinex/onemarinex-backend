@@ -77,7 +77,7 @@ class Schedule(BaseModel):
     match:str
 @app.post('/__fixture/batchb/barrier')
 def schedule(body:Schedule):
-    if body.match not in {'from email_verifications','from users','from password_resets'}:raise HTTPException(400,'Unsupported auth scheduling boundary')
+    if body.match not in {'from email_verifications','from users','from password_resets','from driver_magic_links'}:raise HTTPException(400,'Unsupported isolated scheduling boundary')
     STATE['gate']={'match':body.match,'pids':[],'barrier':threading.Barrier(2)}
     return {'armed':True,'match':body.match,'placement':'before database SELECT; lock acquisition remains genuine','participants':2}
 
@@ -308,3 +308,59 @@ def provider_security(body:ProviderSecurity):
 def provider_contract():
     from app.db.models.aggregator_profile import AggregatorProfile
     return {'create_fields':list(registration.AggregatorRegistrationIn.model_fields),'update_fields':list(registration.AggregatorUpdate.model_fields),'profile_columns':list(AggregatorProfile.__table__.columns.keys()),'profile_relationships':list(AggregatorProfile.__mapper__.relationships.keys()),'registration_log_events':REGISTRATION_AUDIT,'audit_capture_scope':'QA logging handler captures genuine field-name-only audit events; production retention not established'}
+
+@app.post('/__fixture/batchb/london')
+def london_prerequisite():
+    from app.db.models.port import Port
+    from app.db.models.port_rule import PortRule
+    from app.db.models.agent_profile import AgentProfile
+    from app.db.models.aggregator_profile import AggregatorProfile
+    with SessionLocal() as db:
+        port=Port(name='London',code='port_london',is_active=True,crew_visible=True)
+        db.add(port);db.flush()
+        db.add(PortRule(port_name=port.code,timezone='Europe/London',opening_time='00:00',closing_time='23:59'))
+        agent=db.query(AgentProfile).join(User).filter(User.email=='agent@example.com').one()
+        agent.assigned_port=port.code;agent.location=port.name
+        provider=db.query(AggregatorProfile).join(User).filter(User.email=='provider@example.com').one()
+        provider.operating_port_id=port.id
+        db.commit();return {'port_id':port.id,'timezone':'Europe/London'}
+
+class ActiveTrip(BaseModel):
+    vessel_id:int
+    started_at:datetime
+    assigned:bool=False
+
+@app.post('/__fixture/batchb/active-trip')
+def active_trip(body:ActiveTrip):
+    """Seed a saved quote/state prerequisite; never certify booking submission/start."""
+    from app.db.models.cab_booking import CabBooking,BookingStatus
+    from app.db.models.driver_magic_link import DriverMagicLink,DriverMagicLinkReachEvent
+    from app.db.models.booking_invitation import BookingInvitation
+    from app.db.models.crew_assignment import CrewAssignment
+    from app.db.models.vessel_call import VesselCall
+    from app.db.models.port import Port
+    with SessionLocal() as db:
+        booking=db.query(CabBooking).filter_by(booking_id='QA-B-REVIEW').one()
+        call=db.query(VesselCall).filter_by(vessel_id=body.vessel_id,ended_at=None).one()
+        assignment=db.query(CrewAssignment).filter_by(vessel_call_id=call.id,crew_profile_id=booking.crew_id,ended_at=None).one()
+        port=db.query(Port).filter_by(id=call.port_id).one()
+        link=db.query(DriverMagicLink).filter_by(booking_id=booking.id).one()
+        db.query(DriverMagicLinkReachEvent).filter_by(magic_link_id=link.id).delete()
+        db.query(BookingInvitation).filter_by(booking_id=booking.id).delete()
+        start=body.started_at.astimezone(timezone.utc)
+        booking.vessel_id=body.vessel_id;booking.vessel_call_id=call.id;booking.crew_assignment_id=assignment.id
+        booking.agency_id=call.agency_id;booking.port_id=port.id;booking.port=port.code
+        booking.quote_snapshot={'trip_type':'package_trip','quoted_price':2000,'base_fare':2000,'included_minutes':300,'extra_hour_rate':100,'pricing_rule_version':1,'fixture_origin':'saved quotation prerequisite, not submission evidence'}
+        booking.trip_type='package_trip';booking.final_fare=None;booking.final_return_at=None
+        booking.final_return_latitude=None;booking.final_return_longitude=None
+        booking.trip_completed_at=None;booking.completed_at=None;booking.created_at=start-timedelta(hours=1)
+        booking.trip_started_at=None if body.assigned else start;booking.started_at=booking.trip_started_at
+        booking.status=BookingStatus.DRIVER_ASSIGNED if body.assigned else BookingStatus.ON_TRIP
+        booking.driver_id=booking.assigned_driver_id;booking.num_passengers=2;booking.crew_member_ids=None
+        booking.otp='804216';booking.otp_failed_attempts=0;booking.otp_last_attempt_at=None;booking.otp_locked_until=None
+        booking.assigned_driver.status='Available' if body.assigned else 'Busy'
+        link.otp_verified_at=None if body.assigned else start
+        link.expires_at=start+timedelta(hours=18);link.revoked_at=None
+        link.itinerary_stops=[{'id':'pickup','name':'QA Gangway','type':'pickup','lat':17.69,'lng':83.29},{'id':'f1','name':'QA Planned Facility','type':'facility','lat':17.74,'lng':83.35},{'id':'trip_end','name':'Trip End (Port)','type':'trip_end','lat':17.69,'lng':83.29}]
+        db.commit()
+        return {'booking_id':booking.booking_id,'booking_pk':booking.id,'driver_id':booking.assigned_driver_id,'magic_link_id':link.id,'token':link.token,'otp':booking.otp,'started_at':start,'port_id':port.id,'assignment_id':assignment.id,'seed_limit':'Existing saved quotation and assigned/on-trip state only; actual API transitions tested separately'}
