@@ -120,7 +120,7 @@ def set_clock(target,freeze=False):
     # An absolute frozen timestamp cannot be parsed as a relative offset.
     clean={k:v for k,v in os.environ.items() if k!='LD_PRELOAD' and not k.startswith('FAKETIME')}
     real_now=float(subprocess.check_output([sys.executable,'-c','import time;print(time.time())'],env=clean,text=True).strip())
-    value=target.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S.%f') if freeze else f'{target.timestamp()-real_now:+.6f}s'
+    value=('@'+target.astimezone(timezone.utc).strftime('%Y-%m-%d %H:%M:%S.%f')+' x0') if freeze else f'{target.timestamp()-real_now:+.6f}s'
     temporary=CLOCK.with_suffix('.new')
     temporary.write_text(value)
     temporary.chmod(0o644);os.replace(temporary,CLOCK)
@@ -128,7 +128,7 @@ def observed_clocks():
     with engine.connect() as c:
         database=c.execute(text('select clock_timestamp()')).scalar_one()
     value=CLOCK.read_text().strip() if CLOCK.is_file() else None
-    return {'api_utc':datetime.now(timezone.utc).isoformat(),'postgres_utc':database.isoformat(),'offset':value,'frozen':bool(value and not value.startswith(('+','-','@'))),'mechanism':'isolated LD_PRELOAD libfaketime absolute frozen or relative ticking wall clock; monotonic clock remains real'}
+    return {'api_utc':datetime.now(timezone.utc).isoformat(),'postgres_utc':database.isoformat(),'offset':value,'frozen':bool(value and value.startswith('@') and value.endswith('x0')),'mechanism':'isolated LD_PRELOAD libfaketime absolute frozen or relative ticking wall clock; monotonic clock remains real'}
 class ClockInput(BaseModel):
     absolute_utc:datetime
     freeze:bool=False
