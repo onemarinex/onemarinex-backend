@@ -77,7 +77,7 @@ class Schedule(BaseModel):
     match:str
 @app.post('/__fixture/batchb/barrier')
 def schedule(body:Schedule):
-    if body.match not in {'from email_verifications','from users','from password_resets','from driver_magic_links','from aggregator_profiles'}:raise HTTPException(400,'Unsupported isolated scheduling boundary')
+    if body.match not in {'from email_verifications','from users','from password_resets','from driver_magic_links','from aggregator_profiles','from crew_assignments'}:raise HTTPException(400,'Unsupported isolated scheduling boundary')
     STATE['gate']={'match':body.match,'pids':[],'barrier':threading.Barrier(2)}
     return {'armed':True,'match':body.match,'placement':'before database SELECT; lock acquisition remains genuine','participants':2}
 
@@ -455,3 +455,20 @@ def unfinished_guard(body:UnfinishedGuard):
         except HTTPException as exc:
             blocked=True;detail=exc.detail
     return {'blocked':blocked,'detail':detail,'scope':'genuine booking_owner_guard on a read-only session','fixture_only':True}
+
+class LegacyAuthors(BaseModel):
+    count:int
+    venue_id:int
+@app.post('/__fixture/batchb/legacy-authors')
+def legacy_authors(body:LegacyAuthors):
+    from app.db.models.venue_review import VenueReview
+    from app.db.models.vendors import Vendors
+    if body.count not in {1,50}:raise HTTPException(400,'Bound synthetic author counts only')
+    with SessionLocal() as db:
+        venue=db.query(Vendors).filter_by(id=body.venue_id,name='QA VZ Facility').one()
+        db.query(VenueReview).filter_by(venue_id=venue.id,venue_type='restaurant').delete()
+        for i in range(body.count):
+            email_address='secret-marker@example.com' if i==0 else f'qa.legacy.author{i}@example.com'
+            u=User(email=email_address,name=None if i%2==0 else '',role='crew',hashed_password=get_password_hash(PASSWORD));db.add(u);db.flush()
+            db.add(VenueReview(venue_type='restaurant',venue_id=venue.id,user_id=u.id,rating=4,review_text='QA retained legacy '+str(i)))
+        db.commit();return {'count':body.count,'venue_id':venue.id,'null_or_empty_names':True,'historical_only':True}
