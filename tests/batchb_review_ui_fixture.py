@@ -20,6 +20,8 @@ def install(app):
     install_history(app)
     from batchb_pricing_fixture import install as install_pricing
     install_pricing(app)
+    from batchb_owner_fixture import install as install_owner
+    install_owner(app)
     @app.post('/__fixture/batchb/shared-return-prerequisite')
     def shared_return_prerequisite():
         with SessionLocal() as db:
