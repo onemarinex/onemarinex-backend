@@ -15,6 +15,18 @@ class ProfileObserver(logging.Handler):
             PROFILE_LOGS.append({'logger':record.name,'level':record.levelname,'event':getattr(record,'event',None),'actor_id':getattr(record,'actor_id',None),'profile_id':getattr(record,'profile_id',None),'field_names':sorted(k for k in record.__dict__ if k not in logging.makeLogRecord({}).__dict__)})
 logging.getLogger().addHandler(ProfileObserver())
 def install(app):
+    @app.get('/__fixture/batchb/db-wait-observer')
+    async def db_wait_observer():
+        import psycopg2,re,sys,traceback,os
+        with psycopg2.connect(host=engine.url.host,port=engine.url.port,dbname=engine.url.database,user=engine.url.username,password=engine.url.password,connect_timeout=5) as conn:
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT pid,state,wait_event_type,wait_event,pg_blocking_pids(pid),query FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid() ORDER BY pid")
+                sessions=[]
+                for pid,state,wt,we,blockers,query in cursor.fetchall():
+                    tables=re.findall(r'(?:from|update|into|join)\s+([a-z_][a-z_0-9]*)',query.lower())
+                    sessions.append({'pid':pid,'state':state,'wait_type':wt,'wait_event':we,'blockers':blockers,'statement_kind':query.strip().split(' ',1)[0].upper(),'table_names':tables})
+        stacks=[{'thread':tid,'frames':[{'file':os.path.basename(f.filename),'function':f.name,'line':f.lineno} for f in traceback.extract_stack(frame)[-12:]]} for tid,frame in sys._current_frames().items()]
+        return {'pool_status':engine.pool.status(),'sessions':sessions,'threads':stacks,'scope':'Read-only isolated DB wait/thread diagnostics;no SQL parameters,request values,credentials or locals exposed'}
     from app.api.v1 import routes_restaurants
     if not any(getattr(r,'path',None)=='/api/v1/restaurants/' for r in app.routes):
         app.include_router(routes_restaurants.router,prefix='/api/v1/restaurants')
