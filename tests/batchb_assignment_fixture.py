@@ -11,6 +11,19 @@ class Setup(BaseModel):
     transfer_assignment_id:int
     active:bool=False
 def install(app):
+    @app.post('/__fixture/batchb/assignment-link-fault')
+    def link_fault():
+        from batchb_reverify_fixture import STATE
+        STATE['events']=[];STATE['fault']='insert into driver_magic_links';return {'armed':True,'one_shot':True,'scope':'Fail before native link INSERT after assignment updates are flushed;transaction semantics unchanged'}
+    @app.post('/__fixture/batchb/assignment-booking-barrier')
+    def booking_barrier():
+        from batchb_reverify_fixture import STATE
+        STATE['events']=[];STATE['gate']={'match':'from cab_bookings','pids':[],'barrier':threading.Barrier(2)};return {'participants':2,'match':'from cab_bookings','scope':'Before native assignment compare-and-update guard'}
+    @app.post('/__fixture/batchb/second-available-driver')
+    def second_driver():
+        from app.db.models.driver import Driver
+        with SessionLocal() as db:
+            original=db.query(Driver).filter_by(vehicle_number='FIXTURE').one();d=Driver(aggregator_id=original.aggregator_id,name='QA Second Own Available Driver',email='qa.second.available.driver@example.com',phone='5550808004',vehicle_number='QA-SECOND-AVAILABLE',vehicle_type=original.vehicle_type,vehicle_name=original.vehicle_name,hashed_password=original.hashed_password,is_temp_password=0,status='Available',rating=4);db.add(d);db.commit();return {'driver_id':d.id,'fixture_only':True,'scope':'Saved previously enrolled own-fleet available Driver;not provisioning evidence'}
     @app.post('/__fixture/batchb/driver-lock-barrier')
     def driver_barrier():
         from batchb_reverify_fixture import STATE
