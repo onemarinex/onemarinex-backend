@@ -43,6 +43,11 @@ def install(app):
     from app.api.v1 import routes_restaurants
     if not any(getattr(r,'path',None)=='/api/v1/restaurants/' for r in app.routes):
         app.include_router(routes_restaurants.router,prefix='/api/v1/restaurants')
+    # Match pinned app/main.py route composition;native handlers/dependencies intact.
+    from app.api.v1 import routes_facilities,routes_hotels,routes_sightseeing
+    for router,prefix in [(routes_facilities.router,'/api/v1/facilities'),(routes_hotels.router,'/api/v1/hotels'),(routes_sightseeing.router,'/api/v1/sightseeing')]:
+        if not any(getattr(r,'path','').startswith(prefix+'/') for r in app.routes):
+            app.include_router(router,prefix=prefix)
     @app.get('/__fixture/batchb/profile-audit-observer')
     def profile_audit():
         return {'records':PROFILE_LOGS,'scope':'Existing Python application logging only;payload values not captured. Compare full database snapshots separately.'}
