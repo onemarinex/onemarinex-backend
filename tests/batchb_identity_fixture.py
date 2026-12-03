@@ -15,6 +15,11 @@ class ProfileObserver(logging.Handler):
             PROFILE_LOGS.append({'logger':record.name,'level':record.levelname,'event':getattr(record,'event',None),'actor_id':getattr(record,'actor_id',None),'profile_id':getattr(record,'profile_id',None),'field_names':sorted(k for k in record.__dict__ if k not in logging.makeLogRecord({}).__dict__)})
 logging.getLogger().addHandler(ProfileObserver())
 def install(app):
+    @app.post('/__fixture/batchb/arm-thread-diagnostic')
+    def arm_threads():
+        import faulthandler
+        faulthandler.dump_traceback_later(15,repeat=False)
+        return {'armed':True,'delay_seconds':15,'scope':'One timed function/line stack dump to captured stderr;no locals,parameters or application behavior changed'}
     @app.get('/__fixture/batchb/db-wait-observer')
     async def db_wait_observer():
         import psycopg2,re,sys,traceback,os
