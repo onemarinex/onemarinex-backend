@@ -10,12 +10,19 @@ from app.db.models.vendors import Vendors
 assert engine.url.host=='127.0.0.1' and engine.url.port==55957 and engine.url.database=='company_ops_fixture'
 ACTIVE=ContextVar('qa_planner_observation',default=None)
 METRICS=[]
+ALLOCATION_ENABLED=False
+def enable_allocation_observation():
+    global ALLOCATION_ENABLED
+    ALLOCATION_ENABLED=True
+    if not tracemalloc.is_tracing():tracemalloc.start(1)
 class Inventory(BaseModel):
     count:int=Field(ge=20,le=1000)
 def install(app):
     from app.api.v1 import routes_itinerary
     app.include_router(routes_itinerary.router,prefix='/api/v1/itinerary')
-    if not tracemalloc.is_tracing():tracemalloc.start(1)
+    @app.get('/__fixture/batchb/allocation-observation-state')
+    def allocation_state():
+        return {'enabled':ALLOCATION_ENABLED,'tracing':tracemalloc.is_tracing(),'scope':'Explicit planner/history performance fixtures only;ordinary UI process must remain unprofiled'}
     @event.listens_for(engine,'before_cursor_execute')
     def observe_sql(conn,cursor,statement,parameters,context,executemany):
         m=ACTIVE.get()
@@ -24,7 +31,7 @@ def install(app):
             if statement.lstrip().split(None,1)[0].upper() in {'INSERT','UPDATE','DELETE'}:m['sql_writes']+=1
     @app.middleware('http')
     async def observe_planner(request,call_next):
-        if request.url.path not in {'/api/v1/itinerary/catalog','/api/v1/itinerary/suggest','/api/v1/crew/cab/history'} and not request.url.path.startswith('/api/v1/crew/cab/bookings/'):return await call_next(request)
+        if not ALLOCATION_ENABLED or (request.url.path not in {'/api/v1/itinerary/catalog','/api/v1/itinerary/suggest','/api/v1/crew/cab/history'} and not request.url.path.startswith('/api/v1/crew/cab/bookings/')):return await call_next(request)
         m={'path':request.url.path,'sql_count':0,'sql_writes':0};token=ACTIVE.set(m)
         start=time.perf_counter();before=tracemalloc.get_traced_memory()[0];tracemalloc.reset_peak()
         try:
@@ -34,6 +41,7 @@ def install(app):
             METRICS.append(m);ACTIVE.reset(token)
     @app.post('/__fixture/batchb/planner-inventory')
     def inventory(body:Inventory):
+        enable_allocation_observation()
         assert body.count in {20,200,1000}
         with SessionLocal() as db:
             for pid,name,visible in [(701,'QA Planner London',True),(702,'QA Planner Foreign',True),(703,'QA Planner Hidden',False)]:

@@ -14,7 +14,8 @@ def install(app):
         from app.db.models.crew_profile import CrewProfile
         from app.db.models.user import User
         from app.db.models.booking_review import BookingReview
-        from batchb_planner_fixture import METRICS
+        from batchb_planner_fixture import METRICS,enable_allocation_observation
+        enable_allocation_observation()
         with SessionLocal() as db:
             b=db.query(CabBooking).filter_by(booking_id='QA-B-REVIEW').one();now=datetime.now(timezone.utc)
             b.created_at=now-timedelta(hours=5);b.trip_started_at=now-timedelta(hours=4);b.trip_completed_at=now-timedelta(hours=3);b.driver_id=b.assigned_driver_id
