@@ -30,6 +30,8 @@ def install(app):
     install_identity(app)
     from batchb_port_commit_fixture import install as install_port_commit
     install_port_commit(app)
+    from batchb_receipt_fixture import install as install_receipt
+    install_receipt(app)
     @app.post('/__fixture/batchb/shared-return-prerequisite')
     def shared_return_prerequisite():
         with SessionLocal() as db:
