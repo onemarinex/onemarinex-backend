@@ -3,11 +3,21 @@ from datetime import datetime,timezone,timedelta
 from pydantic import BaseModel
 from fastapi import HTTPException
 from app.db.session import SessionLocal,engine
+import logging
 assert engine.url.host=='127.0.0.1' and engine.url.port==55957 and engine.url.database=='company_ops_fixture'
 class IdentitySetup(BaseModel):
     assignment_id:int
     mode:str
+PROFILE_LOGS=[]
+class ProfileObserver(logging.Handler):
+    def emit(self,record):
+        if record.name.startswith('app.'):
+            PROFILE_LOGS.append({'logger':record.name,'level':record.levelname,'event':getattr(record,'event',None),'actor_id':getattr(record,'actor_id',None),'profile_id':getattr(record,'profile_id',None),'field_names':sorted(k for k in record.__dict__ if k not in logging.makeLogRecord({}).__dict__)})
+logging.getLogger().addHandler(ProfileObserver())
 def install(app):
+    @app.get('/__fixture/batchb/profile-audit-observer')
+    def profile_audit():
+        return {'records':PROFILE_LOGS,'scope':'Existing Python application logging only;payload values not captured. Compare full database snapshots separately.'}
     @app.post('/__fixture/batchb/identity-history')
     def identity_history(body:IdentitySetup):
         from app.db.models.crew_assignment import CrewAssignment
@@ -18,6 +28,10 @@ def install(app):
             a=db.get(CrewAssignment,body.assignment_id)
             if not a or not a.crew_profile_id:raise HTTPException(400,'Real exact assignment required')
             p=db.get(CrewProfile,a.crew_profile_id)
+            if body.mode=='profile':
+                from app.services.auth import get_password_hash
+                q=db.query(CrewProfile).join(User).filter(User.email=='qa.auth.q@example.com').one();q.nationality='PH';q.passport_number='QA772211'
+                u=User(name='QA Profile Conflict R',email='qa.profile.r.marker@example.com',role='crew',hashed_password=get_password_hash('fixture-only-secret'));db.add(u);db.flush();r=CrewProfile(user_id=u.id,full_name=u.name,rank='AB',nationality='IN',passport_number='QA773311');db.add(r);db.commit();PROFILE_LOGS.clear();return {'q_id':q.id,'r_id':r.id,'profile_id':p.id,'current_ref':a.public_ref,'q_marker':'qa.auth.q@example.com','r_marker':u.email,'fixture_only':True}
             if body.mode=='null':
                 p.hpid=None;a.hpid=None;db.commit();return {'mode':'null','fixture_only':True}
             if body.mode!='historical':raise HTTPException(400,'Bound mode required')
