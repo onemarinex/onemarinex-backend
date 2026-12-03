@@ -15,6 +15,9 @@ class ProfileObserver(logging.Handler):
             PROFILE_LOGS.append({'logger':record.name,'level':record.levelname,'event':getattr(record,'event',None),'actor_id':getattr(record,'actor_id',None),'profile_id':getattr(record,'profile_id',None),'field_names':sorted(k for k in record.__dict__ if k not in logging.makeLogRecord({}).__dict__)})
 logging.getLogger().addHandler(ProfileObserver())
 def install(app):
+    from app.api.v1 import routes_restaurants
+    if not any(getattr(r,'path',None)=='/api/v1/restaurants/' for r in app.routes):
+        app.include_router(routes_restaurants.router,prefix='/api/v1/restaurants')
     @app.get('/__fixture/batchb/profile-audit-observer')
     def profile_audit():
         return {'records':PROFILE_LOGS,'scope':'Existing Python application logging only;payload values not captured. Compare full database snapshots separately.'}
