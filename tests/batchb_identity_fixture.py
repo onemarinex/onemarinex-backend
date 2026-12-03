@@ -15,6 +15,14 @@ class ProfileObserver(logging.Handler):
             PROFILE_LOGS.append({'logger':record.name,'level':record.levelname,'event':getattr(record,'event',None),'actor_id':getattr(record,'actor_id',None),'profile_id':getattr(record,'profile_id',None),'field_names':sorted(k for k in record.__dict__ if k not in logging.makeLogRecord({}).__dict__)})
 logging.getLogger().addHandler(ProfileObserver())
 def install(app):
+    @app.get('/__fixture/batchb/reset-attempt-contract')
+    def reset_contract():
+        from app.services import attempt_limits
+        from app.db.models.password_reset import PasswordReset
+        from app.core.config import Settings
+        import re
+        fields=list(PasswordReset.__table__.columns.keys());configuration=[name for name in vars(Settings) if re.search(r'reset.*(attempt|limit|guess)|(attempt|limit|guess).*reset',name,re.I)]
+        return {'runtime_L':attempt_limits.MAX_FAILED_ATTEMPTS,'policy_origin':'Native shared AUTH attempt-limit constant;QA does not alter it or approve a production value','reset_fields':fields,'challenge_attempt_fields':[name for name in fields if re.search(r'attempt|failure|budget|remaining',name,re.I)],'reset_limit_configuration_fields':configuration,'scope':'Names andnative scalar only;no challenges,codes,credentials or settings values exposed'}
     @app.post('/__fixture/batchb/arm-thread-diagnostic')
     def arm_threads():
         import faulthandler
