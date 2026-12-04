@@ -41,3 +41,5 @@ def install(app):
             db.commit();return {'port_id':target.id,'rule_ids':ids,'vehicle_ids':list(vehicles.values()),'fixture_only':True,'scope':'Same native pricing models copied todeclared isolated secondport;not application logic or configuration approval'}
     from batchb_dashboard_fixture import install as dashboard_install
     dashboard_install(app)
+    from batchb_cancel_start_fixture import install as cancel_start_install
+    cancel_start_install(app)
