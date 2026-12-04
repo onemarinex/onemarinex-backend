@@ -43,3 +43,5 @@ def install(app):
     dashboard_install(app)
     from batchb_cancel_start_fixture import install as cancel_start_install
     cancel_start_install(app)
+    from batchb_normal_decline_fixture import install as normal_decline_install
+    normal_decline_install(app)
