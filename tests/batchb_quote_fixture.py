@@ -22,3 +22,5 @@ def install(app):
                 other=Port(name='QA Quote Other Port',code='qa-placeholder-other-quote',is_active=True,crew_visible=True);db.add(other);db.flush();db.add(PortRule(port_name=other.name,timezone='Asia/Kolkata'));vehicle=PricingVehicleCategory(port_id=other.id,code='ac',name='QA Sedan',seating_capacity=4,is_active=True);db.add(vehicle);db.flush();duration=PricingDuration(port_id=other.id,ride_type_id=rule.ride_type_id,name='5 hours',duration_minutes=300,is_active=True);db.add(duration);db.flush();rule.port_id=other.id;rule.vehicle_category_id=vehicle.id;rule.duration_id=duration.id
             elif body.kind!='aggregator':raise HTTPException(400,'Fixed quote variants only')
             db.commit();return {'kind':body.kind,'provider_id':g.id,'package_rule_id':rule.id,'fixture_only':True}
+    from batchb_dashboard_fixture import install as dashboard_install
+    dashboard_install(app)
