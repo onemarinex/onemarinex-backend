@@ -50,7 +50,7 @@ def install(app):
             template=db.query(CabBooking).filter_by(booking_id='QA-FARE-OWN-COMPLETED').one()
             g=db.get(AggregatorProfile,template.provider_id);g.status='Active';g.provider_type='aggregator'
             port=db.get(Port,g.operating_port_id)
-            mb=db.query(Port).filter_by(code='qa-dashboard-mumbai').first()
+            mb=db.query(Port).filter_by(name='QA Dashboard Mumbai').first()
             if mb is None:
                 mb=Port(name='QA Dashboard Mumbai',code='qa-dashboard-mumbai',is_active=True,crew_visible=True);db.add(mb);db.flush();db.add(PortRule(port_name=mb.code,timezone='Asia/Kolkata'))
                 hu=User(email='qa.dashboard.h@example.com',hashed_password=u.hashed_password,role='aggregator');db.add(hu);db.flush();h=AggregatorProfile(user_id=hu.id,company_name='QA Dashboard MB',provider_type='aggregator',operating_port_id=mb.id,status='Active');db.add(h);db.flush()
