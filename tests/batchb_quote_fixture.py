@@ -47,3 +47,5 @@ def install(app):
     normal_decline_install(app)
     from batchc_return_order_fixture import install as original_return_order_install
     original_return_order_install(app)
+    from batchc_sos_commit_fixture import install as sos_commit_install
+    sos_commit_install(app)
