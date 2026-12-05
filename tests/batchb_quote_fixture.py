@@ -45,3 +45,5 @@ def install(app):
     cancel_start_install(app)
     from batchb_normal_decline_fixture import install as normal_decline_install
     normal_decline_install(app)
+    from batchc_return_order_fixture import install as original_return_order_install
+    original_return_order_install(app)
