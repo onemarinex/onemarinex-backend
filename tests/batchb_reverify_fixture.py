@@ -497,3 +497,19 @@ def batchc_call_current(call_id:int):
         row=db.get(VesselCall,call_id)
         if row is None:raise HTTPException(404,'Synthetic call not found')
         return {'call_id':row.id,'vessel_id':row.vessel_id,'status':row.status,'etd':row.etd,'ended_at':row.ended_at,'is_current':call_is_current(row),'api_utc':datetime.now(timezone.utc),'scope':'read-only native call_is_current,no lifecycle writes'}
+
+class BatchCReminderRun(BaseModel):
+    at_utc:datetime
+    process_timezone:str='UTC'
+    race:bool=False
+    target_pass_id:int
+@app.post('/__fixture/batchc/reminders/run')
+def batchc_reminder_run(body:BatchCReminderRun):
+    import subprocess,sys,json,os
+    from pathlib import Path
+    if body.process_timezone not in {'UTC','America/New_York'} or body.at_utc.utcoffset() is None:
+        raise HTTPException(400,'Bound synthetic timezone and aware UTC clock required')
+    args=[sys.executable,str(Path(__file__).with_name('batchc_reminder_worker.py')),body.at_utc.isoformat(),body.process_timezone,'race' if body.race else 'single',str(body.target_pass_id)]
+    child=subprocess.run(args,env=os.environ.copy(),text=True,capture_output=True,timeout=40)
+    if child.returncode:raise HTTPException(500,'Synthetic native reminder worker failed;no application verdict inferred')
+    return json.loads(child.stdout.strip().splitlines()[-1])
