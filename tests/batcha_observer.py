@@ -19,7 +19,7 @@ from app.db.base import Base
 from app.db.session import SessionLocal, engine
 
 SEED_TABLES = {
-    "ports", "vessels", "vessel_calls", "vessel_crew", "crew_assignments",
+    "ports", "vessels", "vessel_calls", "vessel_crew", "crew_assignments", "chat_messages",
     "shore_passes", "crew_profiles", "port_rules",
     "cab_bookings", "crew_sos_requests", "crew_sos_timeline_events", "incidents", "agent_profiles",
     "users",
