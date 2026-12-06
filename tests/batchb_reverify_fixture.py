@@ -474,3 +474,7 @@ def legacy_authors(body:LegacyAuthors):
         db.commit();return {'count':body.count,'venue_id':venue.id,'null_or_empty_names':True,'historical_only':True}
 from batchb_review_ui_fixture import install as install_review_ui
 install_review_ui(app)
+
+# Batch C M11-09 QA composition: exact native production router mount (app.main:1748).
+from app.api.v1 import routes_chat_moderation
+app.include_router(routes_chat_moderation.router,prefix="/api/v1/superadmin",tags=["chat-moderation"])
