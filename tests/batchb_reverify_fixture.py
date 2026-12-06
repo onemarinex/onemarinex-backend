@@ -478,3 +478,12 @@ install_review_ui(app)
 # Batch C M11-09 QA composition: exact native production router mount (app.main:1748).
 from app.api.v1 import routes_chat_moderation
 app.include_router(routes_chat_moderation.router,prefix="/api/v1/superadmin",tags=["chat-moderation"])
+
+# Batch C M09-12: nonsecret persisted trip budget observer, no OTP/token material.
+@app.get('/__fixture/batchc/ride-budget/{booking_pk}')
+def batchc_ride_budget(booking_pk:int):
+    from app.db.models.cab_booking import CabBooking
+    with SessionLocal() as db:
+        row=db.get(CabBooking,booking_pk)
+        if row is None:raise HTTPException(404,'Synthetic booking not found')
+        return {'booking_pk':row.id,'failed_count':row.otp_failed_attempts,'last_attempt_at':row.otp_last_attempt_at,'locked_until':row.otp_locked_until,'scope':'read-only nonsecret canonical trip attempt accounting;no code or token returned'}
