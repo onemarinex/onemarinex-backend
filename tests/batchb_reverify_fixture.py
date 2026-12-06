@@ -487,3 +487,13 @@ def batchc_ride_budget(booking_pk:int):
         row=db.get(CabBooking,booking_pk)
         if row is None:raise HTTPException(404,'Synthetic booking not found')
         return {'booking_pk':row.id,'failed_count':row.otp_failed_attempts,'last_attempt_at':row.otp_last_attempt_at,'locked_until':row.otp_locked_until,'scope':'read-only nonsecret canonical trip attempt accounting;no code or token returned'}
+
+# Read-only native legacy/confirmed call lifecycle evaluation for X03-01 fixtures.
+@app.get('/__fixture/batchc/call-current/{call_id}')
+def batchc_call_current(call_id:int):
+    from app.db.models.vessel_call import VesselCall
+    from app.services.vessel_lifecycle import call_is_current
+    with SessionLocal() as db:
+        row=db.get(VesselCall,call_id)
+        if row is None:raise HTTPException(404,'Synthetic call not found')
+        return {'call_id':row.id,'vessel_id':row.vessel_id,'status':row.status,'etd':row.etd,'ended_at':row.ended_at,'is_current':call_is_current(row),'api_utc':datetime.now(timezone.utc),'scope':'read-only native call_is_current,no lifecycle writes'}
