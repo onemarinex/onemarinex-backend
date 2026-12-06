@@ -542,3 +542,6 @@ def batchc_chat_worker_identity():
 
 from batchc_storage_fixture import install as install_batchc_storage
 install_batchc_storage(app)
+
+from batchc_transfer_fixture import install as install_batchc_transfer
+install_batchc_transfer(app)
