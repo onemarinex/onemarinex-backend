@@ -64,3 +64,6 @@ def install(app):
 
     from batchc_start_order_fixture import install as start_order_install
     start_order_install(app)
+
+    from batchc_sos_note_order_fixture import install as sos_note_order_install
+    sos_note_order_install(app)
