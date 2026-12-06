@@ -3,7 +3,7 @@ import os,io
 from fastapi import HTTPException
 from pydantic import BaseModel
 from app.services import storage
-from app.api.v1 import routes_files
+from app.api.v1 import routes_files,routes_expenses
 MODE='local'
 CALLS=[]
 OBJECTS={}
@@ -31,6 +31,7 @@ class FakePrivateStore:
 FAKE=FakePrivateStore()
 def install(app):
     app.include_router(routes_files.router,prefix='/api/v1/files')
+    app.include_router(routes_expenses.router,prefix='/api/v1/crew/expense-bills')
     @app.post('/__fixture/batchc/storage-mode')
     def mode(body:Mode):
         global MODE
