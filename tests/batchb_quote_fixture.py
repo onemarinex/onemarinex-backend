@@ -49,3 +49,6 @@ def install(app):
     original_return_order_install(app)
     from batchc_sos_commit_fixture import install as sos_commit_install
     sos_commit_install(app)
+
+    from batchc_notification_race_fixture import install as notification_race_install
+    notification_race_install(app)
