@@ -513,3 +513,24 @@ def batchc_reminder_run(body:BatchCReminderRun):
     child=subprocess.run(args,env=os.environ.copy(),text=True,capture_output=True,timeout=40)
     if child.returncode:raise HTTPException(500,'Synthetic native reminder worker failed;no application verdict inferred')
     return json.loads(child.stdout.strip().splitlines()[-1])
+
+# M09-11 declared saved lifecycle states, restricted to this synthetic case only.
+class BatchCMagicLifecycle(BaseModel):
+    booking_pk:int
+    action:str
+    expires_at:datetime|None=None
+@app.post('/__fixture/batchc/magic-lifecycle')
+def batchc_magic_lifecycle(body:BatchCMagicLifecycle):
+    from app.db.models.cab_booking import CabBooking
+    from app.db.models.driver_magic_link import DriverMagicLink
+    from app.services.magic_link_service import revoke_magic_link
+    with SessionLocal() as db:
+        booking=db.get(CabBooking,body.booking_pk)
+        if booking is None or booking.booking_id!='QA-C-M09-11':raise HTTPException(400,'Declared isolated lifecycle case only')
+        link=db.query(DriverMagicLink).filter_by(booking_id=booking.id).one()
+        if body.action=='saved-expiry':
+            if body.expires_at is None or body.expires_at.utcoffset() is None:raise HTTPException(400,'Aware saved expiry required')
+            link.expires_at=body.expires_at;db.commit()
+        elif body.action=='native-revoke':revoke_magic_link(db,booking)
+        else:raise HTTPException(400,'Unsupported fixed lifecycle operation')
+        return {'saved_expiry':link.expires_at,'revoked':link.revoked_at is not None,'api_utc':datetime.now(timezone.utc),'scope':'Declared lifecycle state or genuine native revoke service;no replacement issuer,credential returned or business route added'}
