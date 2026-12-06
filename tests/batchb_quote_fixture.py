@@ -58,3 +58,6 @@ def install(app):
 
     from batchc_incident_race_fixture import install as incident_race_install
     incident_race_install(app)
+
+    from batchc_sos_cancel_fixture import install as sos_cancel_install
+    sos_cancel_install(app)
