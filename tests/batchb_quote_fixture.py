@@ -55,3 +55,6 @@ def install(app):
 
     from batchc_sos_order_fixture import install as sos_order_install
     sos_order_install(app)
+
+    from batchc_incident_race_fixture import install as incident_race_install
+    incident_race_install(app)
