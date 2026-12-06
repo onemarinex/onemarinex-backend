@@ -534,3 +534,8 @@ def batchc_magic_lifecycle(body:BatchCMagicLifecycle):
         elif body.action=='native-revoke':revoke_magic_link(db,booking)
         else:raise HTTPException(400,'Unsupported fixed lifecycle operation')
         return {'saved_expiry':link.expires_at,'revoked':link.revoked_at is not None,'api_utc':datetime.now(timezone.utc),'scope':'Declared lifecycle state or genuine native revoke service;no replacement issuer,credential returned or business route added'}
+
+@app.get('/__fixture/batchc/chat-worker-identity')
+def batchc_chat_worker_identity():
+    import os
+    return {'process_id':os.getpid(),'database':'company_ops_fixture','database_host':'127.0.0.1','database_port':55957,'native_router':'app.api.v1.routes_chat','fixture_reset_on_import':True}
