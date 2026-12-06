@@ -61,3 +61,6 @@ def install(app):
 
     from batchc_sos_cancel_fixture import install as sos_cancel_install
     sos_cancel_install(app)
+
+    from batchc_start_order_fixture import install as start_order_install
+    start_order_install(app)
