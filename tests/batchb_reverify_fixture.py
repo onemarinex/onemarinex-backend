@@ -539,3 +539,6 @@ def batchc_magic_lifecycle(body:BatchCMagicLifecycle):
 def batchc_chat_worker_identity():
     import os
     return {'process_id':os.getpid(),'database':'company_ops_fixture','database_host':'127.0.0.1','database_port':55957,'native_router':'app.api.v1.routes_chat','fixture_reset_on_import':True}
+
+from batchc_storage_fixture import install as install_batchc_storage
+install_batchc_storage(app)
