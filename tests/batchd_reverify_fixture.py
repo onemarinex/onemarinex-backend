@@ -207,3 +207,27 @@ def dst_fixture(body:DstFixture):
                 claim.vessel_id=call.vessel_id;claim.imo_number=call.imo_number
                 claim.effective_start=datetime.now(timezone.utc)-timedelta(days=10);claim.effective_end=datetime.now(timezone.utc)+timedelta(days=10)
         db.commit();return {'fixture_only':True,'port_id':703,'schedule':'00:00-00:00','timezone':'Europe/London'}
+
+class CompanyActors(BaseModel):
+    intake:bool=False
+@app.post('/__fixture/batchd/company-actors')
+def company_actors(body:CompanyActors):
+    from pathlib import Path
+    import hashlib
+    with SessionLocal() as db:
+        if db.get(ShippingCompany,802) is None:raise HTTPException(400,'Approved fresh D fixture required')
+        u=User(email='qa.d.u@example.com',name='QA D Unaffiliated U',role='shipping_company',hashed_password=get_password_hash('fixture-only-secret'))
+        db.add(u);db.flush()
+        if body.intake:
+            company=db.get(ShippingCompany,801);company.legal_name='QA Independent Existing';company.normalized_name='QA INDEPENDENT EXISTING'
+        evidence=Path('/tmp/heyports-qa-private/company-authority.txt');evidence.parent.mkdir(parents=True,exist_ok=True);evidence.write_text('Synthetic QA representative authority; no real identity documents.\n')
+        db.commit();return {'fixture_only':True,'u_user_id':u.id,'u_email':u.email,'evidence_reference':str(evidence),'evidence_sha256':hashlib.sha256(evidence.read_bytes()).hexdigest(),'email_fixture_mapping':'Source .invalid placeholder mapped to reserved example.com, in-memory sink only.'}
+
+class CompanyBarrier(BaseModel):
+    match:Literal['company_invitations','company_onboarding_drafts']
+@app.post('/__fixture/batchd/company-barrier')
+def company_barrier(body:CompanyBarrier):
+    import threading
+    from batchb_reverify_fixture import STATE
+    STATE.update(gate={'match':'from '+body.match,'pids':[],'barrier':threading.Barrier(2)},events=[])
+    return {'armed':True,'match':body.match,'application_locks_unchanged':True}
