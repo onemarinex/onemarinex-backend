@@ -184,6 +184,11 @@ def dst_fixture(body:DstFixture):
     with SessionLocal() as db:
         port=db.get(Port,703)
         if port is None or port.name!='QA London':raise HTTPException(400,'Approved D London required')
+        if body.assignment_id is None:
+            # A temporal clone can move before the shared fixture's June login.
+            # Clear only synthetic pre-clone attempt stamps; native auth stays mounted.
+            for user in db.query(User):
+                user.last_auth_attempt_at=None;user.auth_locked_until=None;user.failed_auth_attempts=0
         port.crew_visible=True
         rule=db.query(PortRule).filter_by(port_name='port_qa_london').one()
         rule.opening_time='00:00';rule.closing_time='00:00';rule.timezone='Europe/London'
