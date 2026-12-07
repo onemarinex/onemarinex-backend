@@ -236,3 +236,9 @@ def company_barrier(body:CompanyBarrier):
     from batchb_reverify_fixture import STATE
     STATE.update(gate={'match':'from '+body.match,'pids':[],'barrier':threading.Barrier(2)},events=[])
     return {'armed':True,'match':body.match,'application_locks_unchanged':True}
+
+@app.get('/__fixture/batchd/company-observer')
+def company_observer():
+    from app.db.models.company_invitation import CompanyInvitation
+    with SessionLocal() as db:
+        return {'fixture_only':True,'invitations':[{'id':x.id,'company_id':x.company_id,'digest':x.token_hash,'expires_at':x.expires_at,'created_at':x.created_at,'accepted_at':x.accepted_at} for x in db.query(CompanyInvitation)]}
