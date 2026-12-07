@@ -53,7 +53,7 @@ def shared_fixture(body:SharedFixture):
             db.execute(update(Port.__table__).where(Port.__table__.c.id==pid).values(code=code))
             db.add(PortGeography(port_id=pid,country_code=country,evidence_reference='QA-D-approved-synthetic-geography-'+str(pid),updated_by_user_id=sa.id))
             if not (pid==701 and body.variant=='no-vz-rule'):
-                db.add(PortRule(port_name=code,timezone=zone,opening_time='06:00',closing_time='18:00',working_days=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'],rules=[]))
+                db.add(PortRule(port_name=code,timezone=zone,opening_time='06:00',closing_time='18:00',working_days=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'],helpline_number='+12025550109' if pid==701 else None,rules=[{'title':'QA global port guidance','description':'Shared all agencies','icon_type':'time'}] if pid==701 else []))
         # Move only the fresh, declared base call/providers into VZ; no protected
         # application history exists in this private database at this point.
         for vessel in db.query(Vessel):
