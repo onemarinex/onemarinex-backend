@@ -173,3 +173,37 @@ def continuity_fixture(body:ContinuityFixture):
             link=DriverMagicLink(booking_id=booking.id,token=secrets.token_urlsafe(32),created_by_aggregator_id=provider.id,itinerary_stops=[{'id':'pickup','name':'QA Gangway','type':'pickup','lat':17.69,'lng':83.29},{'id':'trip_end','name':'Trip End (Port)','type':'trip_end','lat':17.69,'lng':83.29}],otp_verified_at=now,expires_at=now+timedelta(hours=18));db.add(link);db.flush()
             result.update(booking_id=booking.booking_id,booking_pk=booking.id,token=link.token,started_at=now.isoformat())
         db.commit();return result
+
+class DstFixture(BaseModel):
+    assignment_id:int|None=None
+@app.post('/__fixture/batchd/dst')
+def dst_fixture(body:DstFixture):
+    """Declared London 24h transfer price and reviewer tenure; not test outcomes."""
+    from datetime import timedelta
+    from app.db.models.pricing_controls import PricingRideType,PricingVehicleCategory,PricingRule
+    with SessionLocal() as db:
+        port=db.get(Port,703)
+        if port is None or port.name!='QA London':raise HTTPException(400,'Approved D London required')
+        port.crew_visible=True
+        rule=db.query(PortRule).filter_by(port_name='port_qa_london').one()
+        rule.opening_time='00:00';rule.closing_time='00:00';rule.timezone='Europe/London'
+        agent=db.query(AgentProfile).join(User).filter(User.email=='agent@example.com').one()
+        agent.assigned_port='port_qa_london';agent.location='QA London'
+        driver=db.query(Driver).filter_by(vehicle_number='FIXTURE').one()
+        driver.vehicle_type='ac';driver.vehicle_name='QA Sedan';driver.status='Available'
+        provider=db.get(AggregatorProfile,driver.aggregator_id)
+        provider.operating_port_id=703;provider.provider_type='partnered_driver';provider.status='Active'
+        ride=db.query(PricingRideType).filter_by(code='coordinated_transfer').first()
+        if ride is None:
+            ride=PricingRideType(code='coordinated_transfer',name='QA Transfer',pricing_mode='distance',supports_duration=False,is_active=True);db.add(ride);db.flush()
+        vehicle=db.query(PricingVehicleCategory).filter_by(port_id=703,code='ac').first()
+        if vehicle is None:
+            vehicle=PricingVehicleCategory(port_id=703,code='ac',name='QA Sedan',seating_capacity=4,is_active=True);db.add(vehicle);db.flush()
+        if not db.query(PricingRule).filter_by(port_id=703,ride_type_id=ride.id,vehicle_category_id=vehicle.id).first():
+            db.add(PricingRule(port_id=703,ride_type_id=ride.id,vehicle_category_id=vehicle.id,provider_type='partner_drivers',base_fare=500,minimum_fare=500,price_per_km=0,price_per_minute=0,platform_commission_pct=0,adjustments=[],is_active=True,is_archived=False,version=1,created_by='QA D DST prerequisite'))
+        if body.assignment_id is not None:
+            a=db.get(CrewAssignment,body.assignment_id);call=db.get(VesselCall,a.vessel_call_id)
+            for claim in db.query(VesselRoleClaim).filter_by(company_id=801):
+                claim.vessel_id=call.vessel_id;claim.imo_number=call.imo_number
+                claim.effective_start=datetime.now(timezone.utc)-timedelta(days=10);claim.effective_end=datetime.now(timezone.utc)+timedelta(days=10)
+        db.commit();return {'fixture_only':True,'port_id':703,'schedule':'00:00-00:00','timezone':'Europe/London'}
