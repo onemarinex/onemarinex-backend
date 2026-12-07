@@ -162,7 +162,8 @@ def continuity_fixture(body:ContinuityFixture):
         if rule is None:
             rule=PricingRule(port_id=701,ride_type_id=ride.id,vehicle_category_id=vehicle.id,provider_type='partner_drivers',duration_id=duration.id,base_fare=2000,included_km=50,price_per_extra_hour=100,is_active=True,is_archived=False,version=1,created_by='QA declared PM-T06/07 prerequisite');db.add(rule)
         # The approved C1 tenure applies to this synthetic hull as a prerequisite.
-        for claim in db.query(VesselRoleClaim).filter_by(company_id=801):claim.imo_number=call.imo_number
+        for claim in db.query(VesselRoleClaim).filter_by(company_id=801):
+            claim.imo_number=call.imo_number;claim.vessel_id=call.vessel_id
         result={'fixture_only':True,'port_id':701,'assignment_id':assignment.id,'call_id':call.id}
         if body.saved_trip:
             if db.query(CabBooking).filter_by(booking_id='QA-D-CONTINUITY').first():raise HTTPException(409,'Fresh saved trip required')
