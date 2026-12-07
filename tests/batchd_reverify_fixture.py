@@ -34,7 +34,7 @@ from app.db.models.crew_profile import CrewProfile
 from app.db.models.driver import Driver
 from app.db.models.shipping_company import VesselRoleClaim
 class SharedFixture(BaseModel):
-    variant:Literal['base','no-vz-rule','registry','registry-inactive-published','registry-t04']='base'
+    variant:Literal['base','no-vz-rule','registry','registry-inactive-published','registry-t04','registry-t05']='base'
 @app.post('/__fixture/batchd/shared')
 def shared_fixture(body:SharedFixture):
     set_clock(datetime(2026,6,15,12,tzinfo=timezone.utc),freeze=False)
@@ -63,6 +63,12 @@ def shared_fixture(body:SharedFixture):
             # deliberately unverified (no rule and a non-fallback country).
             port_data=[(701,'QA Vizag','port_qa_vizag','IN','Asia/Kolkata',True),(702,'QA Mumbai','port_qa_mumbai','IN','Asia/Kolkata',False),(703,'QA London','port_qa_london','GB','Europe/London',False),(704,'QA Olympus','port_qa_olympus','GR','Europe/Athens',False)]
             inactive={702,703,704};no_rule={704}
+        elif body.variant=='registry-t05':
+            # PM-T05: MB (702) is active but hidden, so activation is already
+            # satisfied and only publication changes. U (703) is inactive but
+            # published, so it must never become crew-available.
+            port_data=[(701,'QA Vizag','port_qa_vizag','IN','Asia/Kolkata',True),(702,'QA Mumbai','port_qa_mumbai','IN','Asia/Kolkata',False),(703,'QA Unavailable','port_qa_u','IN','Asia/Kolkata',True)]
+            inactive={703};no_rule=set()
         else:
             port_data=[(701,'QA Vizag','port_qa_vizag','IN','Asia/Kolkata',True),(702,'QA Mumbai','port_qa_mumbai','IN','Asia/Kolkata',False),(703,'QA London','port_qa_london','GB','Europe/London',False),(704,'QA Dubai','port_qa_dubai','AE','Asia/Dubai',False)]
             inactive=set();no_rule=set()
@@ -103,7 +109,10 @@ def shared_fixture(body:SharedFixture):
         db.execute(text("select setval(pg_get_serial_sequence('shipping_companies','id'),802,true)"))
         db.execute(text("select setval(pg_get_serial_sequence('vessel_calls','id'),1000000,false)"))
         db.commit()
-        return {'fixture_only':True,'source':'D-Architecture shared blocks314-320','variant':body.variant,'company_id':801,'company_b_id':802,'viewer_user_id':viewer.id,'crew_user_id':crew.id,'agent_id':actors['agent'].id,'port_id':701,'port_code':'port_qa_vizag','port_ids':{'VZ':701,'MB':702,**({'LN':703,'U':704} if body.variant=='registry-t04' else {})},'clock':'2026-06-15T12:00:00Z ticking','browser_timezone':'Asia/Tokyo','driver_and_crew_credentials_separate':True,'new_registry_target_Z_created':False}
+        port_ids={'VZ':701,'MB':702}
+        if body.variant=='registry-t04':port_ids.update({'LN':703,'U':704})
+        if body.variant=='registry-t05':port_ids['U']=703
+        return {'fixture_only':True,'source':'D-Architecture shared blocks314-320','variant':body.variant,'company_id':801,'company_b_id':802,'viewer_user_id':viewer.id,'crew_user_id':crew.id,'agent_id':actors['agent'].id,'port_id':701,'port_code':'port_qa_vizag','port_ids':port_ids,'clock':'2026-06-15T12:00:00Z ticking','browser_timezone':'Asia/Tokyo','driver_and_crew_credentials_separate':True,'new_registry_target_Z_created':False}
 @app.post('/__fixture/batchd/missing-vz-rule')
 def missing_vz_rule():
     with SessionLocal() as db:
