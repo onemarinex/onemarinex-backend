@@ -190,10 +190,11 @@ def dst_fixture(body:DstFixture):
             for user in db.query(User):
                 user.last_auth_attempt_at=None;user.auth_locked_until=None;user.failed_auth_attempts=0
         port.crew_visible=True
+        db.flush()
         rule=db.query(PortRule).filter_by(port_name='port_qa_london').one()
         rule.opening_time='00:00';rule.closing_time='00:00';rule.timezone='Europe/London'
         agent=db.query(AgentProfile).join(User).filter(User.email=='agent@example.com').one()
-        agent.assigned_port='port_qa_london';agent.location='QA London'
+        agent.assigned_port=port.code;agent.location='QA London'
         driver=db.query(Driver).filter_by(vehicle_number='FIXTURE').one()
         driver.vehicle_type='ac';driver.vehicle_name='QA Sedan';driver.status='Available'
         provider=db.get(AggregatorProfile,driver.aggregator_id)
