@@ -34,7 +34,7 @@ from app.db.models.crew_profile import CrewProfile
 from app.db.models.driver import Driver
 from app.db.models.shipping_company import VesselRoleClaim
 class SharedFixture(BaseModel):
-    variant:Literal['base','no-vz-rule']='base'
+    variant:Literal['base','no-vz-rule','registry']='base'
 @app.post('/__fixture/batchd/shared')
 def shared_fixture(body:SharedFixture):
     set_clock(datetime(2026,6,15,12,tzinfo=timezone.utc),freeze=False)
@@ -45,9 +45,17 @@ def shared_fixture(body:SharedFixture):
             raise HTTPException(409,'Fresh inherited reset required before approved D fixture')
         actors={u.email.split('@')[0]:u for u in db.query(User).all()}
         sa=actors['superadmin']
-        port_data=[(701,'QA Vizag','port_qa_vizag','IN','Asia/Kolkata',True),(702,'QA Mumbai','port_qa_mumbai','IN','Asia/Kolkata',False),(703,'QA London','port_qa_london','GB','Europe/London',False),(704,'QA Dubai','port_qa_dubai','AE','Asia/Dubai',False)]
+        # M14-02 registry variant: VZ active/published and MB inactive/hidden.
+        # London (703) and Dubai (704) are deliberately absent so PM-T01 can
+        # create the exact approved Z with no canonical-key collision.
+        if body.variant=='registry':
+            port_data=[(701,'QA Vizag','port_qa_vizag','IN','Asia/Kolkata',True),(702,'QA Mumbai','port_qa_mumbai','IN','Asia/Kolkata',False)]
+            inactive={702}
+        else:
+            port_data=[(701,'QA Vizag','port_qa_vizag','IN','Asia/Kolkata',True),(702,'QA Mumbai','port_qa_mumbai','IN','Asia/Kolkata',False),(703,'QA London','port_qa_london','GB','Europe/London',False),(704,'QA Dubai','port_qa_dubai','AE','Asia/Dubai',False)]
+            inactive=set()
         for pid,name,code,country,zone,visible in port_data:
-            port=Port(id=pid,name=name,code=code,is_active=True,crew_visible=visible);db.add(port);db.flush()
+            port=Port(id=pid,name=name,code=code,is_active=(pid not in inactive),crew_visible=visible);db.add(port);db.flush()
             # Approved legacy string codes are declared fixture aliases. The
             # application's ORM normalizer is not edited or replaced.
             db.execute(update(Port.__table__).where(Port.__table__.c.id==pid).values(code=code))
@@ -79,11 +87,11 @@ def shared_fixture(body:SharedFixture):
         db.add(CrewProfile(user_id=crew.id,full_name=crew.name,passport_number='QA7614001',nationality='IN',rank='AB',linkage_status='COMPLETE'))
         driver=db.query(Driver).filter_by(vehicle_number='FIXTURE').one();driver.email='driver.qa@example.com';driver.hashed_password=get_password_hash('QA-Driver-Only-2026!');driver.is_temp_password=0
         db.flush()
-        db.execute(text("select setval(pg_get_serial_sequence('ports','id'),704,true)"))
+        db.execute(text("select setval(pg_get_serial_sequence('ports','id'),:v,true)"),{'v':702 if body.variant=='registry' else 704})
         db.execute(text("select setval(pg_get_serial_sequence('shipping_companies','id'),802,true)"))
         db.execute(text("select setval(pg_get_serial_sequence('vessel_calls','id'),1000000,false)"))
         db.commit()
-        return {'fixture_only':True,'source':'D-Architecture shared blocks314-320','variant':body.variant,'company_id':801,'company_b_id':802,'viewer_user_id':viewer.id,'crew_user_id':crew.id,'agent_id':actors['agent'].id,'port_id':701,'port_code':'port_qa_vizag','port_ids':{'VZ':701,'MB':702,'LN':703,'DXB':704},'clock':'2026-06-15T12:00:00Z ticking','browser_timezone':'Asia/Tokyo','driver_and_crew_credentials_separate':True,'new_registry_target_Z_created':False}
+        return {'fixture_only':True,'source':'D-Architecture shared blocks314-320','variant':body.variant,'company_id':801,'company_b_id':802,'viewer_user_id':viewer.id,'crew_user_id':crew.id,'agent_id':actors['agent'].id,'port_id':701,'port_code':'port_qa_vizag','port_ids':({'VZ':701,'MB':702} if body.variant=='registry' else {'VZ':701,'MB':702,'LN':703,'DXB':704}),'clock':'2026-06-15T12:00:00Z ticking','browser_timezone':'Asia/Tokyo','driver_and_crew_credentials_separate':True,'new_registry_target_Z_created':False}
 @app.post('/__fixture/batchd/missing-vz-rule')
 def missing_vz_rule():
     with SessionLocal() as db:
