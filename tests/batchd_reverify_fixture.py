@@ -241,4 +241,4 @@ def company_barrier(body:CompanyBarrier):
 def company_observer():
     from app.db.models.company_invitation import CompanyInvitation
     with SessionLocal() as db:
-        return {'fixture_only':True,'invitations':[{'id':x.id,'company_id':x.company_id,'digest':x.token_hash,'expires_at':x.expires_at,'created_at':x.created_at,'accepted_at':x.accepted_at} for x in db.query(CompanyInvitation)]}
+        return {'fixture_only':True,'invitations':[{'id':x.id,'company_id':x.company_id,'role':x.role,'digest':x.token_hash,'expires_at':x.expires_at,'created_at':x.created_at,'accepted_at':x.accepted_at} for x in db.query(CompanyInvitation)]}
