@@ -143,6 +143,11 @@ def continuity_fixture(body:ContinuityFixture):
         driver=db.query(Driver).filter_by(vehicle_number='FIXTURE').one()
         provider=db.get(AggregatorProfile,driver.aggregator_id)
         provider.operating_port_id=701;provider.provider_type='partnered_driver';provider.status='Active'
+        # PM-T06/07 require otherwise-admissible fresh booking. Keep the approved
+        # June15 clock; this explicit control clone stays outside the final-2h
+        # closing cutoff. The registry action remains the only admission change.
+        rule_vz=db.query(PortRule).filter_by(port_name='port_qa_vizag').one()
+        rule_vz.closing_time='22:00'
         driver.vehicle_type='ac';driver.vehicle_name='QA Sedan';driver.status='Available'
         ride=db.query(PricingRideType).filter_by(code='package_trip').first()
         if ride is None:
