@@ -122,3 +122,48 @@ def missing_vz_rule():
         if len(rules)!=1:raise HTTPException(409,'One declared global rule required')
         for rule in rules:db.delete(rule)
         db.commit();return {'fixture_only':True,'variant':'approved M14-03 missing-global-row clone','port_id':701,'historical_call_timezone_unchanged':True}
+
+class ContinuityFixture(BaseModel):
+    assignment_id:int
+    saved_trip:bool=False
+
+@app.post('/__fixture/batchd/continuity')
+def continuity_fixture(body:ContinuityFixture):
+    """PM-T06/07 prerequisites only; never evidence of admission or trip start."""
+    import secrets
+    from datetime import timedelta
+    from app.db.models.cab_booking import CabBooking,BookingStatus
+    from app.db.models.driver_magic_link import DriverMagicLink
+    from app.db.models.pricing_controls import PricingRideType,PricingVehicleCategory,PricingDuration,PricingRule
+    with SessionLocal() as db:
+        assignment=db.get(CrewAssignment,body.assignment_id)
+        if assignment is None:raise HTTPException(400,'Declared native assignment required')
+        call=db.get(VesselCall,assignment.vessel_call_id)
+        if call.port_id!=701 or db.get(ShippingCompany,801) is None:raise HTTPException(400,'Approved D VZ fixture required')
+        driver=db.query(Driver).filter_by(vehicle_number='FIXTURE').one()
+        provider=db.get(AggregatorProfile,driver.aggregator_id)
+        provider.operating_port_id=701;provider.provider_type='partnered_driver';provider.status='Active'
+        driver.vehicle_type='ac';driver.vehicle_name='QA Sedan';driver.status='Available'
+        ride=db.query(PricingRideType).filter_by(code='package_trip').first()
+        if ride is None:
+            ride=PricingRideType(code='package_trip',name='QA five hour package',pricing_mode='package',supports_duration=True,is_active=True);db.add(ride);db.flush()
+        vehicle=db.query(PricingVehicleCategory).filter_by(port_id=701,code='ac').first()
+        if vehicle is None:
+            vehicle=PricingVehicleCategory(port_id=701,code='ac',name='QA Sedan',seating_capacity=4,is_active=True);db.add(vehicle);db.flush()
+        duration=db.query(PricingDuration).filter_by(port_id=701,ride_type_id=ride.id,duration_minutes=300).first()
+        if duration is None:
+            duration=PricingDuration(port_id=701,ride_type_id=ride.id,name='5 hours',duration_minutes=300,is_active=True);db.add(duration);db.flush()
+        rule=db.query(PricingRule).filter_by(port_id=701,ride_type_id=ride.id,vehicle_category_id=vehicle.id,provider_type='partner_drivers',duration_id=duration.id).first()
+        if rule is None:
+            rule=PricingRule(port_id=701,ride_type_id=ride.id,vehicle_category_id=vehicle.id,provider_type='partner_drivers',duration_id=duration.id,base_fare=2000,included_km=50,price_per_extra_hour=100,is_active=True,is_archived=False,version=1,created_by='QA declared PM-T06/07 prerequisite');db.add(rule)
+        # The approved C1 tenure applies to this synthetic hull as a prerequisite.
+        for claim in db.query(VesselRoleClaim).filter_by(company_id=801):claim.imo_number=call.imo_number
+        result={'fixture_only':True,'port_id':701,'assignment_id':assignment.id,'call_id':call.id}
+        if body.saved_trip:
+            if db.query(CabBooking).filter_by(booking_id='QA-D-CONTINUITY').first():raise HTTPException(409,'Fresh saved trip required')
+            now=datetime.now(timezone.utc)
+            booking=CabBooking(booking_id='QA-D-CONTINUITY',crew_id=assignment.crew_profile_id,crew_assignment_id=assignment.id,vessel_id=call.vessel_id,vessel_call_id=call.id,agency_id=call.agency_id,port_id=701,port='port_qa_vizag',context_resolution='CONFIRMED_AGENCY',pickup_address='QA Gangway',pickup_lat=17.69,pickup_lng=83.29,drop_address='QA City',drop_lat=17.74,drop_lng=83.35,vehicle_type='ac',vehicle_name='QA Sedan 5h Package',estimated_price=2000,distance_km=6,status=BookingStatus.ON_TRIP,assigned_driver_id=driver.id,driver_id=driver.id,provider_id=provider.id,trip_type='package_trip',quote_snapshot={'trip_type':'package_trip','quoted_price':2000,'base_fare':2000,'included_minutes':300,'extra_hour_rate':100,'pricing_rule_version':1,'fixture_origin':'approved saved ON_TRIP prerequisite'},trip_started_at=now,started_at=now,num_passengers=1,otp='804216')
+            db.add(booking);db.flush();driver.status='Busy'
+            link=DriverMagicLink(booking_id=booking.id,token=secrets.token_urlsafe(32),created_by_aggregator_id=provider.id,itinerary_stops=[{'id':'pickup','name':'QA Gangway','type':'pickup','lat':17.69,'lng':83.29},{'id':'trip_end','name':'Trip End (Port)','type':'trip_end','lat':17.69,'lng':83.29}],otp_verified_at=now,expires_at=now+timedelta(hours=18));db.add(link);db.flush()
+            result.update(booking_id=booking.booking_id,booking_pk=booking.id,token=link.token,started_at=now.isoformat())
+        db.commit();return result
