@@ -32,7 +32,15 @@ class Writer:
     def __getattr__(self,name):return getattr(self.writer,name)
 def csv_writer(*a,**kw):fail('report-csv-constructor');return Writer(native_writer(*a,**kw))
 reports.render_report=report_pdf;disclosure.render=disclosure_pdf;reports.csv.writer=csv_writer
-class Fault(BaseModel):mode:Literal['report-pdf','report-csv-constructor','report-csv-writerows','disclosure-pdf','off']
+@event.listens_for(Session,'before_commit')
+def commit_boundary(session):
+    mode=STATE['mode'];path=CONTEXT.get().get('path','')
+    matched=(mode=='company-invite-commit' and path=='/api/v1/shipping-company/invitations') or (mode=='company-onboarding-commit' and path.startswith('/api/v1/superadmin/company-onboarding/') and path.endswith('/complete'))
+    if matched:
+        session.flush()
+        fail(mode)
+
+class Fault(BaseModel):mode:Literal['report-pdf','report-csv-constructor','report-csv-writerows','disclosure-pdf','company-invite-commit','company-onboarding-commit','off']
 class Edit(BaseModel):
     action:Literal['note-correct','ride-correct','backdated-ride','report-corrupt','formula-call-name','correct-call-name']
     id:int
