@@ -191,6 +191,56 @@ def legacy_aliases_fixture():
                 'aliases':{v:strict_port_timezone(db,port_name=v) for v in ['QA Vizag','port_qa_vizag','Port of QA Vizag','QA London']},
                 'stable_id_zone':strict_port_timezone(db,port_id=701)}
 
+class WelfareScaleFixture(BaseModel):
+    vessels:int
+
+@app.post('/__fixture/batchd/welfare-scale')
+def welfare_scale_fixture(body:WelfareScaleFixture):
+    """M13-08 benchmark prerequisites only, not native survey submission proof."""
+    from app.db.models.welfare_feedback import WelfareFeedback
+    if body.vessels not in (1,25,100):raise HTTPException(400,'Declared scale only')
+    with SessionLocal() as db:
+        if db.get(ShippingCompany,801) is None:raise HTTPException(400,'Approved D clone required')
+        template=db.query(VesselRoleClaim).filter_by(company_id=801).first()
+        if template is None:raise HTTPException(400,'Approved claim template required')
+        role=template.role;ids=[]
+        for i in range(body.vessels):
+            digits=str(880000+i);imo=digits+str(sum(int(d)*(7-j) for j,d in enumerate(digits))%10)
+            vessel=Vessel(name=f'QA SCALE {i:03d}',imo_number=imo,vessel_type='Bulk Carrier',agent_id=None)
+            db.add(vessel);db.flush()
+            call=VesselCall(vessel_id=vessel.id,vessel_name=vessel.name,imo_number=imo,port_id=701,port_name='port_qa_vizag',port_timezone='Asia/Kolkata',started_at=datetime(2026,6,1,tzinfo=timezone.utc),ended_at=datetime(2026,6,14,tzinfo=timezone.utc),status='SAILED')
+            db.add(call);db.flush();ids.append(vessel.id)
+            db.add(VesselRoleClaim(company_id=801,vessel_id=vessel.id,imo_number=imo,role=role,status='APPROVED',effective_start=datetime(2026,5,1,tzinfo=timezone.utc),effective_end=datetime(2026,7,1,tzinfo=timezone.utc),evidence_reference='QA scale declared prerequisite'))
+            for peer in range(5):
+                user=User(email=f'qa.scale.{i}.{peer}@example.com',name=f'QA Scale {i} {peer}',role='crew',hashed_password='unused-fixture-account-no-login')
+                db.add(user);db.flush();profile=CrewProfile(user_id=user.id,full_name=user.name,passport_number=f'QASC{i:03d}{peer}',nationality='IN',rank='AB')
+                db.add(profile);db.flush();assignment=CrewAssignment(vessel_call_id=call.id,crew_profile_id=profile.id,crew_name=user.name,started_at=datetime(2026,6,1,tzinfo=timezone.utc),ended_at=datetime(2026,6,14,tzinfo=timezone.utc))
+                db.add(assignment);db.flush();db.add(WelfareFeedback(user_id=user.id,assignment_id=assignment.id,vessel_call_id=call.id,vessel_id=vessel.id,port_id=701,experience_at=datetime(2026,6,10,8,tzinfo=timezone.utc),answers={'went_ashore':'YES','difficulty':'NONE','satisfaction':4},message='QA SCALE PRIVATE MARKER'))
+        db.commit();return {'fixture_only':True,'vessel_ids':ids,'surveys_per_vessel':5,'role':role,'native_submission_claim':False}
+
+# Read-only trace wrappers count calls without changing arguments, results or SQL.
+import functools,hashlib,re
+from sqlalchemy import event as sa_event
+from app.api.v1 import routes_welfare as _qa_welfare
+_scale_trace={'armed':False,'publication_calls':0,'sql_fingerprints':{}}
+_native_publication=_qa_welfare.survey_publication_ids
+@functools.wraps(_native_publication)
+def _observe_publication(*args,**kwargs):
+    if _scale_trace['armed']:_scale_trace['publication_calls']+=1
+    return _native_publication(*args,**kwargs)
+_qa_welfare.survey_publication_ids=_observe_publication
+@sa_event.listens_for(engine,'before_cursor_execute')
+def _observe_scale_sql(connection,cursor,statement,parameters,context,executemany):
+    if _scale_trace['armed']:
+        digest=hashlib.sha256(re.sub(r'\s+',' ',statement).strip().encode()).hexdigest()
+        counts=_scale_trace['sql_fingerprints'];counts[digest]=counts.get(digest,0)+1
+@app.post('/__fixture/batchd/query-trace')
+def arm_scale_trace():
+    _scale_trace.update(armed=True,publication_calls=0,sql_fingerprints={});return {'fixture_only':True,'parameters_recorded':False}
+@app.get('/__fixture/batchd/query-trace')
+def read_scale_trace():
+    _scale_trace['armed']=False;return dict(_scale_trace,total_sql=sum(_scale_trace['sql_fingerprints'].values()),observer_only=True)
+
 class DstFixture(BaseModel):
     assignment_id:int|None=None
 @app.post('/__fixture/batchd/dst')
