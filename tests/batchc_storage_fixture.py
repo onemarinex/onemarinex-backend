@@ -7,12 +7,13 @@ from app.api.v1 import routes_files,routes_expenses
 MODE='local'
 CALLS=[]
 OBJECTS={}
+MIMES={}
 ORIGINAL_CLIENT=storage._get_client
 class Mode(BaseModel):
     mode:str
 class FakePrivateStore:
     def upload_fileobj(self,fileobj,bucket,key,ExtraArgs):
-        data=fileobj.read();OBJECTS[key]=data
+        data=fileobj.read();OBJECTS[key]=data;MIMES[key]=ExtraArgs.get('ContentType','application/octet-stream')
         path=storage._private_path(key)
         if not path:raise ValueError('Isolated key only')
         os.makedirs(os.path.dirname(path),exist_ok=True)
@@ -23,11 +24,11 @@ class FakePrivateStore:
         # Loopback fake private gateway; actual native HMAC verifier and clock enforce the requested TTL.
         return '/api/v1/files/private/'+storage.sign_private_key(Params['Key'],ttl_seconds=ExpiresIn)
     def delete_object(self,Bucket,Key):
-        OBJECTS.pop(Key,None);path=storage._private_path(Key)
+        OBJECTS.pop(Key,None);MIMES.pop(Key,None);path=storage._private_path(Key)
         if path and os.path.isfile(path):os.remove(path)
         CALLS.append({'operation':'delete'})
     def get_object(self,Bucket,Key):
-        return {'Body':io.BytesIO(OBJECTS[Key]),'ContentType':'image/png'}
+        return {'Body':io.BytesIO(OBJECTS[Key]),'ContentType':MIMES[Key]}
 FAKE=FakePrivateStore()
 def install(app):
     app.include_router(routes_files.router,prefix='/api/v1/files')
@@ -37,7 +38,7 @@ def install(app):
         global MODE
         if body.mode not in {'local','fake-private'}:raise HTTPException(400,'Fixed isolated storage modes only')
         if storage.SPACES_KEY not in {'','QA_STORAGE_ONLY'} or storage.SPACES_SECRET not in {'','QA_STORAGE_ONLY'}:raise HTTPException(400,'Refuse real storage configuration')
-        MODE=body.mode;CALLS.clear();OBJECTS.clear()
+        MODE=body.mode;CALLS.clear();OBJECTS.clear();MIMES.clear()
         storage.STORAGE_BACKEND='spaces' if MODE=='fake-private' else 'local'
         storage.SPACES_KEY=storage.SPACES_SECRET='QA_STORAGE_ONLY' if MODE=='fake-private' else ''
         storage.SPACES_BUCKET='qa-private-disposable' if MODE=='fake-private' else ''
