@@ -15,6 +15,8 @@ from batchd_artifact_fault_fixture import install as install_artifact_faults
 install_artifact_faults(app)
 from batchd_transition_fixture import install as install_transition_controls
 install_transition_controls(app)
+from batchd_pg_boot_fixture import install as install_disposable_pg_probe
+install_disposable_pg_probe(app)
 @app.post('/__fixture/batchd/company-members')
 def company_members():
     with SessionLocal() as db:
