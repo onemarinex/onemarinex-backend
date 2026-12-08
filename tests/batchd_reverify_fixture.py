@@ -295,14 +295,17 @@ def dst_fixture(body:DstFixture):
 
 class CompanyActors(BaseModel):
     intake:bool=False
+    role:Literal['shipping_company','crew']='shipping_company'
 @app.post('/__fixture/batchd/company-actors')
 def company_actors(body:CompanyActors):
     from pathlib import Path
     import hashlib
     with SessionLocal() as db:
         if db.get(ShippingCompany,802) is None:raise HTTPException(400,'Approved fresh D fixture required')
-        u=User(email='qa.d.u@example.com',name='QA D Unaffiliated U',role='shipping_company',hashed_password=get_password_hash('fixture-only-secret'))
+        u=User(email='qa.d.u@example.com',name='QA D Unaffiliated U',role=body.role,hashed_password=get_password_hash('fixture-only-secret'))
         db.add(u);db.flush()
+        if body.role=='crew':
+            db.add(CrewProfile(user_id=u.id,full_name=u.name,rank='AB',nationality='IN',passport_number='QA-D-SECOND-OWN-CREW'))
         if body.intake:
             company=db.get(ShippingCompany,801);company.legal_name='QA Independent Existing';company.normalized_name='QA INDEPENDENT EXISTING'
         evidence=Path('/tmp/heyports-qa-private/company-authority.txt');evidence.parent.mkdir(parents=True,exist_ok=True);evidence.write_text('Synthetic QA representative authority; no real identity documents.\n')
