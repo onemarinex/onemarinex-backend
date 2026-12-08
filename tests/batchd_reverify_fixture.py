@@ -198,12 +198,12 @@ class WelfareScaleFixture(BaseModel):
 def welfare_scale_fixture(body:WelfareScaleFixture):
     """M13-08 benchmark prerequisites only, not native survey submission proof."""
     from app.db.models.welfare_feedback import WelfareFeedback
-    if body.vessels not in (1,25,100):raise HTTPException(400,'Declared scale only')
+    if body.vessels not in (1,2,25,100):raise HTTPException(400,'Declared scale only')
     with SessionLocal() as db:
         if db.get(ShippingCompany,801) is None:raise HTTPException(400,'Approved D clone required')
         template=db.query(VesselRoleClaim).filter_by(company_id=801).first()
         if template is None:raise HTTPException(400,'Approved claim template required')
-        role=template.role;ids=[]
+        role=template.role;ids=[];cohorts=[]
         for i in range(body.vessels):
             digits=str(880000+i);imo=digits+str(sum(int(d)*(7-j) for j,d in enumerate(digits))%10)
             vessel=Vessel(name=f'QA SCALE {i:03d}',imo_number=imo,vessel_type='Bulk Carrier',agent_id=None)
@@ -211,12 +211,15 @@ def welfare_scale_fixture(body:WelfareScaleFixture):
             call=VesselCall(vessel_id=vessel.id,vessel_name=vessel.name,imo_number=imo,port_id=701,port_name='port_qa_vizag',port_timezone='Asia/Kolkata',started_at=datetime(2026,6,1,tzinfo=timezone.utc),ended_at=datetime(2026,6,14,tzinfo=timezone.utc),status='SAILED')
             db.add(call);db.flush();ids.append(vessel.id)
             db.add(VesselRoleClaim(company_id=801,vessel_id=vessel.id,imo_number=imo,role=role,status='APPROVED',effective_start=datetime(2026,5,1,tzinfo=timezone.utc),effective_end=datetime(2026,7,1,tzinfo=timezone.utc),evidence_reference='QA scale declared prerequisite'))
-            for peer in range(5):
-                user=User(email=f'qa.scale.{i}.{peer}@example.com',name=f'QA Scale {i} {peer}',role='crew',hashed_password='unused-fixture-account-no-login')
+            members=[]
+            for peer in range((4 if i==0 else 5) if body.vessels==2 else 5):
+                user=User(email=f'qa.scale.{i}.{peer}@example.com',name=f'QA Scale {i} {peer}',role='crew',hashed_password=get_password_hash('fixture-only-secret') if body.vessels==2 else 'unused-fixture-account-no-login')
                 db.add(user);db.flush();profile=CrewProfile(user_id=user.id,full_name=user.name,passport_number=f'QASC{i:03d}{peer}',nationality='IN',rank='AB')
                 db.add(profile);db.flush();assignment=CrewAssignment(vessel_call_id=call.id,crew_profile_id=profile.id,crew_name=user.name,started_at=datetime(2026,6,1,tzinfo=timezone.utc),ended_at=datetime(2026,6,14,tzinfo=timezone.utc))
-                db.add(assignment);db.flush();db.add(WelfareFeedback(user_id=user.id,assignment_id=assignment.id,vessel_call_id=call.id,vessel_id=vessel.id,port_id=701,experience_at=datetime(2026,6,10,8,tzinfo=timezone.utc),answers={'went_ashore':'YES','difficulty':'NONE','satisfaction':4},message='QA SCALE PRIVATE MARKER'))
-        db.commit();return {'fixture_only':True,'vessel_ids':ids,'surveys_per_vessel':5,'role':role,'native_submission_claim':False}
+                db.add(assignment);db.flush();members.append({'actor':f'qa.scale.{i}.{peer}','assignment_id':assignment.id})
+                if body.vessels!=2:db.add(WelfareFeedback(user_id=user.id,assignment_id=assignment.id,vessel_call_id=call.id,vessel_id=vessel.id,port_id=701,experience_at=datetime(2026,6,10,8,tzinfo=timezone.utc),answers={'went_ashore':'YES','difficulty':'NONE','satisfaction':4},message='QA SCALE PRIVATE MARKER'))
+            cohorts.append({'vessel_id':vessel.id,'call_id':call.id,'members':members})
+        db.commit();return {'fixture_only':True,'vessel_ids':ids,'surveys_per_vessel':0 if body.vessels==2 else 5,'cohorts':cohorts,'role':role,'native_submission_claim':False}
 
 # Read-only trace wrappers count calls without changing arguments, results or SQL.
 import functools,hashlib,re
