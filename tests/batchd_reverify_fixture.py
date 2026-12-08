@@ -204,6 +204,10 @@ def welfare_scale_fixture(body:WelfareScaleFixture):
         template=db.query(VesselRoleClaim).filter_by(company_id=801).first()
         if template is None:raise HTTPException(400,'Approved claim template required')
         role=template.role;ids=[];cohorts=[]
+        # Remove inherited sample entitlement from this declared isolated scale.
+        # No product revocation behavior is credited by this prerequisite.
+        for old in db.query(VesselRoleClaim).filter_by(company_id=801):
+            old.status='REVOKED';old.revoked_at=datetime.now(timezone.utc)
         for i in range(body.vessels):
             digits=str(880000+i);imo=digits+str(sum(int(d)*(7-j) for j,d in enumerate(digits))%10)
             vessel=Vessel(name=f'QA SCALE {i:03d}',imo_number=imo,vessel_type='Bulk Carrier',agent_id=None)
