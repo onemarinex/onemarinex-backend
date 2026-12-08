@@ -11,6 +11,8 @@ def execute():
  name='qa_d_guard_'+uuid.uuid4().hex[:12];assert re.fullmatch(r'qa_d_guard_[0-9a-f]{12}',name)
  root=Path(__file__).resolve().parents[1];pg=Path('/usr/lib/postgresql/16/bin');assert (pg/'pg_dump').is_file();created=False;clone=None;result={'execution_kind':'full native ASGI lifecycle in disposable cloned PG','clone_name':name,'source_database_mutated':False,'commands':[],'boots':[]}
  child_env={k:os.environ[k] for k in ['PATH','HOME','LD_PRELOAD','FAKETIME_TIMESTAMP_FILE','FAKETIME_NO_CACHE','FAKETIME_DONT_FAKE_MONOTONIC'] if k in os.environ};child_env.update(PYTHONPATH=str(root),DATABASE_URL=engine.url.set(database=name).render_as_string(hide_password=False),WHATSAPP_ENABLED='false',SMTP_HOST='',MANIFEST_PDF_PROCESSOR='off',APP_PUBLIC_BASE_URL='http://127.0.0.1:15173',PYTHONDONTWRITEBYTECODE='1')
+ for key in ['LD_PRELOAD','FAKETIME_TIMESTAMP_FILE','FAKETIME_NO_CACHE','FAKETIME_DONT_FAKE_MONOTONIC']:
+  if 'QA_NATIVE_'+key in os.environ:child_env[key]=os.environ['QA_NATIVE_'+key]
  utility_env={k:os.environ[k] for k in ['PATH','HOME'] if k in os.environ};utility_env.update(PGCONNECT_TIMEOUT='10',PGAPPNAME='qa-batchd-readonly-copy',LC_ALL='C')
  if engine.url.password:utility_env['PGPASSWORD']=engine.url.password
  result['serialization_clock']='Utility clients real clock only; native app and PG clocks retain controlled fixture time'
@@ -47,4 +49,19 @@ def execute():
 
 def install(app):
  @app.post('/__fixture/batchd/disposable-pg-readiness')
- def run():return execute()
+ def run():
+  # Keep subprocess timeout bookkeeping on a real-clock coordinator. Native
+  # app children still receive the exact controlled application clock above.
+  env={k:os.environ[k] for k in ['PATH','HOME'] if k in os.environ}
+  env.update(PYTHONPATH=str(Path(__file__).resolve().parents[1]),DATABASE_URL=engine.url.render_as_string(hide_password=False),WHATSAPP_ENABLED='false',SMTP_HOST='',MANIFEST_PDF_PROCESSOR='off')
+  for key in ['LD_PRELOAD','FAKETIME_TIMESTAMP_FILE','FAKETIME_NO_CACHE','FAKETIME_DONT_FAKE_MONOTONIC']:
+   if key in os.environ:env['QA_NATIVE_'+key]=os.environ[key]
+  # Each coordinator operation has its own real-clock deadline; the owning CI
+  # job and Playwright request also bound this supervisor's total lifetime.
+  process=subprocess.run([sys.executable,str(Path(__file__).resolve())],env=env,capture_output=True)
+  marker=next((x.split('QA_PG_COORDINATOR_RESULT:',1)[1] for x in process.stdout.decode(errors='replace').splitlines() if x.startswith('QA_PG_COORDINATOR_RESULT:')),None)
+  if marker:return json.loads(marker)
+  return {'boots':[],'coordinator_error':True,'returncode':process.returncode,'log_sha256':hashlib.sha256(process.stdout+process.stderr).hexdigest()}
+
+if __name__=='__main__':
+ print('QA_PG_COORDINATOR_RESULT:'+json.dumps(execute(),default=str),flush=True)
