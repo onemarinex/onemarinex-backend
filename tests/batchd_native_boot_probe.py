@@ -1,4 +1,4 @@
-﻿"""Native full-app boot/admission probe. Run only in guarded disposable PG clone."""
+"""Native full-app boot/admission probe. Run only in guarded disposable PG clone."""
 import datetime,json,os,sys,threading,concurrent.futures,hashlib
 from sqlalchemy import text,inspect
 from app.db.session import engine,SessionLocal
@@ -13,13 +13,15 @@ def catalog():
 def snapshot():
  with engine.connect() as c:
   out={};available=set(inspect(c).get_table_names())
-  for table in ['vessels','vessel_calls','crew_assignments','vessel_role_claims','company_management_reports','company_audit_events','company_fleet_imports']:
+  for table in ['ports','shipping_companies','vessels','vessel_calls','crew_assignments','vessel_role_claims','company_management_reports','company_audit_events','company_fleet_imports']:
    if table not in available:continue
    rows=c.execute(text('SELECT row_to_json(t) FROM '+table+' t ORDER BY id')).scalars().all();out[table]={'count':len(rows),'sha256':hashlib.sha256(json.dumps(rows,sort_keys=True,default=str).encode()).hexdigest()}
   return out
 try:
+ result['row_inventory_before']=snapshot()
  from app.main import app
  with TestClient(app) as client:
+  result['row_inventory_after_boot']=snapshot()
   result.update(booted=True,health={'status':client.get('/health').status_code,'body':client.get('/health').json()},catalog=catalog())
   if sys.argv[1]=='guards':
    calls=[];tokens={}
