@@ -1,5 +1,5 @@
-﻿"""QA-only disposable clone executor; never imports app under another database."""
-import hashlib,json,os,re,subprocess,sys,tempfile,uuid
+"""QA-only disposable clone executor; never imports app under another database."""
+import hashlib,json,os,re,socket,subprocess,sys,tempfile,uuid
 from pathlib import Path
 from fastapi import HTTPException
 from sqlalchemy import create_engine,text
@@ -7,7 +7,7 @@ from app.db.session import engine
 assert engine.url.host=='127.0.0.1' and engine.url.port==55957 and engine.url.database=='company_ops_fixture'
 
 def execute():
- if os.name!='posix' or set(os.listdir('/sys/class/net'))!={'lo'}:raise HTTPException(400,'Isolated Linux loopback-only runner required')
+ if os.name!='posix' or {name for _,name in socket.if_nameindex()}!={'lo'}:raise HTTPException(400,'Isolated Linux loopback-only runner required')
  name='qa_d_guard_'+uuid.uuid4().hex[:12];assert re.fullmatch(r'qa_d_guard_[0-9a-f]{12}',name)
  root=Path(__file__).resolve().parents[1];pg=Path('/usr/lib/postgresql/16/bin');assert (pg/'pg_dump').is_file();created=False;clone=None;result={'execution_kind':'full native ASGI lifecycle in disposable cloned PG','clone_name':name,'source_database_mutated':False,'commands':[],'boots':[]}
  child_env={k:os.environ[k] for k in ['PATH','HOME','LD_PRELOAD','FAKETIME_TIMESTAMP_FILE','FAKETIME_NO_CACHE','FAKETIME_DONT_FAKE_MONOTONIC'] if k in os.environ};child_env.update(PYTHONPATH=str(root),DATABASE_URL=engine.url.set(database=name).render_as_string(hide_password=False),WHATSAPP_ENABLED='false',SMTP_HOST='',MANIFEST_PDF_PROCESSOR='off',APP_PUBLIC_BASE_URL='http://127.0.0.1:15173',PYTHONDONTWRITEBYTECODE='1')
