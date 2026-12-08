@@ -174,6 +174,23 @@ def continuity_fixture(body:ContinuityFixture):
             result.update(booking_id=booking.booking_id,booking_pk=booking.id,token=link.token,started_at=now.isoformat())
         db.commit();return result
 
+@app.post('/__fixture/batchd/legacy-aliases')
+def legacy_aliases_fixture():
+    """Declared M14-06 legacy data clone, no schema change or repair."""
+    from app.services.port_time import strict_port_timezone
+    with SessionLocal() as db:
+        if db.get(Port,701) is None or db.get(ShippingCompany,801) is None:
+            raise HTTPException(400,'Approved D shared clone required')
+        # SQL deliberately preserves conflicting historical name/key metadata;
+        # ORM normalization would silently repair the scenario under review.
+        db.execute(text("UPDATE ports SET name='QA Vizag' WHERE id=702"))
+        db.execute(text("UPDATE port_rules SET timezone='QA/Unknown' WHERE port_name IN ('port_qa_london','port_qalondon')"))
+        db.execute(text("UPDATE port_geography SET evidence_reference='' WHERE port_id=703"))
+        db.commit()
+        return {'fixture_only':True,'schema_changed':False,'repair_performed':False,
+                'aliases':{v:strict_port_timezone(db,port_name=v) for v in ['QA Vizag','port_qa_vizag','Port of QA Vizag','QA London']},
+                'stable_id_zone':strict_port_timezone(db,port_id=701)}
+
 class DstFixture(BaseModel):
     assignment_id:int|None=None
 @app.post('/__fixture/batchd/dst')
