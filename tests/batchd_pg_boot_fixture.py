@@ -31,7 +31,10 @@ def execute():
    if not baseline.get('booted'):result['prerequisite']='Full native baseline unavailable; inspect exception_type/summary, no destructive clone fault executed';return result
    with clone.begin() as c:c.execute(text('ALTER TABLE vessel_role_claims DROP CONSTRAINT uq_vessel_role_claims_accepted_no_overlap'));c.execute(text('DROP TABLE IF EXISTS alembic_version'))
    with clone.connect() as lock:
-    tx=lock.begin();lock.execute(text('LOCK TABLE vessel_role_claims IN ACCESS EXCLUSIVE MODE'));result['lock_pid']=lock.execute(text('select pg_backend_pid()')).scalar()
+    # An ordinary held read lock blocks required ALTER TABLE without blocking
+    # the probe's read-only pre-boot archetype inventory. ACCESS EXCLUSIVE
+    # accidentally stalled that inventory before native startup was reached.
+    tx=lock.begin();lock.execute(text('LOCK TABLE vessel_role_claims IN ACCESS SHARE MODE'));result['lock_pid']=lock.execute(text('select pg_backend_pid()')).scalar();result['held_lock_mode']='ACCESS SHARE; blocks native ALTER, permits inventory SELECT'
     try:failed=boot('held-required-DDL')
     finally:tx.rollback()
    with clone.connect() as c:result['failed_boot_left_unstamped']=not c.execute(text("SELECT to_regclass('alembic_version')")).scalar()
