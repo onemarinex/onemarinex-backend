@@ -11,6 +11,8 @@ if not any(getattr(route,'path','')=='/api/v1/privacy/data-controls' for route i
     app.include_router(routes_privacy.router,prefix='/api/v1')
     app.include_router(routes_privacy.admin_router,prefix='/api/v1/superadmin')
 assert engine.url.host=='127.0.0.1' and engine.url.port==55957 and engine.url.database=='company_ops_fixture'
+from batchd_artifact_fault_fixture import install as install_artifact_faults
+install_artifact_faults(app)
 @app.post('/__fixture/batchd/company-members')
 def company_members():
     with SessionLocal() as db:
