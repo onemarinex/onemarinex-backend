@@ -6,7 +6,8 @@ from sqlalchemy import create_engine,text
 from app.db.session import engine
 assert engine.url.host=='127.0.0.1' and engine.url.port==55957 and engine.url.database=='company_ops_fixture'
 
-def execute():
+def execute(mode='full'):
+ assert mode in ('full','registry-tail')
  if os.name!='posix' or {name for _,name in socket.if_nameindex()}!={'lo'}:raise HTTPException(400,'Isolated Linux loopback-only runner required')
  name='qa_d_guard_'+uuid.uuid4().hex[:12];assert re.fullmatch(r'qa_d_guard_[0-9a-f]{12}',name)
  root=Path(__file__).resolve().parents[1];pg=Path('/usr/lib/postgresql/16/bin');assert (pg/'pg_dump').is_file();created=False;clone=None;result={'execution_kind':'full native ASGI lifecycle in disposable cloned PG','clone_name':name,'source_database_mutated':False,'commands':[],'boots':[]}
@@ -27,6 +28,7 @@ def execute():
    admin('CREATE DATABASE "'+name+'" TEMPLATE template0');created=True;command([pg/'pg_restore','--no-password','--clean','--if-exists','--host','127.0.0.1','--port','55957','--username',engine.url.username,'--no-owner','--no-acl','--dbname',name,dump]);clone=create_engine(engine.url.set(database=name),pool_pre_ping=True)
    def boot(mode):
     r=subprocess.run([sys.executable,str(root/'tests/batchd_native_boot_probe.py'),mode],cwd=folder,env=child_env,capture_output=True,timeout=90);stdout=r.stdout.decode(errors='replace');marker=next((line.split('QA_NATIVE_BOOT_RESULT:',1)[1] for line in stdout.splitlines() if line.startswith('QA_NATIVE_BOOT_RESULT:')),None);item=json.loads(marker) if marker else {'missing_result':True,'returncode':r.returncode};item['log_sha256']=hashlib.sha256(r.stdout+r.stderr).hexdigest();item['lock_timeout_logged']='lock timeout' in (stdout+r.stderr.decode(errors='replace')).lower();result['boots'].append(item);return item
+   if mode=='registry-tail':boot('registry-tail');return result
    baseline=boot('baseline')
    if not baseline.get('booted'):result['prerequisite']='Full native baseline unavailable; inspect exception_type/summary, no destructive clone fault executed';return result
    with clone.begin() as c:c.execute(text('ALTER TABLE vessel_role_claims DROP CONSTRAINT uq_vessel_role_claims_accepted_no_overlap'));c.execute(text('DROP TABLE IF EXISTS alembic_version'))
@@ -51,8 +53,7 @@ def execute():
   else:result['owned_clone_dropped']=False
 
 def install(app):
- @app.post('/__fixture/batchd/disposable-pg-readiness')
- def run():
+ def run(mode='full'):
   # Keep subprocess timeout bookkeeping on a real-clock coordinator. Native
   # app children still receive the exact controlled application clock above.
   env={k:os.environ[k] for k in ['PATH','HOME'] if k in os.environ}
@@ -61,10 +62,14 @@ def install(app):
    if key in os.environ:env['QA_NATIVE_'+key]=os.environ[key]
   # Each coordinator operation has its own real-clock deadline; the owning CI
   # job and Playwright request also bound this supervisor's total lifetime.
-  process=subprocess.run([sys.executable,str(Path(__file__).resolve())],env=env,capture_output=True)
+  process=subprocess.run([sys.executable,str(Path(__file__).resolve()),mode],env=env,capture_output=True)
   marker=next((x.split('QA_PG_COORDINATOR_RESULT:',1)[1] for x in process.stdout.decode(errors='replace').splitlines() if x.startswith('QA_PG_COORDINATOR_RESULT:')),None)
   if marker:return json.loads(marker)
   return {'boots':[],'coordinator_error':True,'returncode':process.returncode,'log_sha256':hashlib.sha256(process.stdout+process.stderr).hexdigest()}
+ @app.post('/__fixture/batchd/disposable-pg-readiness')
+ def full():return run('full')
+ @app.post('/__fixture/batchd/disposable-pg-registry-tail')
+ def tail():return run('registry-tail')
 
 if __name__=='__main__':
- print('QA_PG_COORDINATOR_RESULT:'+json.dumps(execute(),default=str),flush=True)
+ print('QA_PG_COORDINATOR_RESULT:'+json.dumps(execute(sys.argv[1] if len(sys.argv)>1 else 'full'),default=str),flush=True)
