@@ -5,6 +5,11 @@ from app.db.models.user import User
 from app.db.models.shipping_company import ShippingCompany,CompanyUserMembership
 from app.services.auth import get_password_hash
 from fastapi import HTTPException
+from app.api.v1 import routes_privacy
+# Production mount parity from app/main.py1736-1737; native router bodies intact.
+if not any(getattr(route,'path','')=='/api/v1/privacy/data-controls' for route in app.routes):
+    app.include_router(routes_privacy.router,prefix='/api/v1')
+    app.include_router(routes_privacy.admin_router,prefix='/api/v1/superadmin')
 assert engine.url.host=='127.0.0.1' and engine.url.port==55957 and engine.url.database=='company_ops_fixture'
 @app.post('/__fixture/batchd/company-members')
 def company_members():
