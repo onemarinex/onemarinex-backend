@@ -13,6 +13,8 @@ if not any(getattr(route,'path','')=='/api/v1/privacy/data-controls' for route i
 assert engine.url.host=='127.0.0.1' and engine.url.port==55957 and engine.url.database=='company_ops_fixture'
 from batchd_artifact_fault_fixture import install as install_artifact_faults
 install_artifact_faults(app)
+from batchd_transition_fixture import install as install_transition_controls
+install_transition_controls(app)
 @app.post('/__fixture/batchd/company-members')
 def company_members():
     with SessionLocal() as db:
