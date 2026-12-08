@@ -303,6 +303,19 @@ def company_actors(body:CompanyActors):
         evidence=Path('/tmp/heyports-qa-private/company-authority.txt');evidence.parent.mkdir(parents=True,exist_ok=True);evidence.write_text('Synthetic QA representative authority; no real identity documents.\n')
         db.commit();return {'fixture_only':True,'u_user_id':u.id,'u_email':u.email,'evidence_reference':str(evidence),'evidence_sha256':hashlib.sha256(evidence.read_bytes()).hexdigest(),'email_fixture_mapping':'Source .invalid placeholder mapped to reserved example.com, in-memory sink only.'}
 
+class ReactivationFixture(BaseModel):
+    race:bool=False
+@app.post('/__fixture/batchd/reactivation')
+def reactivation_fixture(body:ReactivationFixture):
+    with SessionLocal() as db:
+        if db.get(ShippingCompany,801) is None or db.get(User,9003) is not None:raise HTTPException(400,'Fresh approved D clone required')
+        u=User(id=9003,email='qa.d.reactivate@example.com',name='QA Reactivation U',role='shipping_company',hashed_password=get_password_hash('fixture-only-secret'))
+        u2=User(id=9004,email='qa.d.reactivate2@example.com',name='QA Reactivation U2',role='shipping_company',hashed_password=get_password_hash('fixture-only-secret'))
+        db.add_all([u,u2]);db.flush()
+        db.add_all([CompanyUserMembership(company_id=801,user_id=u.id,role='VIEWER',enabled=False),CompanyUserMembership(company_id=802,user_id=u.id,role='ANALYST',enabled=not body.race),CompanyUserMembership(company_id=801,user_id=u2.id,role='VIEWER',enabled=False)])
+        db.execute(text("select setval(pg_get_serial_sequence('users','id'),9004,true)"));db.commit()
+        return {'fixture_only':True,'u_id':9003,'u2_id':9004,'u_email':u.email,'race':body.race}
+
 class CompanyBarrier(BaseModel):
     match:Literal['company_invitations','company_onboarding_drafts']
 @app.post('/__fixture/batchd/company-barrier')
