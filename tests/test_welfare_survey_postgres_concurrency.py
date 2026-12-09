@@ -16,8 +16,12 @@ def test_concurrent_survey_upsert_postgres():
     if not database_url:
         pytest.skip("Disposable PostgreSQL fixture not configured")
     url = make_url(database_url)
-    if (url.get_backend_name(), url.host, url.port, url.database) != ("postgresql", "127.0.0.1", 58684, "welfare_fixture"):
-        pytest.fail("Refusing to alter a database other than the isolated welfare fixture")
+    fixture = (url.get_backend_name(), url.host, url.port, url.database)
+    if fixture not in {
+        ("postgresql", "127.0.0.1", 58684, "welfare_fixture"),
+        ("postgresql", "127.0.0.1", 55957, "company_ops_fixture"),
+    }:
+        pytest.fail("Refusing to alter a database other than an isolated welfare fixture")
 
     from app.db.base import Base
     from app.db.models.user import User

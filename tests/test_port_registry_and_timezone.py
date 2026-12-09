@@ -116,14 +116,61 @@ class RegistryTests(unittest.TestCase):
         self.assertNotIn(port_id, {item["id"] for item in get_ports(self.db)})
         self.assertIsNotNone(self.db.get(Port, port_id))
 
-    def test_rename_must_keep_the_identity(self):
+    def test_display_rename_keeps_identity_and_clock(self):
         port_id = self._create()["id"]
-        code = self.db.get(Port, port_id).code
-        row = self._patch(port_id, name=f"Port of Harbour {self.suffix}")
-        self.assertEqual((row["name"], row["code"]), (f"Port of Harbour {self.suffix}", code))
-        with self.assertRaises(HTTPException) as error:
-            self._patch(port_id, name=f"Elsewhere {self.suffix}")
-        self.assertEqual(error.exception.status_code, 409)
+        port = self.db.get(Port, port_id)
+        code, key = port.code, port.canonical_key
+        row = self._patch(port_id, name=f"Harbour Revised {self.suffix}")
+        self.assertEqual((row["code"], port.canonical_key), (code, key))
+        self.assertEqual(row["timezone"], "Europe/London")
+        audit = self.db.query(CompanyAuditEvent).filter_by(target_id=port_id, action="port_updated").one()
+        self.assertNotEqual(audit.before_state["name"], audit.after_state["name"])
+        self.assertEqual(audit.after_state["code"], code)
+
+    def test_display_names_cannot_alias_another_port_identity(self):
+        port_id = self._create()["id"]
+        other_id = self._create(name=f"Other {self.suffix}")["id"]
+        with self.assertRaises(HTTPException) as renamed:
+            self._patch(port_id, name=f"Port of Other {self.suffix}")
+        self.assertEqual(renamed.exception.status_code, 409)
+        new_name = f"Renamed Harbour {self.suffix}"
+        self._patch(port_id, name=new_name)
+        with self.assertRaises(HTTPException) as duplicate:
+            self._create(name=f"Port of Renamed Harbour {self.suffix}")
+        self.assertEqual(duplicate.exception.status_code, 409)
+        self.assertNotEqual(port_id, other_id)
+
+    def test_ambiguous_legacy_display_alias_cannot_expose_private_rules(self):
+        from app.api.v1.routes_ports import get_port_rules, _agency_rules_for
+
+        port_id = self._create()["id"]
+        other_id = self._create(name=f"Other {self.suffix}")["id"]
+        port = self.db.get(Port, port_id)
+        self.db.get(Port, other_id).name = f"Port of {port.name}"
+        self.db.add(AgentProfile(user_id=self.agent.id, agency_name="Agency", location="Port",
+                                assigned_port=port.code, agency_rules=[{"title": "Private"}]))
+        self.db.flush()
+        self.db.refresh(self.agent)
+        self.assertEqual(_agency_rules_for(self.db, self.agent, port_name=port.code), [])
+        with self.assertRaises(HTTPException) as unavailable:
+            get_port_rules(port.code, db=self.db, viewer=self.agent)
+        self.assertEqual(unavailable.exception.status_code, 409)
+
+    def test_zone_updates_every_alias_and_audits_shared_config(self):
+        port_id = self._create()["id"]
+        port = self.db.get(Port, port_id)
+        self.db.add(PortRule(port_name=port.name, timezone="Europe/London", rules=[]))
+        self.db.flush()
+        aliases = self.db.query(PortRule).filter(PortRule.port_name.in_([port.code, port.name]))
+        self.assertEqual(aliases.count(), 2)
+        self._patch(port_id, timezone="UTC")
+        self.assertEqual({r.timezone for r in aliases}, {"UTC"})
+        update_port_rules(port.code, PortRulesIn(timezone="Asia/Kolkata", opening_time="06:00"), self.db, self.admin)
+        self.assertEqual({r.timezone for r in aliases}, {"Asia/Kolkata"})
+        audit = self.db.query(CompanyAuditEvent).filter_by(target_id=port_id, action="port_rules_updated").one()
+        self.assertEqual(audit.actor_user_id, self.admin.id)
+        self.assertEqual(audit.before_state["timezone"], "UTC")
+        self.assertEqual(audit.after_state["opening_time"], "06:00")
 
     def test_zone_correction_is_validated_and_never_cleared(self):
         port_id = self._create()["id"]

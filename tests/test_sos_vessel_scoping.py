@@ -104,6 +104,31 @@ class SosVesselScopingTests(unittest.TestCase):
         )
         return agent, sos
 
+    def test_selected_port_excludes_other_and_unresolved_alerts_and_denies_deep_link(self):
+        from app.db.models.port import Port
+        port = Port(name=_uniq("Harbour"), code=_uniq("port"))
+        other = Port(name=_uniq("Other"), code=_uniq("other"))
+        self.db.add_all([port, other])
+        self.db.flush()
+        self.sos_a.port_id = port.id
+        self.sos_b.port_id = other.id
+        self.db.flush()
+        admin = SimpleNamespace(id=self.agent_a.id, role="superadmin", agent_profile=None)
+        listed = list_sos_requests(db=self.db, current_user=admin, port_id=port.id)
+        self.assertEqual([item["id"] for item in listed], [self.sos_a.id])
+        with self.assertRaises(HTTPException) as wrong:
+            get_sos_timeline(self.sos_b.id, db=self.db, current_user=admin, port_id=port.id)
+        self.assertEqual(wrong.exception.status_code, 404)
+        self.assertEqual(get_sos_timeline(self.sos_a.id, db=self.db, current_user=admin, port_id=port.id).id, self.sos_a.id)
+        self.sos_a.port_id = None
+        self.db.flush()
+        self.assertEqual(list_sos_requests(db=self.db, current_user=admin, port_id=port.id), [])
+        with self.assertRaises(HTTPException) as unresolved:
+            get_sos_timeline(self.sos_a.id, db=self.db, current_user=admin, port_id=port.id)
+        self.assertEqual(unresolved.exception.status_code, 404)
+        all_ids = {row["id"] for row in list_sos_requests(db=self.db, current_user=admin)}
+        self.assertTrue({self.sos_a.id, self.sos_b.id}.issubset(all_ids))
+
     def test_unresolved_alert_is_superadmin_only(self):
         self.sos_a.agency_id = None
         self.sos_a.vessel_id = None

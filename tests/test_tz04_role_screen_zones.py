@@ -79,14 +79,14 @@ def test_aggregator_dashboard_rows_use_each_booking_port_zone(db):
     db.add(profile)
     db.flush()
     db.add_all([
-        _booking("Jebel Ali", provider_id=profile.id, status=BookingStatus.PROVIDER_ACCEPTED),
-        _booking("Port of Visakhapatnam", provider_id=profile.id, status=BookingStatus.PROVIDER_ACCEPTED),
+        _booking("Jebel Ali", provider_id=profile.id, status=BookingStatus.PROVIDER_ACCEPTED, quote_snapshot={"port_timezone": "Asia/Dubai"}),
+        _booking("Port of Visakhapatnam", provider_id=profile.id, status=BookingStatus.PROVIDER_ACCEPTED, quote_snapshot={"port_timezone": "Asia/Kolkata"}),
         _booking(None, provider_id=profile.id, status=BookingStatus.PROVIDER_ACCEPTED),
     ])
     db.flush()
     db.refresh(user)
     rows = get_aggregator_dashboard(db=db, current_user=user).accepted_requests
-    # An unknown port stays unknown rather than borrowing the viewer's clock.
+    # Stored clocks stay frozen; an unknown snapshot never borrows the viewer's clock.
     assert sorted(r.port_timezone or "" for r in rows) == ["", "Asia/Dubai", "Asia/Kolkata"]
 
 
@@ -97,7 +97,7 @@ def test_crew_booking_history_uses_each_booking_port_zone(db):
     crew = CrewProfile(user_id=user.id, full_name="A. Crew", rank="AB", nationality="IN")
     db.add(crew)
     db.flush()
-    db.add_all([_booking("Jebel Ali", crew_id=crew.id), _booking(None, crew_id=crew.id)])
+    db.add_all([_booking("Jebel Ali", crew_id=crew.id, quote_snapshot={"port_timezone": "Asia/Dubai"}), _booking(None, crew_id=crew.id)])
     db.flush()
     zones = sorted(b.port_timezone or "" for b in get_booking_history(db=db, current_user=SimpleNamespace(id=user.id, role="crew")))
     assert zones == ["", "Asia/Dubai"]
@@ -107,6 +107,7 @@ from test_magic_link_assignment_and_bearer import _payload_link, world  # noqa: 
 from app.services import magic_link_service as mls  # noqa: E402
 
 
-def test_magic_link_zone_arrives_before_and_after_otp(db, world):  # noqa: F811
-    for verified in (False, True):
-        assert "port_timezone" in mls.serialize_magic_link_bearer_payload(_payload_link(db, world, verified))
+def test_magic_link_zone_is_disclosed_only_after_otp(db, world):  # noqa: F811
+    # P0 bearer privacy applies to clock context as well as trip identity.
+    assert "port_timezone" not in mls.serialize_magic_link_bearer_payload(_payload_link(db, world, False))
+    assert "port_timezone" in mls.serialize_magic_link_bearer_payload(_payload_link(db, world, True))

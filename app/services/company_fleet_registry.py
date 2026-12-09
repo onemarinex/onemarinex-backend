@@ -312,7 +312,7 @@ def apply_edit(db, company, actor, entry_id, body, *, reviewed=False, ignored_ch
                 continue
             try:
                 start = fleet.boundary(getattr(body, field + "_start_date"))
-                end = fleet.boundary(getattr(body, field + "_end_date"))
+                end = fleet.boundary(getattr(body, field + "_end_date"), inclusive_end=True)
             except ValueError as exc:
                 raise HTTPException(422, f"{field.replace('_', ' ').title()}: {exc}") from None
             if start is None or (end is not None and end <= start):

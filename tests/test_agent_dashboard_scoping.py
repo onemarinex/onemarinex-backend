@@ -69,8 +69,15 @@ class AgentDashboardScopingTests(unittest.TestCase):
         crew_user = User(email=_uniq("crew") + "@example.com", hashed_password="x", role="crew")
         self.db.add_all([agent, crew_user])
         self.db.flush()
+        from app.db.models.port import Port
+        port = self.db.query(Port).filter_by(code="port_mumbai").first()
+        if port is None:
+            port = Port(name="Mumbai", code="port_mumbai", is_active=True)
+            self.db.add(port)
+            self.db.flush()
         agent_profile = AgentProfile(
-            user_id=agent.id, agency_name=_uniq("Agency"), location="Test Port"
+            user_id=agent.id, agency_name=_uniq("Agency"), location="Test Port",
+            assigned_port=port.code,
         )
         self.db.add(agent_profile)
         self.db.flush()
@@ -89,6 +96,10 @@ class AgentDashboardScopingTests(unittest.TestCase):
         self.db.add_all([crew, vessel])
         self.db.flush()
 
+        from app.db.models.vessel_call import VesselCall
+        self.db.add(VesselCall(vessel_id=vessel.id, vessel_name=vessel.name,
+            agency_id=agent_profile.id, port_id=port.id, port_name=port.code,
+            status="ARRIVED", started_at=datetime.utcnow()-timedelta(days=1)))
         self.db.add(VesselCrew(vessel_id=vessel.id, name="Test Crew", rank="AB", hp_id=hpid))
 
         # A legacy app-verification stamp (out_time set, no in_time) on every

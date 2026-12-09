@@ -66,6 +66,8 @@ class CallAgencyCorrectionTests(_Rolled):
         args = dict(call_id=self.call.id, to_agency_id=self.other_profile.id, to_port_id=self.port_b.id,
                     reason=REASON, actor=self.admin)
         args.update(overrides)
+        args.setdefault("expected_revision", self.db.query(CallAgencyCorrection).filter_by(vessel_call_id=args["call_id"]).count())
+        args.setdefault("evidence_reference", "PORT-REGISTER")
         return correct_call_agency(self.db, **args)
 
     def visible_bookings(self, agency_id):
@@ -147,7 +149,7 @@ class CallAgencyCorrectionTests(_Rolled):
         api = FastAPI()
         api.include_router(routes_superadmin.router, prefix="/sa")
         api.dependency_overrides[get_db] = lambda: self.db
-        body = {"agency_id": self.other_profile.id, "port_id": self.port_b.id, "reason": REASON}
+        body = {"agency_id": self.other_profile.id, "port_id": self.port_b.id, "reason": REASON, "expected_revision": 0, "evidence_reference": "PORT-REGISTER"}
         with TestClient(api) as client:
             api.dependency_overrides[get_current_user] = lambda: self.agent
             denied = client.post(f"/sa/vessel-calls/{self.call.id}/agency-correction", json=body)

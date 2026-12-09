@@ -25,6 +25,8 @@ from app.api.v1.routes_agents import (
     reject_shore_pass,
 )
 from app.db.models.agent_profile import AgentProfile
+from app.db.models.port import Port
+from app.db.models.port_rule import PortRule
 from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.vessel_call import VesselCall
 from app.db.models.crew_profile import CrewProfile
@@ -60,6 +62,13 @@ class ShorePassScopingTests(unittest.TestCase):
         self.db.add_all([agent_user, crew_user])
         self.db.flush()
 
+        port = self.db.query(Port).filter_by(name="Shared Harbour").first()
+        if port is None:
+            port = Port(name="Shared Harbour", is_active=True)
+            self.db.add(port)
+            self.db.flush()
+            self.db.add(PortRule(port_name=port.name, timezone="Asia/Kolkata"))
+        self.PORT = port.code
         hpid = _uniq("HP")
         crew = CrewProfile(user_id=crew_user.id, full_name="Crew", rank="able_seaman",
                            nationality="IN", hpid=hpid, current_port=self.PORT)
@@ -72,7 +81,8 @@ class ShorePassScopingTests(unittest.TestCase):
         manifest = VesselCrew(vessel_id=vessel.id, name="Crew", rank="able_seaman", hp_id=hpid,
             shore_pass_eligible=True, shore_pass_valid_upto=datetime.now(timezone.utc)+timedelta(days=1))
         call = VesselCall(vessel_id=vessel.id, agency_id=agency.id, vessel_name=vessel.name,
-            agency_name=agency.agency_name, started_at=datetime.now(timezone.utc)-timedelta(hours=1))
+            agency_name=agency.agency_name, port_id=port.id, port_name=port.code,
+            port_timezone="Asia/Kolkata", status="ARRIVED", started_at=datetime.now(timezone.utc)-timedelta(hours=1))
         self.db.add_all([manifest, call]); self.db.flush()
         assignment = CrewAssignment(vessel_call_id=call.id, crew_profile_id=crew.id,
             vessel_crew_id=manifest.id, crew_name="Crew", shore_pass_eligible=True,

@@ -56,6 +56,8 @@ class _Base(unittest.TestCase):
                     hashed_password="x", role="agent")
         self.db.add(user)
         self.db.flush()
+        from tests.context_fixtures import registered_port
+        self.port = registered_port(self.db, name="Test")
         self.profile = AgentProfile(
             user_id=user.id, agency_name="Test Agency", location="Port",
             assigned_port="port_test",
@@ -76,7 +78,7 @@ class _Base(unittest.TestCase):
         self.call = VesselCall(
             vessel_id=self.vessel.id, agency_id=self.profile.id,
             vessel_name=self.vessel.name, imo_number=self.vessel.imo_number,
-            port_name="port_test", status="ACTIVE",
+            port_name=self.port.code, port_id=self.port.id, port_timezone="Asia/Kolkata", status="ACTIVE",
         )
         self.db.add(self.call)
         self.db.flush()
@@ -289,7 +291,8 @@ class CrewAshoreTests(_Base):
         booking = self._trip(member, status=BookingStatus.ON_TRIP, seats=4)
         self._reach(booking, "pickup", "drop")
 
-        self.assertEqual(self._count([member]), 4)
+        self.assertEqual(self._count([member]), 1)
+        self.assertEqual(self._breakdown([member]).seats, 3)
 
     def test_a_driver_merely_assigned_does_not(self):
         """Waiting for a cab is not being ashore."""
@@ -351,19 +354,14 @@ class CrewAshoreTests(_Base):
 
         self.assertEqual(count, 2)
 
-    def test_a_cab_puts_every_seat_ashore_not_just_the_booker(self):
-        """The tile has to agree with the report, which counts seats.
-
-        Most of a ship's company has no account and a group booking names only
-        the person who made it, so counting identities alone showed one crew
-        ashore beside a report reading eight for the same vessel and day. An
-        agent had no way to tell which of the two was lying.
-        """
+    def test_anonymous_cab_seats_do_not_inflate_named_crew_ashore(self):
+        """Anonymous capacity stays separate from confirmed named movement."""
         member = self.crew()
         booking = self._trip(member, status=BookingStatus.ON_TRIP, seats=4)
         self._reach(booking, "pickup")
 
-        self.assertEqual(self._count([member]), 4)
+        self.assertEqual(self._count([member]), 1)
+        self.assertEqual(self._breakdown([member]).seats, 3)
 
     def test_named_riders_are_not_counted_twice_as_seats(self):
         """Four seats, all four named: four people, not eight."""

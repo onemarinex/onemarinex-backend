@@ -57,6 +57,18 @@ class AddCrewIdentityTests(unittest.TestCase):
         )
         self.db.add(self.vessel)
         self.db.flush()
+        from app.db.models.port import Port
+        from app.db.models.port_rule import PortRule
+        from app.db.models.vessel_call import VesselCall
+        port = Port(name="Visakhapatnam", code="port_visakhapatnam", is_active=True)
+        self.db.add(port)
+        self.db.flush()
+        self.db.add(PortRule(port_name=port.code, timezone="Asia/Kolkata"))
+        self.call = VesselCall(vessel_id=self.vessel.id, agency_id=self.agent.agent_profile.id,
+            port_id=port.id, port_name=port.code, vessel_name=self.vessel.name,
+            status="ACTIVE", started_at=datetime.now(timezone.utc)-timedelta(hours=1))
+        self.db.add(self.call)
+        self.db.flush()
         self.db.refresh(self.agent)
 
     def tearDown(self):
@@ -115,11 +127,13 @@ class AddCrewIdentityTests(unittest.TestCase):
         result = self.add(self.body(passport_number="AB1234"))
 
         self.assertEqual(result.status, "Mapped")
-        self.assertEqual(result.hp_id, profile.hpid)
+        self.assertEqual(self.db.get(VesselCrew, result.id).hp_id, profile.hpid)
         assignment = self.db.query(CrewAssignment).filter(
             CrewAssignment.vessel_crew_id == result.id
         ).one()
         self.assertEqual(assignment.crew_profile_id, profile.id)
+        self.assertEqual(result.reference, assignment.public_ref)
+        self.assertNotIn("hp_id", result.model_dump())
 
     def test_identical_retry_returns_existing_membership_and_shore_pass(self):
         passport = _uniq("R").replace("-", "")
@@ -216,7 +230,7 @@ class AddCrewIdentityTests(unittest.TestCase):
         crew = self.add(self.body(passport_number=passport, nationality="Indian"))
 
         self.assertEqual(crew.status, "Pending")
-        self.assertNotEqual(crew.hp_id, other.hpid)
+        self.assertNotEqual(self.db.get(VesselCrew, crew.id).hp_id, other.hpid)
         assignment = self.db.query(CrewAssignment).filter(
             CrewAssignment.vessel_crew_id == crew.id
         ).one()
@@ -235,7 +249,7 @@ class AddCrewIdentityTests(unittest.TestCase):
         crew = self.add(self.body(passport_number=passport, name="MARIMUTHU S"))
 
         self.assertEqual(crew.status, "Mapped")
-        self.assertEqual(crew.hp_id, profile.hpid)
+        self.assertEqual(self.db.get(VesselCrew, crew.id).hp_id, profile.hpid)
 
     def test_re_adding_with_a_corrected_name_is_the_same_person(self):
         passport = _uniq("NAME").replace("-", "")
@@ -401,6 +415,27 @@ class AddCrewIdentityTests(unittest.TestCase):
                 passport_number="P12345",
                 nationality=None,
             )
+
+    def test_manual_placeholder_passports_are_rejected_without_rows(self):
+        for placeholder in ("NOT_PROVIDED", "UNKNOWN", "A", "000000"):
+            with self.assertRaises(HTTPException) as denied:
+                self.add(self.body(passport_number=placeholder))
+            self.assertEqual(denied.exception.status_code, 422)
+        self.assertEqual(self.db.query(VesselCrew).filter_by(vessel_id=self.vessel.id).count(), 0)
+        self.assertEqual(self.db.query(CrewAssignment).filter_by(vessel_call_id=self.call.id).count(), 0)
+
+    def test_same_passport_different_nationalities_keep_separate_assignments(self):
+        from app.services.crew_movement import sign_on
+        passport = "P" + uuid.uuid4().hex[:10].upper()
+        india = self.add(self.body(passport_number=passport, nationality="IN"))
+        philippines = self.add(self.body(passport_number=passport, nationality="PH"))
+        self.assertNotEqual(india.id, philippines.id)
+        self.assertNotEqual(india.reference, philippines.reference)
+        for nationality, reference in (("IN", india.reference), ("PH", philippines.reference)):
+            assignment = sign_on(self.db, vessel=self.vessel, crew_name="Ravi Kumar",
+                passport_number=passport, nationality=nationality, actor=self.agent)
+            self.assertEqual(assignment.public_ref, reference)
+        self.assertEqual(self.db.query(CrewAssignment).filter_by(vessel_call_id=self.call.id).count(), 2)
 
 
 if __name__ == "__main__":

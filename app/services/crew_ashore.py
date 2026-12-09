@@ -41,7 +41,8 @@ from app.db.models.driver_magic_link import DriverMagicLink, DriverMagicLinkReac
 _DEPARTURE_STOP_TYPES = {"pickup"}
 _RETURN_STOP_TYPES = {"trip_end"}
 
-_ENDED_TRIP_STATUSES = {BookingStatus.COMPLETED, BookingStatus.CANCELLED}
+_ENDED_TRIP_STATUSES = {BookingStatus.COMPLETED, BookingStatus.CANCELLED,
+                        BookingStatus.PROVIDER_REJECTED, BookingStatus.SERVICE_UNAVAILABLE}
 
 # Booking states this module distinguishes.
 ASHORE = "ASHORE"
@@ -61,7 +62,7 @@ class AshoreBreakdown:
 
     @property
     def count(self) -> int:
-        return len(self.named) + self.seats
+        return len(self.named)
 
     @property
     def has_full_coverage(self) -> bool:

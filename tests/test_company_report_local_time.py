@@ -100,7 +100,7 @@ def fixture_http(monkeypatch):
         api.client.app.dependency_overrides[get_db] = lambda: api.db
         api.client.app.include_router(routes_company_administration.router, prefix="/api/v1/shipping-company")
         api.call.port_name = api.port.name
-        api.db.add(PortRule(port_name=api.port.name, timezone="Asia/Kolkata"))
+        assert api.db.query(PortRule).filter_by(port_name=api.port.name).one().timezone == "Asia/Kolkata"
         api.db.commit()
         yield api
     finally:
@@ -153,7 +153,7 @@ def test_multiport_calendar_filters_before_union_aggregation(fixture_http):
     assert instant_result["operations"]["crew_participation"] == 6
 
 
-def test_dst_calendar_report_includes_twenty_fifth_hour_and_rejects_changed_zone(fixture_http):
+def test_dst_calendar_report_includes_twenty_fifth_hour_and_retains_frozen_zone(fixture_http):
     from app.db.models.port_rule import PortRule
     api = fixture_http
     rule = api.db.query(PortRule).one(); rule.timezone = "America/New_York"; api.db.commit()
@@ -166,7 +166,10 @@ def test_dst_calendar_report_includes_twenty_fifth_hour_and_rejects_changed_zone
     assert window["start"] == "2026-11-01T04:00:00+00:00" and window["end"] == "2026-11-02T05:00:00+00:00"
     api.request("GET", f"/api/v1/shipping-company/report-centre/{saved['id']}", api.admin)
     rule.timezone = "Asia/Dubai"; api.db.commit()
-    api.request("GET", f"/api/v1/shipping-company/report-centre/{saved['id']}", api.admin, status=403)
+    reopened = api.request("GET", f"/api/v1/shipping-company/report-centre/{saved['id']}", api.admin).json()
+    assert reopened["payload_sha256"] == saved["payload_sha256"]
+    assert reopened["payload"] == saved["payload"]
+    assert reopened["payload"]["port_periods"][0]["timezone"] == "America/New_York"
 
 
 def test_unknown_zone_and_unpaired_calendar_dates_fail_without_writes(fixture_http):

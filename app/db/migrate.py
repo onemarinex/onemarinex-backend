@@ -19,7 +19,7 @@ only as a series of deltas applied *from a baseline*, never as a replay from
 zero. This module establishes that baseline and then applies deltas:
 
 * No ``alembic_version`` row -> create the schema from the models, then stamp
-  head. No migration DDL runs, so there is nothing to fail.
+  head after installing the retained report guard. No historical revisions run.
 * Already stamped -> ``upgrade head`` normally.
 
 Stamping skips whatever the historical revisions did that the models do not
@@ -40,6 +40,7 @@ from alembic.config import Config
 from sqlalchemy import inspect, text
 
 from app.db.base import Base  # noqa: F401 — registers every model on Base
+from app.db.report_artifact_schema import ensure_report_artifact_schema
 from app.db.session import engine
 
 log = logging.getLogger("app.migrate")
@@ -53,6 +54,8 @@ def _alembic_config() -> Config:
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     config = Config(os.path.join(root, "alembic.ini"))
     config.set_main_option("script_location", os.path.join(root, "alembic"))
+    # In-process migrations must preserve app handlers, redaction filters and loggers.
+    config.attributes["configure_logger"] = False
     return config
 
 
@@ -94,8 +97,8 @@ def baseline_if_unstamped() -> bool:
 
     Deliberately never upgrades: this also runs at web startup, where a long
     migration would stall boot and fail health checks. Applying deltas is the
-    pre-deploy job's job. Stamping is a single INSERT, so it is safe to run on
-    every boot.
+    pre-deploy job's job. On first boot, the report trigger must be present
+    before stamping because create_all cannot express it.
     """
     with _deploy_lock():
         if current_revision() is not None:
@@ -105,8 +108,10 @@ def baseline_if_unstamped() -> bool:
         # Safe on an existing database: create_all only issues CREATE TABLE for
         # tables that are absent, and never alters one that is present.
         Base.metadata.create_all(bind=engine)
+        with engine.begin() as connection:
+            ensure_report_artifact_schema(connection)
         command.stamp(_alembic_config(), "heads")  # "head" refuses while unmerged heads exist
-        log.info("database baselined at head; no migration DDL was run")
+        log.info("database baselined at head without replaying historical revisions")
         return True
 
 

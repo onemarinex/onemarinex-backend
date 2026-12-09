@@ -23,7 +23,7 @@ def option(name, code, price):
                            price_per_extra_minute=None, price_per_extra_hour=None)
 
 
-def resolve(ride_type, vehicle_name, trip_type="coordinated_transfer", coords=(0, 0, 0, 0), hint=0):
+def resolve(ride_type, vehicle_name, trip_type="coordinated_transfer", coords=(0, 0, 0, 0), hint=0, package_duration_minutes=None):
     calls = []
 
     def build(db, **kw):
@@ -39,7 +39,7 @@ def resolve(ride_type, vehicle_name, trip_type="coordinated_transfer", coords=(0
         price, distance = _resolve_server_side_fare(
             db, pickup_lat=coords[0], pickup_lng=coords[1], drop_lat=coords[2], drop_lng=coords[3],
             port_value="port_x", booking_ride_type=ride_type, vehicle_type="ac", vehicle_name=vehicle_name,
-            trip_type=trip_type, distance_km_hint=hint)
+            trip_type=trip_type, distance_km_hint=hint, package_duration_minutes=package_duration_minutes)
     return price, distance, calls
 
 
@@ -56,7 +56,7 @@ def test_suv_label_is_not_priced_as_a_sedan():
 
 
 def test_package_is_priced_for_the_hours_booked():
-    _, _, calls = resolve("guaranteed_coordinated_ride", "Sedan 3h Package (Aggregator)", trip_type="package_trip")
+    _, _, calls = resolve("guaranteed_coordinated_ride", "Sedan 3h Package (Aggregator)", trip_type="package_trip", package_duration_minutes=180)
     assert calls[0]["duration_minutes"] == 180 and calls[0]["estimate_minutes"] == 180
 
 

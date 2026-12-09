@@ -20,9 +20,8 @@ class Round3WelfareHTTP(welfare_fixture.WelfareHTTP):
         super().setUp()
 
     def publish(self, september=False):
-        if not self.db.query(PortRule).filter_by(port_name=self.port.name).first():
-            self.db.add(PortRule(port_name=self.port.name, timezone='Asia/Kolkata'))
-            self.db.flush()
+        self.db.query(PortRule).filter_by(port_name=self.port.name).one().timezone = 'Asia/Kolkata'
+        self.db.flush()
         activate(self.db, datetime(2026, 8 if september else 9, 15, tzinfo=timezone.utc))
         self.db.commit()
         freeze_next_month(self.db, datetime(2026, 10, 2, tzinfo=timezone.utc) if september else datetime(2026, 11, 1, tzinfo=timezone.utc))
@@ -109,7 +108,7 @@ class Round3WelfareHTTP(welfare_fixture.WelfareHTTP):
         self.assertEqual(port['operations']['calls_with_shore_leave'],1)
         self.assertEqual(sum(r['calls_with_shore_leave'] for r in months),2)
     def test_reviews_are_company_scoped_screened_grouped_and_paginated(self):
-        self.db.add(PortRule(port_name=self.port.name, timezone='Asia/Kolkata'))
+        self.db.query(PortRule).filter_by(port_name=self.port.name).one().timezone = 'Asia/Kolkata'
         self.db.flush()
         for index in range(5):
             user,assignment=(self.crew,self.crew_assignment) if index==0 else self.person(index)

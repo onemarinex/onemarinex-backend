@@ -63,6 +63,21 @@ def _status(db, body):
     return exc.value.status_code
 
 
+def test_registration_challenge_is_expired_at_exact_boundary(db):
+    from app.api.v1.registration import VerifyOtpIn, verify_registration_otp
+    now = datetime(2026, 12, 9, 12)
+    db.add(EmailVerification(email=EMAIL, code_hash=CODE, expires_at=now))
+    db.commit()
+    with patch('app.api.v1.registration.datetime') as clock:
+        clock.utcnow.return_value = now
+        with pytest.raises(HTTPException) as error:
+            verify_registration_otp(VerifyOtpIn(email=EMAIL, code=CODE), db=db)
+        assert error.value.status_code == 400
+        assert _status(db, _body()) == 400
+    assert db.query(User).filter_by(email=EMAIL).count() == 0
+    assert db.query(EmailVerification).one().verified is False
+
+
 @pytest.mark.parametrize("bad, expected", [
     ({"mobile_number": "+910000000099"}, 409),  # mobile already used by Q
     ({"nationality": "XX"}, 422),

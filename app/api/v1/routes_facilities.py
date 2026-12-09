@@ -100,6 +100,27 @@ def _vendor_to_facility(v: Vendors, port_timezone: Optional[str] = None) -> Faci
     )
 
 
+@router.get("/", response_model=List[FacilityOut])
+def get_facilities(
+    port_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user),
+):
+    port_id = _scope_port(db, current_user, port_id)
+    query = db.query(Vendors).filter(
+        Vendors.status == "Active",
+        vendor_category_text().in_(["massage", "wellness", "shopping", "utility"]),
+    )
+    if port_id is not None:
+        query = query.filter(Vendors.port_id == port_id)
+    vendors = page_all(
+        apply_vendor_commission_ranking(query),
+        collection="routes_facilities.get_facilities.0",
+        label="Facilities",
+    )
+    return _facilities(db, vendors)
+
+
 @router.get("/massage-wellness", response_model=List[FacilityOut])
 def get_massage_wellness(
     port_id: Optional[int] = None,

@@ -63,7 +63,9 @@ def _agent_and_vessel(db, *, etd=None):
     user = User(email=f"{_uniq('agent')}@example.com", hashed_password="x", role="agent")
     db.add(user)
     db.flush()
-    agency = AgentProfile(user_id=user.id, agency_name=_uniq("Agency"), location="Port")
+    from tests.context_fixtures import registered_port
+    port = registered_port(db, name="Mumbai")
+    agency = AgentProfile(user_id=user.id, agency_name=_uniq("Agency"), location="Port", assigned_port=port.code)
     vessel = Vessel(
         agent_id=user.id,
         name=_uniq("MV"),
@@ -80,6 +82,7 @@ def _agent_and_vessel(db, *, etd=None):
         # resolver to manufacture an already departed call.
         call = VesselCall(vessel_id=vessel.id, agency_id=agency.id,
             vessel_name=vessel.name, agency_name=agency.agency_name,
+            port_id=port.id, port_name=port.code, port_timezone="Asia/Kolkata",
             started_at=etd-timedelta(days=1), etd=etd, status="ACTIVE")
         db.add(call)
         db.flush()

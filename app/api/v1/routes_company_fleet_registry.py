@@ -327,7 +327,7 @@ def _proposed_context(db, change, claim, item):
     if body.action == "UPDATE":
         for field, role in fleet.ROLE_FIELDS.items():
             if getattr(body, field):
-                proposed.append((role, fleet.boundary(getattr(body, field + "_start_date")), fleet.boundary(getattr(body, field + "_end_date"))))
+                proposed.append((role, fleet.boundary(getattr(body, field + "_start_date")), fleet.boundary(getattr(body, field + "_end_date"), inclusive_end=True)))
     elif body.action == "CORRECT":
         key = fleet.imo(body.imo_number or key)
         for role, group in registry.selected_periods(rows).items():

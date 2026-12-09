@@ -57,6 +57,7 @@ class Settings:
         os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "20160")  # 14 days
     )
     REFRESH_TOKEN_EXPIRE_MINUTES = int(os.getenv("REFRESH_TOKEN_EXPIRE_MINUTES", "43200"))  # 30 days
+    RESET_CODE_MAX_ATTEMPTS = max(1, int(os.getenv("RESET_CODE_MAX_ATTEMPTS", "5")))
     APP_NAME = "OneMarinex API"
     # Privacy floors cannot be configured below five distinct people.
     WELFARE_MIN_RESPONDENTS = max(5, int(os.getenv("WELFARE_MIN_RESPONDENTS", "5")))

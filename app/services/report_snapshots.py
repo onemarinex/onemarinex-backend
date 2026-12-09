@@ -59,4 +59,10 @@ def serialize_report_snapshot(snapshot: ReportSnapshot) -> dict:
         "generated_at": snapshot.created_at,
         "payload_sha256": snapshot.payload_sha256,
         "payload": snapshot.payload,
+        "pdf_sha256": snapshot.pdf_sha256,
+        "pdf_available": snapshot.pdf_bytes is not None,
+        "pdf_render_options": snapshot.pdf_render_options,
+        "pdf_retained_at": snapshot.pdf_retained_at,
+        "pdf_artifact_kind": "publisher-rendered" if snapshot.pdf_bytes is not None else None,
+        "pdf_path": f"/api/v1/incidents/agent/report-snapshots/{snapshot.id}/pdf" if snapshot.pdf_bytes is not None else None,
     }

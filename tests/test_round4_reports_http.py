@@ -40,8 +40,7 @@ class Round4ReportsHTTP(unittest.TestCase):
         self.addCleanup(clock.stop)
         welfare_fixture.WelfareHTTP.setUp(self)
         self.client.app.include_router(reports.router, prefix=BASE)
-        self.db.add(PortRule(port_name=self.port.name, timezone="Asia/Kolkata"))
-        self.db.flush()
+        self.assertEqual(self.db.query(PortRule).filter_by(port_name=self.port.name).one().timezone, "Asia/Kolkata")
         activate(self.db, datetime(2026, 9, 15, tzinfo=timezone.utc))
         self.db.commit()
 

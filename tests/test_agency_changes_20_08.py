@@ -65,6 +65,12 @@ class _Base(unittest.TestCase):
                                hashed_password="x", role="agent")
         self.db.add(self.agent_user)
         self.db.flush()
+        from app.db.models.port import Port
+        from app.db.models.port_rule import PortRule
+        self.port = Port(name="Test", code="port_test", is_active=True)
+        self.db.add(self.port)
+        self.db.flush()
+        self.db.add(PortRule(port_name=self.port.code, timezone="Asia/Kolkata"))
         self.agency_name = _uniq("K.Ramabrahmam & Sons Pvt.Ltd")
         self.profile = AgentProfile(
             user_id=self.agent_user.id, agency_name=self.agency_name,
@@ -209,7 +215,7 @@ class ReturningVesselTests(_Base):
         c = VesselCall(
             vessel_id=vessel.id, agency_id=self.profile.id,
             vessel_name=vessel.name, imo_number=vessel.imo_number,
-            port_name="port_test", status="DEPARTED" if ended else "ACTIVE",
+            port_id=self.port.id, port_name="port_test", port_timezone="Asia/Kolkata", status="DEPARTED" if ended else "ACTIVE",
             eta=vessel.eta, etd=vessel.etd,
             started_at=vessel.eta, ended_at=vessel.etd if ended else None)
         self.db.add(c)

@@ -41,9 +41,13 @@ class TripDetailsOut(BaseModel):
     drop_lng: float
     vehicle_name: str
     estimated_price: float
+    final_fare: Optional[float] = None
     # Present so the agent's Trips table can carry the same columns as the
     # superadmin bookings page.
     port: Optional[str] = None
+    # The zone frozen when the trip was booked (quote, else its call). None when
+    # nothing was frozen: a later registry edit must not re-zone history.
+    port_timezone: Optional[str] = None
     ride_type: Optional[str] = None
     driver_name: Optional[str] = None
     driver_phone: Optional[str] = None
@@ -140,9 +144,10 @@ def get_trip_monitoring(
             f"""
         SELECT cb.id, cb.booking_id, cb.pickup_address, cb.drop_address,
                cb.pickup_lat, cb.pickup_lng, cb.drop_lat, cb.drop_lng,
-               cb.vehicle_name, cb.estimated_price, cb.driver_name,
+               cb.vehicle_name, cb.estimated_price, cb.final_fare, cb.driver_name,
                cb.driver_phone, cb.driver_plate, cb.aggregator_name,
                cb.status, cb.created_at, cb.scheduled_time, cb.port, cb.ride_type,
+               cb.quote_snapshot, bvc.port_timezone AS call_port_timezone,
                COALESCE(cp.full_name, ca.crew_name, 'Historical crew') AS full_name,
                COALESCE(cp.rank, ca.rank, 'Unknown') AS rank,
                COALESCE(cp.hpid, ca.hpid, '') AS hpid,
@@ -150,6 +155,7 @@ def get_trip_monitoring(
         FROM cab_bookings cb
         LEFT JOIN crew_profiles cp ON cb.crew_id = cp.id
         LEFT JOIN crew_assignments ca ON cb.crew_assignment_id = ca.id
+        LEFT JOIN vessel_calls bvc ON cb.vessel_call_id = bvc.id
         WHERE cb.agency_id = :agency_scope_id
         AND (cb.vessel_call_id IS NULL OR EXISTS (SELECT 1 FROM vessel_calls vc WHERE vc.id = cb.vessel_call_id
             AND vc.vessel_id = cb.vessel_id AND vc.agency_id = cb.agency_id))
@@ -162,6 +168,8 @@ def get_trip_monitoring(
         call_params,
     ).all()
     rows = note("trip_monitoring", rows, page_offset, page_limit, label="Trips")
+
+    from app.services.booking_service import frozen_port_timezone
 
     ongoing = []
     requested = []
@@ -185,7 +193,7 @@ def get_trip_monitoring(
     active_statuses = {"arrived", "on_trip", "in_progress"}
     completed_statuses = {"completed"}
     # Deliberately shown in no tab; the screen has no place for them.
-    ignored_statuses = {"cancelled", "provider_rejected"}
+    ignored_statuses = {"cancelled", "provider_rejected", "service_unavailable"}
 
     for row in rows:
         status_val = (row.status or "").lower()
@@ -209,6 +217,7 @@ def get_trip_monitoring(
             drop_lng=row.drop_lng,
             vehicle_name=row.vehicle_name,
             estimated_price=float(row.estimated_price) if row.estimated_price else 0,
+            final_fare=float(row.final_fare) if row.final_fare is not None else None,
             driver_name=row.driver_name,
             driver_phone=row.driver_phone,
             driver_plate=row.driver_plate,
@@ -217,6 +226,7 @@ def get_trip_monitoring(
             created_at=row.created_at,
             scheduled_time=row.scheduled_time,
             port=row.port,
+            port_timezone=frozen_port_timezone(row.quote_snapshot, row.call_port_timezone),
             ride_type=row.ride_type,
         )
 

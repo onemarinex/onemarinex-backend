@@ -61,6 +61,7 @@ if _root_logger.level == logging.NOTSET or _root_logger.level > logging.INFO:
 
 from app.core.config import settings
 from app.db.schema_verification import verify_critical_schema
+from app.db.report_artifact_schema import ensure_report_artifact_schema
 from app.db.session import ddl_transaction, engine
 from app.db.base import Base
 from app.services.shore_pass_reminders import run_shore_pass_reminders
@@ -241,6 +242,7 @@ def on_startup():
     ensure_company_domain_schema()
     ensure_welfare_immutability_triggers()
     with ddl_transaction() as connection:
+        ensure_report_artifact_schema(connection)
         ensure_fleet_schema(connection)
         if not fleet_guards_ready(connection):
             raise RuntimeError("Fleet role period constraints or identity trigger do not match the expected schema")
@@ -1631,7 +1633,7 @@ def ensure_alembic_baseline():
 
     Stamping records that the schema `create_all()` produced is equivalent to
     head, which is what lets future revisions apply as ordinary deltas. It runs
-    no migration DDL, so it cannot fail partway.
+    no historical migrations. The retained report guard is ensured before stamping.
 
     A pre-deploy job (`python -m app.db.migrate`) is the intended place for
     applying deltas. This is only the safety net that guarantees the baseline

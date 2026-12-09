@@ -3,6 +3,8 @@ attempt limit (F05-04), provider gate, driver email uniqueness, the provider-
 visible onboarding flag, and driver password-change sessions.
 In-memory SQLite through the real routes; email goes to a fake sink."""
 from jose import jwt
+import pytest
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.api.v1 import routes_drivers
@@ -82,9 +84,9 @@ def test_user_reset_code_guessing_is_locked_out_without_touching_the_password(en
         return client.post("/auth/reset-password", json={"email": "crew@example.com", "code": code, "new_password": "attacker-pass-1"})
 
     statuses = [attempt("000000").status_code for _ in range(5)]
-    assert statuses == [400, 400, 400, 400, 429]
-    assert attempt("424242").status_code == 429  # the right code no longer helps
-    assert client.post("/auth/login", json={"email": "crew@example.com", "password": "crew-original-1"}).status_code == 429
+    assert statuses == [400] * 5
+    assert attempt("424242").status_code == 400  # the right code no longer helps
+    assert client.post("/auth/login", json={"email": "crew@example.com", "password": "crew-original-1"}).status_code == 200
     with Session(engine) as db:
         from app.services.auth import verify_password
         user = db.query(User).filter_by(email="crew@example.com").one()
@@ -217,3 +219,28 @@ def test_signup_otp_resend_is_rate_limited_and_keeps_the_guess_budget(monkeypatc
     assert send().status_code == 200
     with Session(engine) as db:
         assert db.query(EmailVerification.attempts).scalar() == 0  # an expired code's count does not
+
+
+def test_signup_mail_failure_is_reported_without_resetting_attempts(monkeypatch):
+    from datetime import datetime, timedelta
+    from app.api.v1 import registration
+    from app.db.models.email_verification import EmailVerification
+    from sqlalchemy import create_engine
+
+    engine = create_engine('sqlite:///:memory:')
+    User.__table__.create(engine)
+    EmailVerification.__table__.create(engine)
+    monkeypatch.setattr(registration, 'send_email_verification_code', lambda **kwargs: False)
+    with Session(engine) as db:
+        now = datetime.utcnow()
+        db.add(EmailVerification(email='new@example.com', code_hash='old', attempts=3,
+                                 created_at=now - timedelta(minutes=2), expires_at=now + timedelta(minutes=5)))
+        db.commit()
+        with pytest.raises(HTTPException) as error:
+            registration.send_registration_otp(registration.SendOtpIn(email='new@example.com'), db=db)
+        assert error.value.status_code == 503
+        assert db.query(EmailVerification).one().attempts == 3
+        with pytest.raises(HTTPException) as retry:
+            registration.send_registration_otp(registration.SendOtpIn(email='new@example.com'), db=db)
+        assert retry.value.status_code == 429
+    engine.dispose()

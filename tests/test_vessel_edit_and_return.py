@@ -64,6 +64,11 @@ class _Base(unittest.TestCase):
             assigned_port="port_test",
         )
         self.db.add(self.profile)
+        from app.db.models.port import Port
+        from app.db.models.port_rule import PortRule
+        if self.db.query(Port).filter_by(code="port_test").first() is None:
+            self.db.add(Port(name="Test", code="port_test", is_active=True, crew_visible=True))
+            self.db.add(PortRule(port_name="port_test", timezone="Asia/Kolkata"))
         self.db.flush()
         self.agent_user = user
         self.agent = SimpleNamespace(id=user.id, role="agent",
@@ -445,8 +450,10 @@ class ReturningVesselTests(_Base):
 
         kept = self.assignments_on(old_call)
         self.assertEqual([a.crew_name for a in kept], ["ESCARPE DENNIS RAMAL"])
-        # The manifest row is gone, so the link is nulled rather than dangling.
-        self.assertIsNone(kept[0].vessel_crew_id)
+        self.assertEqual(kept[0].vessel_crew_id, row.id)
+        self.db.refresh(row)
+        self.assertIsNone(row.vessel_id)
+        self.assertEqual(row.name, "ESCARPE DENNIS RAMAL")
 
     def test_a_reassignment_still_carries_the_crew(self):
         """Same voyage, new agency — those people are still aboard.

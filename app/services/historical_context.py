@@ -248,7 +248,7 @@ def crew_profile_for_manifest(
 
 
 def _open_assignment_for_passport(
-    db: Session, *, vessel_call_id: int, passport_number
+    db: Session, *, vessel_call_id: int, passport_number, nationality=None
 ) -> Optional[CrewAssignment]:
     """An open assignment on this call for this passport, with no manifest row.
 
@@ -259,7 +259,7 @@ def _open_assignment_for_passport(
     passport = normalize_passport_number(passport_number)
     if not passport:
         return None
-    return (
+    candidates = (
         db.query(CrewAssignment)
         .filter(
             CrewAssignment.vessel_call_id == vessel_call_id,
@@ -268,8 +268,11 @@ def _open_assignment_for_passport(
             normalized_passport_expression(CrewAssignment.passport_number) == passport,
         )
         .order_by(CrewAssignment.id)
-        .first()
+        .all()
     )
+    proposed = normalize_nationality(nationality, strict=False)
+    matches = [row for row in candidates if normalize_nationality(row.nationality, strict=False) == proposed]
+    return matches[0] if len(matches) == 1 else None
 
 
 def adoptable_for_manifest(
@@ -315,6 +318,10 @@ def assignment_for_manifest(
     call = active_vessel_call(db, vessel, create=create)
     if call is None:
         return None
+    if create:
+        # Match sign_on's serialization boundary before inspecting or adopting
+        # the identity. A manifest insert alone does not lock the call.
+        db.query(VesselCall).filter(VesselCall.id == call.id).with_for_update().populate_existing().one()
     assignment = (
         db.query(CrewAssignment)
         .filter(
@@ -333,7 +340,7 @@ def assignment_for_manifest(
     # references for one call. Adopt it instead -- "resolve existing
     # assignment; no duplicate HPID" (§8).
     adopted = _open_assignment_for_passport(
-        db, vessel_call_id=call.id, passport_number=manifest.passport_number
+        db, vessel_call_id=call.id, passport_number=manifest.passport_number, nationality=manifest.nationality
     )
     if adopted is not None and not adoptable_for_manifest(adopted, manifest, profile):
         # A different person on the same passport. Not adopted; the (call,

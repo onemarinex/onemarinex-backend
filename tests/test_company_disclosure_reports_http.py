@@ -106,6 +106,24 @@ class DisclosureHTTP(unittest.TestCase):
             body,
         )
 
+    def test_recipient_options_use_verified_tenured_companies(self):
+        path = f"/api/v1/superadmin/safety-escalations/recipients?source_kind=INCIDENT&source_id={self.case.id}"
+        result = self.request("GET", path, self.sa).json()
+        self.assertEqual([row["id"] for row in result], [self.company.id])
+        self.request("GET", path, self.admin, status=403)
+
+    def test_monthly_call_request_can_enclose_a_shorter_port_call(self):
+        self.call.started_at = fixture.JAN + timedelta(days=9)
+        self.call.ended_at = fixture.JAN + timedelta(days=19)
+        self.db.commit()
+        result = self.request("POST", "/api/v1/shipping-company/disclosure-requests", self.admin, {
+            "source_kind": "CALL", "source_id": self.call.id, "fields": ["rides.reference"],
+            "reason": "Review monthly restricted records",
+            "event_start": fixture.JAN.isoformat(),
+            "event_end": (fixture.JAN + timedelta(days=31)).isoformat(),
+        }, 201).json()
+        self.assertEqual(result["status"], "REQUESTED")
+
     def test_only_superadmin_can_escalate_and_summary_has_no_raw_case(self):
         body = {
             "source_kind": "INCIDENT",
@@ -266,6 +284,14 @@ class DisclosureHTTP(unittest.TestCase):
         self.assertTrue(pdf.content.startswith(b"%PDF"))
         self.assertNotIn("PRIVATE DESCRIPTION", str(original))
         self.assertNotIn("sos", str(original).lower())
+
+    def test_saved_report_retains_frozen_zone_after_registry_correction(self):
+        from unittest.mock import patch
+        report_id = self.report()["id"]
+        before = reports.load(self.db, self.company.id, report_id).payload
+        with patch.object(reports, "strict_port_timezone", return_value="UTC"):
+            retained = reports.load(self.db, self.company.id, report_id)
+        self.assertEqual(retained.payload, before)
 
     def test_report_other_company_and_removed_member_are_denied(self):
         result = self.report()

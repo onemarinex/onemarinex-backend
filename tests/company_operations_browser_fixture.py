@@ -9,15 +9,9 @@ import os
 from fastapi.middleware.cors import CORSMiddleware
 from app.db.session import engine
 
-if (
-    os.environ.get("COMPANY_OPS_BROWSER_FIXTURE") != "1"
-    or engine.url.database != "company_ops_fixture"
-    or engine.url.host != "127.0.0.1"
-    or engine.url.port != 55957
-):
-    raise RuntimeError(
-        "Only the explicitly enabled disposable loopback fixture is allowed"
-    )
+from company_fixture_safety import require_owned_fixture
+
+require_owned_fixture(engine, require_model_tables=True)
 
 from test_company_operations_http import OperationsHTTP
 from app.api.v1 import (
@@ -73,7 +67,7 @@ from app.db.models.incident import Incident, IncidentType, IncidentNote
 from app.db.models.port_rule import PortRule
 
 fixture.agency.assigned_port = fixture.port.code
-fixture.db.add(PortRule(port_name=fixture.port.name, timezone="UTC"))
+# OperationsHTTP already configures one authoritative port clock.
 
 for number in range(5):
     user, assignment = WelfareHTTP.person(fixture, number)

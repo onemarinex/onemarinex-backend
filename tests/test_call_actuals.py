@@ -7,7 +7,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 
 from app.api.v1.routes_superadmin import CallActualIn, archive_vessel_superadmin, list_all_vessels_superadmin, record_call_actual
-from app.api.v1.routes_vessels import VesselIn, create_vessel, unlink_vessel_from_agent, update_vessel
+from app.api.v1.routes_vessels import VesselIn, create_vessel, get_vessels, unlink_vessel_from_agent, update_vessel
 from app.db.models.agent_profile import AgentProfile
 from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.port_geography import PortGeography
@@ -29,6 +29,7 @@ def test_estimates_and_returns_never_replace_recorded_events_or_end_crew():
         admin = User(email="admin@example.test", role="superadmin", hashed_password="x")
         db.add_all([crew_agent, admin])
         db.flush()
+        db.add(Port(name="Visakhapatnam", code="port_visakhapatnam", is_active=True, crew_visible=True))
         db.add(AgentProfile(user_id=crew_agent.id, agency_name="Agency", location="Agency office", assigned_port="Visakhapatnam"))
         db.flush()
         now = datetime.now(timezone.utc)
@@ -70,7 +71,12 @@ def test_estimates_and_returns_never_replace_recorded_events_or_end_crew():
                 close()
             assert blocked.value.status_code == 409
             assert call.status == "ARRIVED" and call.ended_at is None
-        update_vessel(vessel.id, body, crew_agent, db)
+        edited_eta = now + timedelta(days=2)
+        update_vessel(vessel.id, body.model_copy(update={"eta": edited_eta}), crew_agent, db)
+        agent_row, = get_vessels(crew_agent, db)
+        assert agent_row.actual_arrival.replace(tzinfo=timezone.utc) == arrival
+        assert agent_row.arrival_timezone == "Asia/Kolkata"
+        assert agent_row.eta.replace(tzinfo=timezone.utc) == edited_eta
         assert call.status == "ARRIVED" and call.ended_at is None
         assert db.query(CrewAssignment).one().ended_at is None
         assert actual("ATD", departure, 1)["revision"] == 2
@@ -88,3 +94,5 @@ def test_estimates_and_returns_never_replace_recorded_events_or_end_crew():
         assert {e.actor_id for e in db.query(VesselCallActual)} == {admin.id}
         assert create_vessel(changed_estimate, crew_agent, db).id == vessel.id
         assert [c.status for c in db.query(VesselCall).order_by(VesselCall.id)] == ["SAILED","SCHEDULED"]
+        returned_row, = get_vessels(crew_agent, db)
+        assert returned_row.actual_arrival is None

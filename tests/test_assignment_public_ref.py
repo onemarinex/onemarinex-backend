@@ -113,6 +113,32 @@ class IssuedOnAssignmentTests(unittest.TestCase):
         self.db.flush()
         return manifest
 
+    def test_roster_only_exposes_the_per_call_reference(self):
+        from app.api.v1.routes_vessels import get_crew_manifest, get_crew_profile
+
+        from app.db.models.agent_profile import AgentProfile
+        from app.db.models.port import Port
+        from app.db.models.port_rule import PortRule
+        port = Port(name="Reference", code="port_reference", is_active=True)
+        self.db.add(port)
+        self.db.flush()
+        self.db.add(PortRule(port_name=port.code, timezone="Europe/London"))
+        self.db.add(AgentProfile(user_id=self.vessel.agent_id, agency_name="Agency", location="Office", assigned_port=port.code))
+        self.db.flush()
+        manifest = self._manifest()
+        manifest.hp_id = "HP-P7654321-IND-VIZ"
+        assignment = assignment_for_manifest(self.db, self.vessel, manifest, create=True)
+        for ref in (assignment.public_ref, None):
+            assignment.public_ref = ref
+            self.db.flush()
+            row, = get_crew_manifest(self.vessel.id, current_user=self.vessel.agent, db=self.db)
+            self.assertEqual(row.reference, ref)
+            self.assertNotIn(manifest.hp_id, row.model_dump_json())
+            self.assertEqual(self.db.get(VesselCrew, row.id).hp_id, manifest.hp_id)
+            detail = get_crew_profile(manifest.hp_id, current_user=self.vessel.agent, db=self.db)
+            self.assertEqual(detail["hp_id"], ref)
+            self.assertNotIn(manifest.hp_id, str(detail))
+
     def test_a_new_assignment_is_issued_one(self):
         assignment = assignment_for_manifest(
             self.db, self.vessel, self._manifest(), create=True,
@@ -262,7 +288,11 @@ class ResolutionTests(unittest.TestCase):
         self.db.flush()
         from app.db.models.agent_profile import AgentProfile
         # HP-16: a reference is authorised by the agency stamped on its call.
-        self.rival_agency = AgentProfile(user_id=self.rival.id, agency_name="Rival", location="Vizag")
+        from app.db.models.port import Port
+        port = Port(name="Mumbai", code="port_mumbai", is_active=True)
+        self.db.add(port)
+        self.db.flush()
+        self.rival_agency = AgentProfile(user_id=self.rival.id, agency_name="Rival", location="Mumbai", assigned_port=port.code)
         self.db.add(self.rival_agency)
         self.db.flush()
         self.their_vessel = Vessel(
@@ -279,7 +309,7 @@ class ResolutionTests(unittest.TestCase):
         self.db.flush()
         call = VesselCall(
             vessel_id=self.their_vessel.id, vessel_name=self.their_vessel.name,
-            agency_id=self.rival_agency.id,
+            agency_id=self.rival_agency.id, port_id=port.id, port_name=port.code,
         )
         self.db.add(call)
         self.db.flush()

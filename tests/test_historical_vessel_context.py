@@ -64,11 +64,13 @@ def _agent(db, agency):
     )
     db.add(user)
     db.flush()
+    from tests.context_fixtures import registered_port
+    port = registered_port(db, name="Mumbai")
     profile = AgentProfile(
         user_id=user.id,
         agency_name=agency,
         location="Test Port",
-        assigned_port=None,
+        assigned_port=port.code,
     )
     db.add(profile)
     db.flush()

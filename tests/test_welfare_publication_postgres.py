@@ -213,7 +213,7 @@ def test_erasure_waits_for_inflight_release_and_preserves_its_totals(publication
     with Session(engine) as db:
         result = published(db)
         assert result["respondents"] == 6 and result["responses"] == 12
-        assert result["unable_to_go_ashore"]["numerator"] == 6
+        assert result["legacy_unable_or_denied"]["numerator"] == 6
         assert db.query(WelfarePublicationEmbargo).count() == 1
         assert db.get(WelfarePublicationMember, 1) is None
 

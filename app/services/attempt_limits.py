@@ -30,12 +30,8 @@ and a counter in memory gives an attacker one budget per instance.
 weak whatever the rate limit. Rotating it per ride would make a landed guess
 worth one trip instead of all of them.
 
-**A known tradeoff:** answering 429 to a locked-out login tells the caller the
-account exists, where 401 would not. Every account lockout has this property.
-The alternative is to keep answering 401 while locked, which hides the account
-but leaves a legitimate person with no way to tell a wrong password from a
-lockout. Saying so is the better trade against an unlimited guessing surface,
-and the lockout is short.
+Public credential routes collapse locked and wrong-password results into the
+same invalid-credentials response. Authenticated ride OTP routes retain 429.
 """
 
 from datetime import datetime, timedelta, timezone

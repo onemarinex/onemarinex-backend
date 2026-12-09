@@ -55,6 +55,7 @@ def get_sightseeing(
         label="Sightseeing",
     )
     results = []
+    zones = {}
     for v in vendors:
         other = v.other_information or {}
         price = other.get("price_per_person", 0.0)
@@ -63,16 +64,20 @@ def get_sightseeing(
         if max_price is not None and price > max_price:
             continue
 
+        if v.port_id not in zones:
+            zones[v.port_id] = strict_port_timezone(db, port_id=v.port_id) if v.port_id else None
+
         results.append({
             "id": v.id,
             "port_id": v.port_id,
+            "port_timezone": zones[v.port_id],
             "name": v.name,
             "location": v.location_name,
             "location_name": v.location_name,
             "distance_from_port": v.distance_from_port,
             "rating": v.rating,
             "price_per_person": price,
-            "timings": other.get("timings", "9:00 AM - 6:00 PM"),
+            "timings": other.get("timings"),
             "phone": v.phone,
             "lat": v.lat,
             "lng": v.lng,
@@ -84,7 +89,7 @@ def get_sightseeing(
             "best_time_to_visit": other.get("best_time_to_visit", "Evening"),
             "open_time": other.get("open_time"),
             "close_time": other.get("close_time"),
-            "working_days": other.get("working_days"),
+            "working_days": normalize_working_days(other.get("working_days")),
         })
     return results
 
@@ -113,6 +118,7 @@ def get_sightseeing_by_filters(
         label="Sightseeing by filters",
     )
     results = []
+    zones = {}
     for v in vendors:
         other = v.other_information or {}
         price = other.get("price_per_person", 0.0)
@@ -121,16 +127,20 @@ def get_sightseeing_by_filters(
         if max_price is not None and price > max_price:
             continue
 
+        if v.port_id not in zones:
+            zones[v.port_id] = strict_port_timezone(db, port_id=v.port_id) if v.port_id else None
+
         results.append({
             "id": v.id,
             "port_id": v.port_id,
+            "port_timezone": zones[v.port_id],
             "name": v.name,
             "location": v.location_name,
             "location_name": v.location_name,
             "distance_from_port": v.distance_from_port,
             "rating": v.rating,
             "price_per_person": price,
-            "timings": other.get("timings", "9:00 AM - 6:00 PM"),
+            "timings": other.get("timings"),
             "phone": v.phone,
             "lat": v.lat,
             "lng": v.lng,
@@ -140,6 +150,9 @@ def get_sightseeing_by_filters(
             "facilities": other.get("facilities", []),
             "menu_items": v.menu_items or [],
             "best_time_to_visit": other.get("best_time_to_visit", "Evening"),
+            "open_time": other.get("open_time"),
+            "close_time": other.get("close_time"),
+            "working_days": normalize_working_days(other.get("working_days")),
         })
     return results
 
@@ -168,7 +181,7 @@ def get_single_sightseeing(id: int, db: Session = Depends(get_db)):
         "distance_from_port": v.distance_from_port,
         "rating": v.rating,
         "price_per_person": other.get("price_per_person", 0.0),
-        "timings": other.get("timings", "9:00 AM - 6:00 PM"),
+        "timings": other.get("timings"),
         "phone": v.phone,
         "lat": v.lat,
         "lng": v.lng,

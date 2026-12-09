@@ -134,6 +134,19 @@ class AgencyRulesScopingTests(unittest.TestCase):
         self.assertIn("Agency A muster", self._titles_for(crew_a))
         self.assertNotIn("Agency A muster", self._titles_for(crew_b))
 
+    def test_other_port_rules_never_include_private_agency_guidance(self):
+        self._save_rules(self.agent_a, "Private muster")
+        crew = self._crew_on(self.vessel_a)
+        for viewer in (self.agent_a, crew):
+            for port_name in ("Mumbai",):
+                result = get_port_rules(port_name=port_name, db=self.db, viewer=viewer)
+                self.assertEqual(result["rules"], [])
+                self.assertEqual(result["port_rules"], [])
+        self.db.add(PortRule(port_name="other_public_port", timezone="UTC", rules=[{"title": "Public"}]))
+        self.db.flush()
+        result = get_port_rules(port_name="other_public_port", db=self.db, viewer=crew)
+        self.assertEqual(result["rules"], [{"title": "Public"}])
+
     def test_saving_rules_does_not_touch_the_shared_port_row(self):
         self._save_rules(self.agent_a, "Agency A muster")
 

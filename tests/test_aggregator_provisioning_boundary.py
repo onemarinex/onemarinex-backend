@@ -7,7 +7,9 @@ from sqlalchemy.pool import StaticPool
 
 import app.db.base  # noqa: F401
 from app.api.v1 import registration
-from app.db.models.aggregator_profile import AggregatorProfile
+from app.db.models.agent_profile import AgentProfile
+from app.db.models.aggregator_profile import AggregatorProfile, aggregator_authorized_agencies
+from app.db.models.shipping_company import CompanyAuditEvent
 from app.db.models.auth_session import AuthSession
 from app.db.models.driver import Driver
 from app.db.models.user import User
@@ -30,8 +32,8 @@ NEW_AGG = {
 @pytest.fixture()
 def env():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    for model in (User, Driver, AggregatorProfile, AuthSession):
-        model.__table__.create(engine)
+    from app.db.base import Base
+    Base.metadata.create_all(engine)
     SessionLocal = sessionmaker(bind=engine)
     db = SessionLocal()
     admin = User(id=1, email="admin@example.com", hashed_password="x", role="superadmin")
@@ -96,6 +98,24 @@ def test_unauthenticated_or_non_admin_update_cannot_replace_credentials(env):
     owner = db.get(User, 2)
     assert owner.email == "agg@example.com" and owner.hashed_password == "x"
     assert resolve_session(db, owner_access, "user") is not None
+
+
+def test_only_super_admin_changes_availability_or_agencies(env):
+    client, db, tokens = env
+    agent = User(id=3, email="agent@example.com", hashed_password="x", role="agent")
+    db.add(agent)
+    db.add(AgentProfile(id=30, user_id=3, agency_name="A1", location="Port"))
+    db.commit()
+    agent_access = create_session(db, agent, "user")[0]
+    db.commit()
+    change = {"crew_requests_enabled": False, "agency_transfers_enabled": False, "authorized_agency_ids": [30]}
+    for token in (None, tokens["owner"][0], agent_access):
+        res = client.put("/api/v1/registration/aggregator/7", json=change, headers=_auth(token) if token else {})
+        assert res.status_code in (401, 403), res.text
+    db.expire_all()
+    profile = db.get(AggregatorProfile, 7)
+    assert (profile.crew_requests_enabled, profile.agency_transfers_enabled, profile.authorized_agency_ids) == (True, True, [])
+    assert db.query(CompanyAuditEvent).count() == 0
 
 
 def test_super_admin_suspension_preserves_the_account_and_revokes_old_bearers(env):

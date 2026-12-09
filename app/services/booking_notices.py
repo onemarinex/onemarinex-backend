@@ -45,6 +45,21 @@ def _attempt(db: Session, notice: BookingNotice) -> str:
     from app.core.config import settings
     from app.services import whatsapp
 
+    from app.db.models.cab_booking import CabBooking, BookingStatus
+    from app.db.models.aggregator_profile import AggregatorProfile
+    from app.services.booking_service import is_provider_eligible_for_booking
+
+    booking = db.get(CabBooking, notice.booking_id)
+    if booking is None:
+        return "SKIPPED"
+    if notice.template in {"provider_package_trip_request", "provider_transfer_trip_request"}:
+        provider = db.get(AggregatorProfile, notice.recipient_id)
+        if (booking.status != BookingStatus.PENDING_PROVIDER_RESPONSE or provider is None
+                or not is_provider_eligible_for_booking(db, booking, provider)):
+            return "SKIPPED"
+    if (booking.status == BookingStatus.SERVICE_UNAVAILABLE
+            and notice.template in {"crew_package_trip_state", "crew_transfer_trip_state"}):
+        return "SKIPPED"
     phone = _phone(db, notice)
     if not (settings.WHATSAPP_ENABLED and settings.WHATSAPP_ACCESS_TOKEN and settings.WHATSAPP_PHONE_NUMBER_ID
             and whatsapp.normalize_whatsapp_number(phone)):

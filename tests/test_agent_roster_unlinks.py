@@ -51,6 +51,16 @@ class AgentRosterUnlinkTests(unittest.TestCase):
         self.db.add_all([self.agent, self.other_agent, crew_user])
         self.db.flush()
 
+        from app.db.models.port import Port
+        from app.db.models.agent_profile import AgentProfile
+        from app.db.models.vessel_call import VesselCall
+        self.port = Port(name="Mumbai", code="port_mumbai", is_active=True)
+        self.db.add(self.port)
+        self.db.flush()
+        self.agency = AgentProfile(user_id=self.agent.id, agency_name="Agency", location="Mumbai", assigned_port=self.port.code)
+        self.db.add(self.agency)
+        self.db.flush()
+
         self.profile = CrewProfile(
             user_id=crew_user.id,
             full_name="Preserved Crew",
@@ -66,6 +76,9 @@ class AgentRosterUnlinkTests(unittest.TestCase):
         )
         self.db.add_all([self.profile, self.vessel])
         self.db.flush()
+        self.db.add(VesselCall(vessel_id=self.vessel.id, vessel_name=self.vessel.name,
+            agency_id=self.agency.id, port_id=self.port.id, port_name=self.port.code,
+            port_timezone="Asia/Kolkata", status="ACTIVE"))
         self.manifest = VesselCrew(
             vessel_id=self.vessel.id,
             name="Preserved Crew",
@@ -97,9 +110,8 @@ class AgentRosterUnlinkTests(unittest.TestCase):
         )
 
         self.assertEqual(result.action, "crew_unlinked")
-        self.assertIsNone(
-            self.db.query(VesselCrew).filter(VesselCrew.id == self.manifest.id).first()
-        )
+        retained = self.db.query(VesselCrew).filter(VesselCrew.id == self.manifest.id).one()
+        self.assertIsNone(retained.vessel_id)
         self.assertIsNotNone(
             self.db.query(CrewProfile).filter(CrewProfile.id == self.profile.id).first()
         )
@@ -171,7 +183,7 @@ class AgentRosterUnlinkTests(unittest.TestCase):
         for suffix in ("A", "B"):
             self.db.add(CabBooking(
                 booking_id=_uniq(f"CAB-{suffix}"),
-                crew_id=self.profile.id,
+                crew_id=self.profile.id, agency_id=self.agency.id,
                 pickup_address="Gate",
                 pickup_lat=17.7,
                 pickup_lng=83.3,
@@ -191,6 +203,7 @@ class AgentRosterUnlinkTests(unittest.TestCase):
             hp_id=self.profile.hpid, current_user=self.agent, db=self.db
         )
         booking_ids = [booking.id for booking in result["bookings"]]
+        self.assertEqual(len(booking_ids), 2)
         self.assertEqual(booking_ids, sorted(booking_ids, reverse=True))
 
         with self.assertRaises(HTTPException) as denied:

@@ -189,3 +189,42 @@ def test_inactive_provider_cannot_assign_new_work(env):
             assign_driver_to_booking(db, booking, user, 10)
         assert error.value.status_code == 403
         assert db.query(CabBooking).filter_by(booking_id="new").one().assigned_driver_id is None
+
+
+def test_driver_day_matches_list_and_detail_at_dubai_midnight(env, monkeypatch):
+    """TZ-T10. Both views use the provider calendar, including the first instant."""
+    from context_fixtures import registered_port
+    from app.services import port_time
+
+    client, engine = env
+    bounds = port_time.port_day_bounds
+    monkeypatch.setattr(port_time, "port_day_bounds",
+                        lambda port, zone: bounds(port, zone, "2027-01-19"))
+    midnight = datetime(2027, 1, 18, 20, tzinfo=timezone.utc)
+    with Session(engine) as db:
+        port = registered_port(db, name="Dubai", timezone="Asia/Dubai")
+        db.get(AggregatorProfile, 1).operating_port_id = port.id
+        for ref, delta in [("before", -1), ("midnight", 0), ("tomorrow", 86400)]:
+            add_booking(db, ref, BookingStatus.COMPLETED)
+            db.query(CabBooking).filter_by(booking_id=ref).one().created_at = midnight + timedelta(seconds=delta)
+        db.commit()
+
+    headers = provider(client)
+    for path in ("/drivers/10", "/drivers/"):
+        response = client.get(path, headers=headers)
+        assert response.status_code == 200, response.text
+        driver = response.json()[0] if path.endswith("/") else response.json()
+        assert driver["id"] == 10
+        assert (driver["total_rides"], driver["today_rides"], driver["today_rides_timezone"]) == (3, 1, "Asia/Dubai")
+    driver_headers = {"Authorization": "Bearer " + driver_login(client).json()["access_token"]}
+    own = client.get("/drivers/profile", headers=driver_headers).json()
+    assert (own["id"], own["today_rides"], own["today_rides_timezone"]) == (10, 1, "Asia/Dubai")
+    # Move just the boundary booking back a second to prove which ride was counted.
+    with Session(engine) as db:
+        db.query(CabBooking).filter_by(booking_id="midnight").one().created_at = midnight - timedelta(seconds=1)
+        db.commit()
+    assert client.get("/drivers/profile", headers=driver_headers).json()["today_rides"] == 0
+    assert client.get("/drivers/10", headers=headers).json()["today_rides"] == 0
+    other = provider(client, 2)
+    assert client.get("/drivers/10", headers=other).status_code == 404
+    assert client.get("/drivers/", headers=other).json() == []

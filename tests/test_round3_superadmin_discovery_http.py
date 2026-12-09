@@ -21,6 +21,7 @@ class SuperadminDiscoveryHTTP(unittest.TestCase):
         return '/api/v1/superadmin/vessels?'+urlencode(params)
 
     def seed_page_two(self):
+        self.call.status = 'ACTIVE'  # Legacy estimated departure, not confirmed ARRIVED.
         self.vessel.name='WAN HAI 366'
         self.vessel.imo_number='9958080'
         self.vessel.vessel_type='Container'

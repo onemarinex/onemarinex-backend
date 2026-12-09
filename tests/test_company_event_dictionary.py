@@ -61,7 +61,7 @@ class AgainstTheRealSchemaTests(unittest.TestCase):
         with engine.connect() as c:
             return {r[0] for r in c.execute(text(
                 "SELECT column_name FROM information_schema.columns "
-                "WHERE table_name = :t"), {"t": table})}
+                "WHERE table_schema = current_schema() AND table_name = :t"), {"t": table})}
 
     def test_every_named_column_exists(self):
         for name, entry in EVENT_DICTIONARY.items():
@@ -89,7 +89,7 @@ class AgainstTheRealSchemaTests(unittest.TestCase):
         with engine.connect() as c:
             found = sorted(r[0] for r in c.execute(text(
                 "SELECT table_name FROM information_schema.columns "
-                "WHERE table_schema='public' AND column_name LIKE '%occur%'")))
+                "WHERE table_schema=current_schema() AND column_name LIKE '%occur%'")))
         self.assertEqual(
             found,
             ["crew_movement_events", "incidents", "vessel_call_actuals"],

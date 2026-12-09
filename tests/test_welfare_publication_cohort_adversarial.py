@@ -15,6 +15,7 @@ def five_person_threshold(monkeypatch):
 
 
 def event(identifier, cohort, weight, month=1, sequence=0, port=1, **answers):
+    answers.setdefault("survey_version", 3)
     at = datetime(2027, month, 1, tzinfo=timezone.utc)
     return SimpleNamespace(id=identifier, cohort_id=cohort, user_id=cohort, weight=weight,
         month=at, experience_at=at, sequence=sequence, updated_at=at + timedelta(microseconds=sequence),

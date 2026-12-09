@@ -180,7 +180,7 @@ def survey_statistics(rows):
         experience_at=aware(row["experience_at"]), vessel_id=row["vessel_id"],
         port_id=ports_by_vessel[row["vessel_id"]], vessel_call_id=row["call_id"],
         message=row["comment"],
-        answers={"went_ashore": "YES" if row["went_ashore"] else "NO", "difficulty": "PREVENTED" if not row["went_ashore"] else "DELAYED" if row["barriers"] else "NONE", "barriers": [codes[b] for b in row["barriers"]], "extra_charge": {"Paid": "PAID", "Requested, not paid": "REQUESTED_NOT_PAID", "Not requested": "NOT_REQUESTED"}[row["extra_charge"]], "satisfaction": row["satisfaction"]},
+        answers={"survey_version": 3, "went_ashore": "YES" if row["went_ashore"] else "NO", "difficulty": None if not row["went_ashore"] else "DELAYED" if row["barriers"] else "NONE", "barriers": [codes[b] for b in row["barriers"]], "extra_charge": {"Paid": "PAID", "Requested, not paid": "REQUESTED_NOT_PAID", "Not requested": "NOT_REQUESTED"}[row["extra_charge"]], "satisfaction": row["satisfaction"]},
     ) for row in rows]
     public_ids = {record.id for record in records}
     publication = {"population": public_ids}

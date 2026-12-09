@@ -48,6 +48,8 @@ class _RouteBase(unittest.TestCase):
         self.connection = engine.connect()
         self.transaction = self.connection.begin()
         self.db = Session(bind=self.connection, join_transaction_mode="create_savepoint")
+        from tests.context_fixtures import registered_port
+        self.port = registered_port(self.db, name="Visakhapatnam")
         self.agent, self.agency = self._agent("Alpha Shipping")
         self.vessel = self._vessel(self.agent)
         self.user = self.agent
@@ -70,7 +72,7 @@ class _RouteBase(unittest.TestCase):
         self.db.add(user)
         self.db.flush()
         profile = AgentProfile(user_id=user.id, agency_name=agency_name,
-                               location="Visakhapatnam", assigned_port="port_visakhapatnam")
+                               location="Visakhapatnam", assigned_port=self.port.code)
         self.db.add(profile)
         self.db.flush()
         self.db.refresh(user)
@@ -97,6 +99,8 @@ class _RouteBase(unittest.TestCase):
         return profile
 
     def _sign_on(self, passport, nationality="Indian"):
+        from app.services.historical_context import active_vessel_call
+        active_vessel_call(self.db, self.vessel)
         response = self.client.post("/api/v1/agents/crew/sign-on", json={
             "vessel_id": self.vessel.id, "crew_name": "Joining Crew",
             "passport_number": passport, "nationality": nationality, "rank": "oiler",
@@ -163,10 +167,15 @@ class G01ManifestAfterSignOnTests(_RouteBase):
             "passport_number": passport,
         })
 
-        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.status_code, 201, response.text)
         rows = self._open_assignments(passport)
-        self.assertEqual([row.id for row in rows], [signed_on["assignment_id"]])
-        self.assertIsNone(rows[0].vessel_crew_id)
+        self.assertEqual(len(rows), 2)
+        original = next(row for row in rows if row.id == signed_on["assignment_id"])
+        distinct = next(row for row in rows if row.id != signed_on["assignment_id"])
+        self.assertIsNone(original.vessel_crew_id)
+        self.assertEqual(distinct.vessel_crew_id, response.json()["id"])
+        self.assertNotEqual(distinct.public_ref, original.public_ref)
+        self.assertEqual({row.nationality for row in rows}, {"IN", "PH"})
 
 
 class G06SignupLinkTests(_RouteBase):
@@ -238,10 +247,12 @@ class HP07ExactReferenceTests(_RouteBase):
         start = datetime.now(timezone.utc) - timedelta(days=30)
         self.old_call = VesselCall(vessel_id=self.vessel.id, agency_id=self.agency.id,
                                    vessel_name=self.vessel.name, port_name="Old Port",
+                                   port_id=self.port.id, port_timezone="Asia/Kolkata",
                                    started_at=start, ended_at=start + timedelta(days=2),
                                    status="ARCHIVED")
         self.new_call = VesselCall(vessel_id=self.vessel.id, agency_id=self.agency.id,
-                                   vessel_name=self.vessel.name, port_name="New Port")
+                                   vessel_name=self.vessel.name, port_name="New Port",
+                                   port_id=self.port.id, port_timezone="Asia/Kolkata")
         self.db.add_all([self.old_call, self.new_call])
         self.db.flush()
         self.old = self._assignment(self.old_call, ended=True)

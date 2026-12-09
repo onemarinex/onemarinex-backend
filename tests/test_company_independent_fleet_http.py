@@ -76,7 +76,8 @@ class IndependentFleetHTTP(unittest.TestCase):
 
     def test_later_call_matches_imo_and_period_without_reassigning_any_record(self):
         self.another_company()
-        body = self.unknown(end_date="2026-07-01")
+        # This fixture tests an exact UTC handover; date-only ends are inclusive local days.
+        body = self.unknown(end_date=fixture.JUL.isoformat())
         entry = self.add(body)
         self.request("GET", "/api/v1/shipping-company/intelligence/calls?" + self.period(), self.admin)
         vessel = self.operational_vessel(body)

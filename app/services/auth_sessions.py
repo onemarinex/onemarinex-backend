@@ -110,6 +110,8 @@ def revoke_all_sessions(db, principal_id, kind, *, except_session_id=None):
 def revoke_other_sessions(db, principal_id, kind, authorization):
     from fastapi import HTTPException
 
+    # resolve_session refreshes the principal, so persist pending credentials first.
+    db.flush()
     token = (authorization or "").partition(" ")[2].strip()
     resolved = resolve_session(db, token, kind, lock=True)
     if not resolved or resolved[0].id != principal_id:

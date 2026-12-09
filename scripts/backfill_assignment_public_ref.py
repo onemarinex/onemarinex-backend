@@ -1,28 +1,16 @@
-"""Issue an opaque public reference to crew assignments that have none.
+"""Issue opaque references only to an explicitly verified assignment subset.
 
-Migration u2v3w4x5y6z7 adds `crew_assignments.public_ref` and its unique index
-and stops there, deliberately: deploying a schema change must not rewrite rows
-in an existing database. This is the row-writing half, separated so it is run
-on purpose, watched while it runs, and stopped without consequence.
-
-What it writes: `public_ref`, and only where it is currently NULL. It reads no
-other column and changes no other column. A row that already has a reference is
-never touched, because a reference may already have been handed to a driver or
-a cab provider and re-issuing it would break their link.
-
-Stopping is safe. Every batch is committed before the next one starts, so an
-interrupted run leaves the rows it finished and the rest still NULL — which is
-exactly the state the application already handles, since a null reference is
-what every assignment had before this feature existed. Re-running continues
-from where it stopped.
-
-Dry run by default. Idempotent.
+Dry run by default. A bare preview reports missing counts without changing data.
+Scoped preview and apply require the exact reviewed IDs, a Super Admin actor,
+evidence reference and reason. Existing references and all assignment history
+remain unchanged. Apply and its per-assignment audit records commit atomically.
 
 Usage (from onemarinex-backend/):
     PYTHONPATH=. python scripts/backfill_assignment_public_ref.py
-    PYTHONPATH=. python scripts/backfill_assignment_public_ref.py --apply
-    PYTHONPATH=. python scripts/backfill_assignment_public_ref.py --apply --limit 500
-    PYTHONPATH=. python scripts/backfill_assignment_public_ref.py --apply --batch 200
+    PYTHONPATH=. python scripts/backfill_assignment_public_ref.py \
+        --assignment-id 12 --assignment-id 34 --actor-user-id 1 \
+        --evidence-reference CASE-123 --reason 'Verified original call records'
+    # Add --apply to the reviewed scoped preview command to write.
 """
 import argparse
 import sys
@@ -74,70 +62,95 @@ def _issue(db, assignment_id):
     )
 
 
+def verified_subset(db, assignment_ids, *, actor_user_id, evidence_reference, reason, apply=False):
+    """Preview or issue references to exactly the operator's reviewed IDs."""
+    from app.db.models.user import User
+    from app.db.models.crew_assignment import CrewAssignment
+    from app.db.models.shipping_company import CompanyAuditEvent
+
+    if not assignment_ids or any(type(identifier) is not int or identifier < 1 for identifier in assignment_ids):
+        raise ValueError("At least one positive verified assignment ID is required")
+    if len(set(assignment_ids)) != len(assignment_ids):
+        raise ValueError("Verified assignment IDs must be distinct")
+    evidence_reference = (evidence_reference or "").strip()
+    reason = (reason or "").strip()
+    if not evidence_reference or len(evidence_reference) > 255 or len(reason) < 10 or len(reason) > 2000:
+        raise ValueError("An evidence reference (1-255 characters) and reason (10-2000 characters) are required")
+    actor_query = db.query(User).filter(User.id == actor_user_id)
+    actor = (actor_query.with_for_update().one_or_none() if apply else actor_query.one_or_none())
+    if actor is None or actor.role != "superadmin":
+        raise ValueError("A current Super Admin actor is required")
+    query = db.query(CrewAssignment).filter(CrewAssignment.id.in_(assignment_ids)).order_by(CrewAssignment.id)
+    rows = query.with_for_update().all() if apply else query.all()
+    if len(rows) != len(assignment_ids):
+        raise ValueError("Every verified assignment ID must exist; no references were issued")
+
+    planned = [row.id for row in rows if row.public_ref is None]
+    if not apply:
+        return planned
+    written = []
+    for row in rows:
+        if row.public_ref is not None or not _issue(db, row.id):
+            continue
+        db.expire(row, ["public_ref"])
+        reference = row.public_ref
+        written.append(row.id)
+        db.add(CompanyAuditEvent(
+            actor_user_id=actor.id, target_type="crew_assignment", target_id=row.id,
+            action="assignment_public_ref_backfilled",
+            before_state={"public_ref": None, "vessel_call_id": row.vessel_call_id},
+            after_state={"public_ref": reference, "vessel_call_id": row.vessel_call_id},
+            evidence_type="verified_assignment_subset", evidence_reference=evidence_reference,
+            reason=reason,
+        ))
+    db.flush()
+    return written
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--apply", action="store_true",
-                        help="write the references (default is a dry run)")
-    parser.add_argument("--batch", type=int, default=500,
-                        help="rows per commit (default 500)")
-    parser.add_argument("--limit", type=int, default=None,
-                        help="stop after this many rows; omit for all of them")
+    parser.add_argument("--apply", action="store_true", help="write only the explicit verified subset")
+    parser.add_argument("--assignment-id", action="append", type=int, default=[], help="verified assignment ID; repeat for each reviewed row")
+    parser.add_argument("--actor-user-id", type=int, help="Super Admin responsible for the review")
+    parser.add_argument("--evidence-reference", help="reference to the evidence verifying this exact subset")
+    parser.add_argument("--reason", help="reason for issuing the missing references")
+    parser.add_argument("--batch", type=int, default=500, help="legacy preview batch size; scoped apply is atomic")
+    parser.add_argument("--limit", type=int, default=None, help="legacy unscoped preview count limit")
     args = parser.parse_args(argv)
 
     if args.batch < 1:
         parser.error("--batch must be at least 1")
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be at least 1")
+    if args.apply and not args.assignment_id:
+        parser.error("--apply requires explicit verified --assignment-id values; global backfill is prohibited")
+    scoped = bool(args.assignment_id)
+    if scoped and args.limit is not None:
+        parser.error("--limit cannot change an explicitly verified subset")
+    if scoped and (not args.actor_user_id or not args.evidence_reference or not args.reason):
+        parser.error("Scoped preview/apply requires --actor-user-id, --evidence-reference and --reason")
 
     db = SessionLocal()
     try:
+        if scoped:
+            try:
+                planned = verified_subset(db, args.assignment_id, actor_user_id=args.actor_user_id,
+                    evidence_reference=args.evidence_reference, reason=args.reason, apply=args.apply)
+            except ValueError as exc:
+                parser.error(str(exc))
+            if args.apply:
+                db.commit()
+                print(f"Wrote {len(planned)} reference(s) with retained audit.")
+            else:
+                print(f"Dry run. Would write {len(planned)} reference(s) for verified assignment IDs: {planned}")
+            return 0
         total, missing = _counts(db)
         print(f"crew_assignments: {total}")
         print(f"without a reference: {missing}")
-
-        if missing == 0:
-            print("\nNothing to do.")
-            return 0
-
-        if not args.apply:
-            planned = missing if args.limit is None else min(missing, args.limit)
-            print(f"\nDry run. Would write {planned} row(s), "
-                  f"{args.batch} per commit, touching no other column.")
-            print("Re-run with --apply to write.")
-            return 0
-
-        written = 0
-        skipped = 0
-        while True:
-            remaining = None if args.limit is None else args.limit - written
-            if remaining is not None and remaining <= 0:
-                break
-            size = args.batch if remaining is None else min(args.batch, remaining)
-
-            rows = db.execute(text(
-                "SELECT id FROM crew_assignments "
-                "WHERE public_ref IS NULL ORDER BY id LIMIT :limit"
-            ), {"limit": size}).fetchall()
-            if not rows:
-                break
-
-            for (assignment_id,) in rows:
-                if _issue(db, assignment_id):
-                    written += 1
-                else:
-                    skipped += 1
-            db.commit()
-            print(f"  committed — {written} written"
-                  + (f", {skipped} already taken" if skipped else ""))
-
-        _, still_missing = _counts(db)
-        print(f"\nWrote {written} reference(s). "
-              f"{still_missing} assignment(s) still without one.")
-        if still_missing and args.limit is not None:
-            print("That is the --limit stopping, not a failure. "
-                  "Re-run to continue.")
+        planned = missing if args.limit is None else min(missing, args.limit)
+        print(f"Dry run. {planned} missing reference(s); apply requires an explicit verified subset.")
         return 0
-    except Exception:
+    except BaseException:
         db.rollback()
         raise
     finally:

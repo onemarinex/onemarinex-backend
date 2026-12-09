@@ -43,7 +43,7 @@ def _projection(rows, module, publication):
     summary = {key: result.get(key) for key in keys}
     summary["questions"] = {key: result["questions"][key] for key in MODULE_QUESTIONS[module]}
     if module == "participation":
-        summary.update({key: result.get(key) for key in ("obstacles", "unable_to_go_ashore", "extra_charge_requested", "barriers")})
+        summary.update({key: result.get(key) for key in ("obstacles", "unable_to_go_ashore", "extra_charge_requested", "extra_charge_paid", "attempted_and_denied", "did_not_attempt", "personal_choice", "legacy_nonattempt_or_choice", "legacy_unable_or_denied", "barriers")})
     else:
         summary["satisfaction"] = result.get("satisfaction")
     return summary

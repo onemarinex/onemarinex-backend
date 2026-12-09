@@ -29,6 +29,7 @@ class CrewProfile(Base):
     )
     # F05-09: post-signup manifest/history linkage. NULL = predates tracking;
     # PENDING/FAILED = not yet linked, retried by POST /crew/linkage/retry.
+    # AMBIGUOUS = contradictory signup identity awaiting explicit review.
     linkage_status = Column(String(16), nullable=True)
     ride_otp = Column(String(4), nullable=True) # Lifetime OTP for ride starts
     sos_email = Column(String(255), nullable=True) # SOS Configration ship's email

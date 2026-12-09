@@ -3,7 +3,7 @@
 from __future__ import annotations
 from typing import Optional
 import re
-from datetime import date, datetime, time, timezone
+from datetime import date, datetime, time, timezone, timedelta
 from zoneinfo import ZoneInfo
 from uuid import uuid4
 from fastapi import HTTPException
@@ -40,7 +40,7 @@ def imo(value):
     return value
 
 
-def boundary(value):
+def boundary(value, *, inclusive_end=False):
     if value in (None, ""):
         return None
     if isinstance(value, str):
@@ -49,8 +49,11 @@ def boundary(value):
             if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
                 raise ValueError("Use YYYY-MM-DD, for example 2026-10-01. Ambiguous day/month dates are not accepted.")
             try:
-                return datetime.combine(date.fromisoformat(value), time(), ZoneInfo("Asia/Kolkata")).astimezone(timezone.utc)
-            except ValueError as exc:
+                day = date.fromisoformat(value)
+                if inclusive_end:
+                    day += timedelta(days=1)
+                return datetime.combine(day, time(), ZoneInfo("Asia/Kolkata")).astimezone(timezone.utc)
+            except (ValueError, OverflowError) as exc:
                 raise ValueError("Enter a valid calendar date in YYYY-MM-DD format.") from exc
         if not re.match(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ]", value):
             raise ValueError("Use YYYY-MM-DD or an ISO date-time with a time zone.")
@@ -108,7 +111,7 @@ class DeclarationIn(BaseModel):
         # An explicit role start chooses the independent period, including its
         # blank ongoing end. Old seven-column clients retain common dates.
         end = getattr(self, field + "_end_date") if start else self.end_date
-        return boundary(start or self.start_date), boundary(end)
+        return boundary(start or self.start_date), boundary(end, inclusive_end=True)
 
 
 def resolve(db, number, lock=False):

@@ -77,6 +77,18 @@ class BookingRouteQuoteAndNotices(unittest.TestCase):
     member, body, booking_stubs = L.member, L.body, L.booking_stubs
     def booked(self, *, deliver=True, sent=True):
         self.member()
+        port = self.db.query(Port).filter_by(code="port_test").one()
+        provider_user = User(email="provider-" + uuid.uuid4().hex + "@example.test",
+                             role="aggregator", hashed_password="x")
+        self.db.add(provider_user)
+        self.db.flush()
+        provider = AggregatorProfile(user_id=provider_user.id, company_name="Fixture provider",
+            operating_port_id=port.id, provider_type="partnered_driver", status="Active")
+        self.db.add(provider)
+        self.db.flush()
+        self.db.add(Driver(aggregator_id=provider.id, name="Fixture driver", phone="9000000000",
+                          vehicle_number="FIXTURE", vehicle_type="ac", status="Available"))
+        self.db.flush()
         body = self.body()
         body.trip_type = "package_trip"
         body.idempotency_key = "quote-" + uuid.uuid4().hex[:12]
@@ -88,6 +100,7 @@ class BookingRouteQuoteAndNotices(unittest.TestCase):
             return 2000.0, 12.0
 
         with self.booking_stubs(fare=fare) as stack:
+            stack.enter_context(patch("app.api.v1.routes_crew.get_eligible_providers_for_ride", return_value=[provider]))
             stack.enter_context(whatsapp_on())
             stack.enter_context(patch("app.services.booking_notices._sender", return_value=lambda *a, **k: sent))
             stack.enter_context(patch("app.services.booking_notices._phone", return_value="+910000000000"))
@@ -152,7 +165,7 @@ class BookingRouteQuoteAndNotices(unittest.TestCase):
         saved.status = BookingStatus.ON_TRIP
         saved.trip_started_at = saved.started_at = datetime.now(timezone.utc)
         venue = "Fixture Cafe " + uuid.uuid4().hex[:8]
-        vendor = Vendors(name=venue, location_name="x", distance_from_port=1, rating=4, lat=0, lng=0,
+        vendor = Vendors(name=venue, port_id=saved.port_id, location_name="x", distance_from_port=1, rating=4, lat=0, lng=0,
                          phone="NA, +91 90000 11111", email="v@example.invalid", category="cafe", status="Active")
         self.db.add(vendor)
         self.db.flush()

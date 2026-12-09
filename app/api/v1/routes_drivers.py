@@ -119,6 +119,25 @@ class DriverResponse(DriverBase):
     class Config:
         from_attributes = True
 
+def _with_ride_counts(db: Session, aggregator: AggregatorProfile, drivers: List[Driver]) -> None:
+    """Use one port-day window and one aggregate query for list and detail."""
+    if not drivers:
+        return
+    from app.services.port_time import port_day_bounds, strict_port_timezone
+
+    zone = strict_port_timezone(db, port_id=aggregator.operating_port_id) or "UTC"
+    start, end, _ = port_day_bounds(None, zone)
+    rows = db.query(
+        CabBooking.driver_id,
+        func.count(),
+        func.count().filter(CabBooking.created_at >= start, CabBooking.created_at < end),
+    ).filter(CabBooking.driver_id.in_([d.id for d in drivers])).group_by(CabBooking.driver_id)
+    counts = {driver_id: (total, today) for driver_id, total, today in rows}
+    for driver in drivers:
+        driver.total_rides, driver.today_rides = counts.get(driver.id, (0, 0))
+        driver.today_rides_timezone = zone
+
+
 @router.get("/", response_model=List[DriverResponse])
 async def get_drivers(
     db: Session = Depends(get_db),
@@ -128,7 +147,9 @@ async def get_drivers(
     if not aggregator:
         raise HTTPException(status_code=403, detail="Not an aggregator")
     
-    return _with_setup_status(db, db.query(Driver).filter(Driver.aggregator_id == aggregator.id).all())
+    drivers = db.query(Driver).filter(Driver.aggregator_id == aggregator.id).all()
+    _with_ride_counts(db, aggregator, drivers)
+    return _with_setup_status(db, drivers)
 
 class DriverCreated(DriverResponse):
     email_sent: bool
@@ -275,7 +296,10 @@ class ProfileUpdateIn(BaseModel):
     new_password: Optional[str] = None
 
 @router.get("/profile", response_model=DriverResponse)
-async def get_driver_profile(current_driver: Driver = Depends(get_current_driver)):
+async def get_driver_profile(current_driver: Driver = Depends(get_current_driver), db: Session = Depends(get_db)):
+    aggregator = db.get(AggregatorProfile, current_driver.aggregator_id)
+    if aggregator is not None:
+        _with_ride_counts(db, aggregator, [current_driver])
     return current_driver
 
 @router.patch("/profile", response_model=DriverResponse)
@@ -413,6 +437,10 @@ async def driver_arrived(
 
     ride.arrived_at = datetime.utcnow()
     ride.status = BookingStatus.ARRIVED
+    from app.db.models.booking_timeline import TimelineEventType
+    from app.services.timeline_service import create_timeline_event
+    create_timeline_event(db, booking_db_id=ride.id, event_type=TimelineEventType.DRIVER_ARRIVED,
+                          actor_id=driver.id, actor_type="driver", event_time=ride.arrived_at)
     # F11-03: durable intent commits with the arrival; sent after commit.
     from app.services.booking_notices import add_notice, deliver
     add_notice(db, ride.id, "driver_arrived", "crew", ride.crew_id, "crew_driver_arrival", [ride.booking_id])
@@ -480,25 +508,7 @@ async def get_driver_details(
     if not driver:
         raise HTTPException(status_code=404, detail="Driver not found")
         
-    # Mock some ride stats for now
-    from sqlalchemy import func
-    from app.db.models.cab_booking import CabBooking
-    
-    total_rides = db.query(CabBooking).filter(CabBooking.driver_id == driver.id).count()
-    # TZ-08: "today" is the operating port's calendar day; an unverified port
-    # counts in UTC and says so rather than guessing a zone.
-    from app.services.port_time import port_day_bounds, strict_port_timezone
-    zone = strict_port_timezone(db, port_id=aggregator.operating_port_id) or "UTC"
-    today_start, today_end, _ = port_day_bounds(None, zone)
-    today_rides = db.query(CabBooking).filter(
-        CabBooking.driver_id == driver.id,
-        CabBooking.created_at >= today_start,
-        CabBooking.created_at < today_end,
-    ).count()
-    
-    driver.total_rides = total_rides
-    driver.today_rides = today_rides
-    driver.today_rides_timezone = zone
+    _with_ride_counts(db, aggregator, [driver])
     _with_setup_status(db, [driver])
     return driver
 
@@ -566,7 +576,7 @@ class SetupPasswordIn(BaseModel):
 @router.post("/setup-password")
 async def setup_driver_password(body: SetupPasswordIn, db: Session = Depends(get_db)):
     """Redeem the single-use setup/reset code a provider issued."""
-    from app.api.v1.routes_auth import _check_credential
+    from app.api.v1.routes_auth import check_reset_challenge
 
     generic_error = HTTPException(status_code=400, detail="Invalid or expired setup code")
     # Existing rows may share an email; only a driver holding a code can redeem one.
@@ -579,10 +589,9 @@ async def setup_driver_password(body: SetupPasswordIn, db: Session = Depends(get
         db.query(PasswordReset).filter(PasswordReset.driver_id == driver.id)
         .order_by(PasswordReset.id.desc()).with_for_update().first()
     ) if driver else None
-    if not reset or reset.expires_at < datetime.utcnow():
+    if not reset or reset.expires_at <= datetime.utcnow():
         raise generic_error
-    # Shared attempt counters: wrong codes lock out like wrong passwords.
-    if not _check_credential(db, driver, body.code, reset.token):
+    if not check_reset_challenge(db, reset, body.code):
         raise generic_error
 
     driver.hashed_password = get_password_hash(body.new_password)

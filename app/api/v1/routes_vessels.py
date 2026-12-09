@@ -1,3 +1,4 @@
+from app.services.agent_ports import agent_call_port_filter, require_agent_vessel_port, verified_agent_for_voyage
 from app.services.collection_pages import page_all
 from datetime import datetime, timedelta, timezone
 from typing import List, Literal, Optional
@@ -57,9 +58,7 @@ class CrewMemberOut(BaseModel):
     name: str
     rank: str
     nationality: Optional[str] = None
-    hp_id: Optional[str] = None
-    # The opaque per-assignment reference. Absent where the crew member has no
-    # active assignment, or where one predates the reference.
+    # Older manifest rows may have no assignment reference.
     reference: Optional[str] = None
     passport_number: Optional[str] = None
     expiry_date: Optional[datetime] = None
@@ -96,6 +95,8 @@ class CrewProfileOut(BaseModel):
 
 class VesselIn(BaseModel):
     expected_revision: Optional[datetime] = None
+    correction_reason: Optional[str] = None
+    evidence_reference: Optional[str] = None
     name: str
     imo_number: str
     vessel_type: str
@@ -141,6 +142,7 @@ def _agent_vessel_or_404(db: Session, vessel_id: int, current_user: User) -> Ves
         ).first()
     if not vessel:
         raise HTTPException(status_code=404, detail="Vessel not found")
+    require_agent_vessel_port(db, current_user, vessel)
     return vessel
 
 
@@ -218,6 +220,7 @@ def _existing_manifest_or_queue_conflict(
             vessel,
             passport_number=passport_number,
             generated_hpid=generated_hpid,
+            nationality=proposed_identity.get("nationality"),
         )
     except HTTPException as exc:
         if exc.status_code != 409:
@@ -270,6 +273,7 @@ def _existing_manifest_for_add(
     *,
     passport_number: str,
     generated_hpid: str,
+    nationality: Optional[str] = None,
 ) -> Optional[VesselCrew]:
     passport_matches = (
         db.query(VesselCrew)
@@ -279,9 +283,14 @@ def _existing_manifest_for_add(
             == passport_number,
         )
         .order_by(VesselCrew.id)
-        .limit(2)
         .all()
     )
+    proposed_nationality = normalize_nationality(nationality, strict=False)
+    if proposed_nationality:
+        if any(normalize_nationality(row.nationality, strict=False) is None for row in passport_matches):
+            raise _add_crew_conflict("Existing passport evidence lacks a verified nationality; identity review is required")
+        passport_matches = [row for row in passport_matches
+            if normalize_nationality(row.nationality, strict=False) == proposed_nationality]
     if len(passport_matches) > 1:
         raise _add_crew_conflict(
             "This passport already has duplicate entries on the vessel and "
@@ -391,6 +400,9 @@ def _assignment_for_added_crew(
             detail="This vessel has no active call and crew cannot be added",
         )
 
+    from app.db.models.vessel_call import VesselCall
+
+    db.query(VesselCall).filter(VesselCall.id == call.id).with_for_update().populate_existing().one()
     manifest_assignment = (
         db.query(CrewAssignment)
         .filter(
@@ -437,7 +449,7 @@ def _assignment_for_added_crew(
         else None
     )
     passport_holder = assignment_on_call_for_passport(
-        db, vessel_call_id=call.id, passport_number=crew.passport_number
+        db, vessel_call_id=call.id, passport_number=crew.passport_number, nationality=crew.nationality
     )
     held = [row for row in (identity_assignment, passport_holder) if row is not None]
     if any(not adoptable_for_manifest(row, crew, profile) for row in held) or (
@@ -541,7 +553,7 @@ def _save_manifest_rows(db: Session, vessel: Vessel, rows, port: Optional[str]) 
     # Rows are resolved against the database before anything is written, so two
     # rows carrying one passport would each look unseen and both be saved. The
     # file itself has to be checked for that.
-    seen_passports: dict[str, str] = {}
+    seen_passports: dict[tuple[str, str], str] = {}
     for row in rows:
         name = (row.name or "").strip()
         if not name:
@@ -559,17 +571,6 @@ def _save_manifest_rows(db: Session, vessel: Vessel, rows, port: Optional[str]) 
                 detail=f"Crew member {name}: {exc}",
             ) from exc
 
-        first = seen_passports.get(passport_number)
-        if first is not None:
-            also = f" (listed as {first})" if first != name else ""
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    f"Crew member {name}: this passport appears more than once "
-                    f"in the upload{also}. Correct the file and upload it again"
-                ),
-            )
-        seen_passports[passport_number] = name
         rank = normalize_rank(row.rank)
         try:
             nationality = normalize_nationality(row.nationality, strict=bool(row.nationality))
@@ -584,6 +585,17 @@ def _save_manifest_rows(db: Session, vessel: Vessel, rows, port: Optional[str]) 
                 status_code=422,
                 detail=f"Crew member {name}: Nationality is required",
             )
+        first = seen_passports.get((passport_number, nationality))
+        if first is not None:
+            also = f" (listed as {first})" if first != name else ""
+            raise HTTPException(
+                status_code=422,
+                detail=(
+                    f"Crew member {name}: this passport appears more than once "
+                    f"in the upload{also}. Correct the file and upload it again"
+                ),
+            )
+        seen_passports[(passport_number, nationality)] = name
         generated_hpid = generate_hpid(passport_number, nationality, port)
         profile = _resolve_profile_or_queue_conflict(
             db,
@@ -797,6 +809,7 @@ def get_crew_profile(hp_id: str, current_user: User = Depends(get_current_user),
     v_crew = query.filter(VesselCrew.hp_id == hp_id).first()
     if not v_crew:
         raise HTTPException(status_code=404, detail="Crew member not found")
+    require_agent_vessel_port(db, current_user, db.get(Vessel, v_crew.vessel_id))
 
     c_profile = db.query(CrewProfile).filter(CrewProfile.hpid == hp_id).first()
 
@@ -850,7 +863,7 @@ def get_crew_profile(hp_id: str, current_user: User = Depends(get_current_user),
         "id": v_crew.id,
         "name": v_crew.name,
         "rank": v_crew.rank,
-        "hp_id": v_crew.hp_id,
+        "hp_id": _roster_members(db, [v_crew])[0].reference,
         "status": v_crew.status,
         "visits": visits,
         "bookings": bookings
@@ -893,13 +906,13 @@ class VesselOut(BaseModel):
 
 def vessel_out(vessel: Vessel) -> VesselOut:
     """Serialize lifecycle state from server time without writing during GET."""
-    from app.services.vessel_lifecycle import effective_vessel_status
+    from app.services.vessel_lifecycle import effective_vessel_status, operational_call
 
     output = VesselOut.model_validate(vessel)
     status = effective_vessel_status(vessel)
     # An explicitly finished call must be discoverable in history even when
     # the canonical row's manual status has not yet been reconciled.
-    last_call = max(vessel.calls, key=lambda call: call.id or 0, default=None)
+    last_call = operational_call(vessel)
     if status in {"Active", "Departing"} and last_call is not None and last_call.ended_at is not None:
         status = "Archived" if str(last_call.status).upper() == "ARCHIVED" else "Departed"
     agency_name = output.agency_name
@@ -921,6 +934,30 @@ def vessel_out(vessel: Vessel) -> VesselOut:
             "status": status,
         }
     )
+
+def vessel_rows_with_actuals(db: Session, vessels: list[Vessel]) -> list[VesselOut]:
+    """Attach recorded evidence only from each displayed vessel's latest call."""
+    from app.db.models.vessel_call import VesselCallActual
+    from app.services.vessel_lifecycle import operational_call
+    latest = {v.id: operational_call(v) for v in vessels}
+    confirmed = [c.id for c in latest.values() if c and c.status in {"ARRIVED", "SAILED"}]
+    recorded = {}
+    if confirmed:
+        for event in db.query(VesselCallActual).filter(VesselCallActual.call_id.in_(confirmed)):
+            fields = recorded.setdefault(event.call_id, {})
+            if event.event == "ATA":
+                fields.update(actual_arrival=event.occurred_at, arrival_timezone=event.port_timezone)
+            elif event.event == "ATD":
+                fields.update(actual_departure=event.occurred_at, departure_timezone=event.port_timezone)
+    output = []
+    for vessel in vessels:
+        serialized = vessel_out(vessel)
+        call = latest[vessel.id]
+        if call is not None and call.id in recorded:
+            serialized = serialized.model_copy(update=recorded[call.id])
+        output.append(serialized)
+    return output
+
 
 class VesselPublicOut(BaseModel):
     id: int
@@ -1020,16 +1057,13 @@ def _start_return_call(db: Session, vessel: Vessel, body, *, agent_id, agency_na
     # crew have rotated. MV JIM MING 82 came back and its new call arrived
     # carrying everyone from the two before it.
     #
-    # Clearing them loses no history. A finished call's roster lives in its own
-    # crew_assignments rows, which carry their own name, rank, HPID and
-    # eligibility rather than reading through to the manifest, and that is what
-    # the report and every historical view already read. The foreign key back to
-    # the manifest is ON DELETE SET NULL precisely so this is survivable.
+    # Detach the old manifest without deleting it: historical assignments keep
+    # their original manifest IDs and the next call starts with an empty roster.
     departed_manifest = db.query(VesselCrew).filter(
         VesselCrew.vessel_id == vessel.id
     ).all()
     for row in departed_manifest:
-        db.delete(row)
+        row.vessel_id = None
     db.flush()
     # And the count cached beside them. total_crew reads the roster when there
     # is one and falls back to this number when there is not, so a cleared
@@ -1065,6 +1099,8 @@ def create_vessel(body: VesselIn, current_user: User = Depends(get_current_user)
     if current_user.role not in ["agent", "superadmin"]:
         raise HTTPException(status_code=403, detail="Not authorized to create vessels")
     
+    if current_user.role == "agent":
+        verified_agent_for_voyage(db, current_user.id)
     resolved_agency = body.agency_name
     if not resolved_agency and current_user.role == "agent":
         if hasattr(current_user, "agent_profile") and current_user.agent_profile:
@@ -1113,6 +1149,37 @@ def create_vessel(body: VesselIn, current_user: User = Depends(get_current_user)
     
     return vessel
 
+
+def _correct_vessel_imo(db, vessel, proposed, body, actor):
+    if proposed == vessel.imo_number:
+        return
+    from app.db.models.shipping_company import VesselRoleClaim, CompanyAuditEvent
+    from app.services.company_fleet_identity import canonical_imo, lock_identity
+    from app.services.company_fleet_declarations import imo
+    try:
+        original_key = imo(str(vessel.imo_number or "").strip().upper().removeprefix("IMO").lstrip(" -"))
+    except ValueError:
+        original_key = None
+    # Use the same identity lock as claim admission before checking dependencies.
+    for key in sorted({key for key in (original_key, proposed) if key}):
+        lock_identity(db, key)
+    dependent = db.query(VesselRoleClaim.id).filter(
+        VesselRoleClaim.status.in_(["APPROVED", "AUTO_ACCEPTED", "REVOKED", "CORRECTED"]),
+        or_(VesselRoleClaim.vessel_id == vessel.id,
+            canonical_imo(func.regexp_replace(VesselRoleClaim.imo_number, "^IMO[ -]*", "", "i")) == original_key if original_key else False),
+    ).first()
+    if actor.role == "agent" and dependent:
+        raise HTTPException(status_code=409, detail="Company-linked vessel identity requires Super Admin correction")
+    if actor.role == "superadmin":
+        reason = (body.correction_reason or "").strip()
+        evidence = (body.evidence_reference or "").strip()
+        if len(reason) < 10 or not evidence:
+            raise HTTPException(status_code=422, detail="IMO correction requires a reason and evidence reference")
+        db.add(CompanyAuditEvent(actor_user_id=actor.id, target_type="vessel", target_id=vessel.id,
+            action="VESSEL_IMO_CORRECTED", before_state={"imo_number": vessel.imo_number},
+            after_state={"imo_number": proposed}, reason=reason, evidence_reference=evidence))
+    vessel.imo_number = proposed
+
 @router.patch("/{vessel_id}", response_model=VesselOut)
 def update_vessel(vessel_id: int, body: VesselIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if current_user.role not in {"agent", "superadmin"}:
@@ -1120,13 +1187,15 @@ def update_vessel(vessel_id: int, body: VesselIn, current_user: User = Depends(g
     vessel = db.query(Vessel).filter(Vessel.id == vessel_id).with_for_update().populate_existing().first()
     if not vessel:
         raise HTTPException(status_code=404, detail="Vessel not found")
+    require_agent_vessel_port(db, current_user, vessel)
     
     if current_user.role == "agent" and vessel.agent_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized to edit this vessel")
         
     _check_edit_revision(vessel, body.expected_revision)
+    proposed_imo = _canonical_master_imo(body.imo_number, vessel.imo_number)
+    _correct_vessel_imo(db, vessel, proposed_imo, body, current_user)
     vessel.name = body.name
-    vessel.imo_number = _canonical_master_imo(body.imo_number, vessel.imo_number)
     vessel.vessel_type = body.vessel_type
     vessel.berth_assignment = body.berth_assignment
     vessel.flag = body.flag
@@ -1161,16 +1230,31 @@ def get_vessels(current_user: User = Depends(get_current_user), db: Session = De
         collection="routes_vessels.get_vessels.0",
         label="Vessels",
     )
-    return [vessel_out(vessel) for vessel in vessels]
+    entitled = []
+    for vessel in vessels:
+        try:
+            require_agent_vessel_port(db, current_user, vessel)
+            entitled.append(vessel)
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+    return vessel_rows_with_actuals(db, entitled)
 
 @router.get("/public", response_model=List[VesselPublicOut])
 def get_public_vessels(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    port_code: Optional[str] = None,
+    port_id: Optional[int] = None,
 ):
     from app.db.models.port import Port
     from app.db.models.vessel_call import VesselCall
     from app.services.vessel_lifecycle import effective_vessel_status
+
+    selected_port = None
+    if port_code is not None or port_id is not None:
+        from app.api.v1.routes_ports import require_crew_port
+        selected_port = require_crew_port(db, port_id=port_id, port_value=port_code)
 
     # Where each vessel is. A vessel row carries no port of its own — the port
     # belongs to the call — so this is reported rather than filtered on, and the
@@ -1214,6 +1298,10 @@ def get_public_vessels(
         if status == "Archived":
             continue
         vessel_port_code, vessel_port_name = port_of.get(v.id, (None, None))
+        if selected_port is not None:
+            from app.api.v1.routes_ports import _same_port
+            if not _same_port(db, vessel_port_code, selected_port.code):
+                continue
         agency = v.agency_name
         if not agency and v.agent and hasattr(v.agent, "agent_profile") and v.agent.agent_profile:
             agency = v.agent.agent_profile.agency_name
@@ -1265,6 +1353,7 @@ def get_agent_vessel_call_history(
         .outerjoin(Vessel, VesselCall.vessel_id == Vessel.id)
         .filter(
             VesselCall.agency_id == agency_id,
+            agent_call_port_filter(db, current_user),
             or_(
                 VesselCall.ended_at.isnot(None),
                 VesselCall.status.in_(["DEPARTED", "ARCHIVED", "REASSIGNED"]),
@@ -1331,6 +1420,7 @@ def get_vessel_details(vessel_id: int, current_user: User = Depends(get_current_
     vessel = db.query(Vessel).filter(Vessel.id == vessel_id, Vessel.agent_id == current_user.id).first()
     if not vessel:
         raise HTTPException(status_code=404, detail="Vessel not found")
+    require_agent_vessel_port(db, current_user, vessel)
     return vessel_out(vessel)
 
 @router.get("/{vessel_id}/crew", response_model=List[CrewMemberOut])
@@ -1343,7 +1433,12 @@ def get_crew_manifest(vessel_id: int, current_user: User = Depends(get_current_u
     vessel = query.first()
     if not vessel:
         raise HTTPException(status_code=404, detail="Vessel not found")
+    require_agent_vessel_port(db, current_user, vessel)
 
+    return _roster_members(db, vessel.crew_manifest)
+
+
+def _roster_members(db: Session, manifest: list[VesselCrew]) -> list[CrewMemberOut]:
     # The reference lives on the assignment, not the manifest row. One query
     # for the whole roster rather than one per crew member.
     #
@@ -1352,7 +1447,6 @@ def get_crew_manifest(vessel_id: int, current_user: User = Depends(get_current_u
     # that call's identifier. Filtering on ended_at left a departed vessel's
     # roster with no references at all. Most recent assignment wins where a
     # manifest row has served more than one call.
-    manifest = vessel.crew_manifest
     refs = {}
     for crew_id, ref in (
         db.query(CrewAssignment.vessel_crew_id, CrewAssignment.public_ref)
@@ -1381,6 +1475,7 @@ def add_crew_member(vessel_id: int, body: CrewMemberIn, current_user: User = Dep
     )
     if not vessel:
         raise HTTPException(status_code=404, detail="Vessel not found")
+    require_agent_vessel_port(db, current_user, vessel)
     
     agent_profile = current_user.agent_profile
     port = agent_profile.assigned_port if agent_profile else None
@@ -1388,9 +1483,10 @@ def add_crew_member(vessel_id: int, body: CrewMemberIn, current_user: User = Dep
     name = " ".join((body.name or "").strip().split())
     if not name:
         raise HTTPException(status_code=422, detail="Crew name is required")
-    passport_number = normalize_passport_number(body.passport_number)
-    if not passport_number:
-        raise HTTPException(status_code=422, detail="Passport number is required")
+    try:
+        passport_number = validate_passport_number(body.passport_number)
+    except CrewIdentityConflict as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     try:
         nationality = normalize_nationality(body.nationality, strict=True)
     except ValueError as exc:
@@ -1493,7 +1589,7 @@ def add_crew_member(vessel_id: int, body: CrewMemberIn, current_user: User = Dep
     _refresh_vessel_crew_count(db, vessel)
     db.commit()
     db.refresh(crew)
-    return crew
+    return _roster_members(db, [crew])[0]
 
 @router.patch("/{vessel_id}/crew/{crew_id}/eligibility", response_model=CrewMemberOut)
 def update_crew_eligibility(
@@ -1514,6 +1610,7 @@ def update_crew_eligibility(
     else:
         raise HTTPException(status_code=403, detail="Only agents or superadmins can toggle eligibility")
 
+    require_agent_vessel_port(db, current_user, vessel)
     crew = db.query(VesselCrew).filter(VesselCrew.id == crew_id, VesselCrew.vessel_id == vessel.id).first()
     if not crew:
         raise HTTPException(status_code=404, detail="Crew member not found on this vessel")
@@ -1522,7 +1619,7 @@ def update_crew_eligibility(
     _sync_assignment_eligibility(db, vessel, crew)
     db.commit()
     db.refresh(crew)
-    return crew
+    return _roster_members(db, [crew])[0]
 
 class ShorePassValidityIn(BaseModel):
     shore_pass_valid_upto: Optional[datetime] = None
@@ -1573,6 +1670,7 @@ def set_vessel_shore_pass_validity(
             detail="Only agents or superadmins can set shore pass validity",
         )
 
+    require_agent_vessel_port(db, current_user, vessel)
     vessel.shore_pass_valid_upto = body.shore_pass_valid_upto
 
     crew_query = db.query(VesselCrew).filter(VesselCrew.vessel_id == vessel.id)
@@ -1619,6 +1717,7 @@ def update_crew_member(
     else:
         raise HTTPException(status_code=403, detail="Only agents or superadmins can update crew members")
 
+    require_agent_vessel_port(db, current_user, vessel)
     crew = db.query(VesselCrew).filter(VesselCrew.id == crew_id, VesselCrew.vessel_id == vessel.id).first()
     if not crew:
         raise HTTPException(status_code=404, detail="Crew member not found on this vessel")
@@ -1644,7 +1743,7 @@ def update_crew_member(
 
     db.commit()
     db.refresh(crew)
-    return crew
+    return _roster_members(db, [crew])[0]
 
 
 @router.delete("/{vessel_id}/assignment", response_model=RosterUnlinkOut)
@@ -1664,6 +1763,7 @@ def unlink_vessel_from_agent(
     if not vessel:
         # Missing and somebody else's vessel are intentionally indistinguishable.
         raise HTTPException(status_code=404, detail="Vessel not found")
+    require_agent_vessel_port(db, current_user, vessel)
 
     from app.db.models.agent_roster_event import AgentRosterEvent
     from app.services.historical_context import finish_vessel_call
@@ -1709,6 +1809,7 @@ def unlink_crew_from_vessel(
         )
     if not vessel:
         raise HTTPException(status_code=404, detail="Vessel not found")
+    require_agent_vessel_port(db, current_user, vessel)
 
     crew = db.query(VesselCrew).filter(
         VesselCrew.id == crew_id,
@@ -1729,7 +1830,7 @@ def unlink_crew_from_vessel(
         subject_hpid=crew.hp_id,
     ))
     end_manifest_assignment(db, crew)
-    db.delete(crew)
+    crew.vessel_id = None
     _refresh_vessel_crew_count(db, vessel)
     db.commit()
     return RosterUnlinkOut(

@@ -83,13 +83,16 @@ class LoginAttemptLimitTests(unittest.TestCase):
 
         with self.assertRaises(HTTPException) as error:
             self.attempt("wrong")
-        self.assertEqual(error.exception.status_code, 429)
+        self.assertEqual(error.exception.status_code, 401)
+        self.db.refresh(self.user)
+        self.assertEqual(self.user.failed_auth_attempts, attempt_limits.MAX_FAILED_ATTEMPTS)
+        self.assertIsNotNone(self.user.auth_locked_until)
 
         # The lockout holds against the real password too, so landing on the
         # last guess wins nothing.
         with self.assertRaises(HTTPException) as error:
             self.attempt(PASSWORD)
-        self.assertEqual(error.exception.status_code, 429)
+        self.assertEqual(error.exception.status_code, 401)
 
     def test_a_wrong_password_and_an_unknown_account_look_the_same(self):
         """A 401 must not say whether the address exists."""
@@ -113,7 +116,7 @@ class LoginAttemptLimitTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as error:
             routes_auth.login(
                 body=SimpleNamespace(email=self.email, password="wrong"), db=self.db)
-        self.assertEqual(error.exception.status_code, 429)
+        self.assertEqual(error.exception.status_code, 401)
 
     def test_a_successful_login_clears_the_counter(self):
         with self.assertRaises(HTTPException):
@@ -136,7 +139,7 @@ class LoginAttemptLimitTests(unittest.TestCase):
             with self.assertRaises(HTTPException) as error:
                 routes_auth.login_unified(
                     body=SimpleNamespace(email=self.email, password="wrong"), db=self.db)
-        self.assertEqual(error.exception.status_code, 429)
+        self.assertEqual(error.exception.status_code, 401)
 
 
 class DriverLoginAttemptLimitTests(unittest.TestCase):
@@ -179,7 +182,7 @@ class DriverLoginAttemptLimitTests(unittest.TestCase):
                 asyncio.run(routes_drivers.driver_login(
                     body=SimpleNamespace(email=self.email, password="wrong"),
                     db=self.db))
-        self.assertEqual(error.exception.status_code, 429)
+        self.assertEqual(error.exception.status_code, 401)
         self.db.refresh(self.driver)
         self.assertIsNotNone(self.driver.auth_locked_until)
 

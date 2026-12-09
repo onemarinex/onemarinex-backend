@@ -11,6 +11,7 @@ class BookingStatus(str, enum.Enum):
     PENDING_PROVIDER_RESPONSE = "pending_provider_response"
     PROVIDER_ACCEPTED = "provider_accepted"
     PROVIDER_REJECTED = "provider_rejected"
+    SERVICE_UNAVAILABLE = "service_unavailable"
     DRIVER_ASSIGNED = "driver_assigned"
     DRIVER_ACCEPTED = "driver_accepted"
     ON_TRIP = "on_trip"
