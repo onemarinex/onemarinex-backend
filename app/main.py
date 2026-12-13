@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.openapi.models import OAuthFlows as OAuthFlowsModel
 from fastapi.openapi.utils import get_openapi
+from app.db.handoff_schema import ensure_handoff_schema
 from app.db.fleet_schema import ensure_fleet_schema, fleet_guards_ready
 import logging
 import logging.handlers
@@ -200,6 +201,8 @@ scheduler = BackgroundScheduler()
 def on_startup():
     # Base is already linked to all models via app/db/base.py imports
     Base.metadata.create_all(bind=engine)
+    with ddl_transaction() as connection:
+        ensure_handoff_schema(connection)
     ensure_legacy_schema_columns()
     ensure_expense_bill_columns()
     ensure_chat_message_columns()

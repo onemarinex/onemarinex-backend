@@ -18,6 +18,19 @@ New *tables* need no guard: `Base.metadata.create_all()` runs at startup and
 creates any table that is missing. It never `ALTER`s one that exists, which is
 why columns need the guards.
 
+## Checking the December startup repair
+
+On PostgreSQL, `ensure_handoff_schema` installs the missing transfer, provider
+and reset fields, updates the booking enum and pending crew identity index,
+and allows a crew record without a vessel. Installing the reset counters
+expires outstanding legacy codes once. A later restart preserves new codes.
+
+Verify the startup schema check and the deployed commit together. A healthy
+response can come from the previous release after an automatic rollback.
+Startup guards leave `alembic_version` unchanged. Before replaying older
+revisions, rehearse on a restored copy and verify the backup. Never stamp
+head based on the startup check alone.
+
 ## Running migrations
 
 ```bash
