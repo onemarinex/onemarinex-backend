@@ -93,6 +93,7 @@ def _agent_may_handle(db: Session, current_user, sos: CrewSos) -> bool:
 def list_sos_requests(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    port_id: Optional[int] = None,
 ):
     if current_user.role not in {"superadmin", "agent"}:
         raise HTTPException(status_code=403, detail="Only superadmins or agents can view SOS")
@@ -114,6 +115,9 @@ def list_sos_requests(
             collection="routes_sos.list_sos_requests.1",
             label="Sos requests",
         )
+
+    if port_id is not None:
+        sos_list = [sos for sos in sos_list if sos.port_id == port_id]
 
     port_clocks = {key: strict_port_timezone(db, port_id=key[0], port_name=key[1]) for key in {(s.port_id, s.port_name) for s in sos_list}}
     return [
@@ -274,13 +278,14 @@ def get_sos_timeline(
     sos_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    port_id: Optional[int] = None,
 ):
     """Ordered timeline of an SOS request's lifecycle for the admin view."""
     if current_user.role not in {"superadmin", "agent"}:
         raise HTTPException(status_code=403, detail="Only superadmins or agents can view SOS")
 
     sos = db.query(CrewSos).filter(CrewSos.id == sos_id).first()
-    if not sos:
+    if not sos or (port_id is not None and sos.port_id != port_id):
         raise HTTPException(status_code=404, detail="SOS request not found")
 
     if not _agent_may_handle(db, current_user, sos):

@@ -42,6 +42,7 @@ def _entitled(profile: AgentProfile, port: Port) -> bool:
 
 def correct_call_agency(
     db: Session, *, call_id: int, to_agency_id: int, to_port_id: Optional[int], reason: str, actor: User,
+    expected_revision: int, evidence_reference: str,
 ) -> CallAgencyCorrection:
     reason = (reason or "").strip()
     if len(reason) < 10:
@@ -49,6 +50,12 @@ def correct_call_agency(
     call = db.query(VesselCall).filter(VesselCall.id == call_id).with_for_update().populate_existing().first()
     if call is None:
         raise HTTPException(status_code=404, detail="Port call not found")
+    revision = db.query(CallAgencyCorrection).filter_by(vessel_call_id=call_id).count()
+    if expected_revision != revision:
+        raise HTTPException(409, "The call agency changed. Reload before correcting it.")
+    evidence_reference = (evidence_reference or "").strip()
+    if not evidence_reference:
+        raise HTTPException(422, "Provide the evidence reference for this correction.")
     target = db.query(AgentProfile).filter(AgentProfile.id == to_agency_id).first()
     target_user = db.get(User, target.user_id) if target else None
     if target is None or target_user is None or target_user.role != "agent":
@@ -72,7 +79,7 @@ def correct_call_agency(
         raise HTTPException(status_code=409, detail="The call already has this agency and port")
 
     from_agency, from_port = call.agency_id, call.port_id
-    previous = {"call": {
+    previous = {"expected_revision": revision, "evidence_reference": evidence_reference, "call": {
         "agency_id": from_agency, "agency_name": call.agency_name, "port_id": from_port,
         "port_name": call.port_name, "port_timezone": call.port_timezone,
     }}

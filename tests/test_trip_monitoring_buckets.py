@@ -81,6 +81,16 @@ class TripMonitoringBucketTests(unittest.TestCase):
         self.trans.rollback()
         self.connection.close()
 
+    def test_stored_final_fare_survives_monitoring_projection_including_zero(self):
+        for value in (0, 125):
+            trip = self.add_trip(BookingStatus.COMPLETED)
+            trip.final_fare = value
+            self.db.flush()
+            result = get_trip_monitoring(db=self.db, current_user=self.agent_user)
+            row = next(row for row in result.completed if row.booking_id == trip.booking_id)
+            self.assertEqual(row.final_fare, value)
+            self.assertEqual(row.estimated_price, 100)
+
     def add_trip(self, status, created_at=None):
         trip = CabBooking(
             vessel_id=self.fixture_call.vessel_id,
@@ -142,6 +152,7 @@ class TripMonitoringBucketTests(unittest.TestCase):
     def test_cancelled_trips_are_not_shown(self):
         self.add_trip(BookingStatus.CANCELLED)
         self.add_trip(BookingStatus.PROVIDER_REJECTED)
+        self.add_trip(BookingStatus.SERVICE_UNAVAILABLE)
 
         self.assertEqual(self.buckets(), {"ongoing": 0, "requested": 0, "completed": 0})
 
@@ -299,3 +310,95 @@ class TripMonitoringIdentifierTests(unittest.TestCase):
                 CrewProfile.hpid == self.legacy_hpid).one().id},
         )
         self.assertEqual(self._crew_payload().reference, "")
+
+
+class TripMonitoringFrozenZoneTests(unittest.TestCase):
+    """RC-D-M14-05: a booking keeps the zone it was booked in after a registry edit.
+
+    Before, these lists derived the zone from the port name against the current
+    registry, so moving London to UTC re-zoned every past London booking. A
+    booking that froze no zone now reports None (unknown), never the registry.
+    """
+
+    # Reuse only the fixture, not the bucket tests, so those do not run twice.
+    add_trip = TripMonitoringBucketTests.add_trip
+    tearDown = TripMonitoringBucketTests.tearDown
+
+    def setUp(self):
+        TripMonitoringBucketTests.setUp(self)
+        from app.db.models.port_rule import PortRule
+
+        self.port = _uniq("London")
+        self.rule = PortRule(port_name=self.port, timezone="Europe/London")
+        self.db.add(self.rule)
+        self.db.flush()
+
+    def book(self, snapshot=None):
+        trip = self.add_trip(BookingStatus.COMPLETED)
+        trip.port = self.port
+        trip.quote_snapshot = snapshot
+        self.db.flush()
+        return trip
+
+    def monitored(self):
+        rows = get_trip_monitoring(db=self.db, current_user=self.agent_user).completed
+        return {row.booking_id: row.port_timezone for row in rows}
+
+    def sa_bookings(self):
+        from app.api.v1.routes_superadmin import track_cab_bookings
+
+        rows = track_cab_bookings(
+            status=None, port_id=None, provider_id=None, provider_type=None,
+            date_from=datetime.utcnow() - timedelta(minutes=5), date_to=None,
+            db=self.db, current_user=SimpleNamespace(id=0, role="superadmin"),
+        )
+        return {row["booking_id"]: row["port_timezone"] for row in rows}
+
+    def sa_magic_links(self, *trips):
+        from app.api.v1.routes_superadmin import track_magic_links
+        from app.db.models.driver_magic_link import DriverMagicLink
+
+        for trip in trips:
+            self.db.add(DriverMagicLink(
+                booking_id=trip.id, token=_uniq("tok"), itinerary_stops=[],
+            ))
+        self.db.flush()
+        rows = track_magic_links(
+            search=None, db=self.db, current_user=SimpleNamespace(id=0, role="superadmin")
+        )
+        return {row["booking_id"]: row["port_timezone"] for row in rows}
+
+    def test_historical_booking_keeps_its_zone_after_registry_change(self):
+        london = self.book({"port_timezone": "Europe/London"})
+        legacy = self.book()  # froze nothing: unknown, not the current registry
+        self.rule.timezone = "UTC"
+        self.db.flush()
+        utc = self.book({"port_timezone": "UTC"})
+
+        expected = {
+            london.booking_id: "Europe/London",
+            utc.booking_id: "UTC",
+            legacy.booking_id: None,
+        }
+        for listing in (
+            self.monitored(), self.sa_bookings(), self.sa_magic_links(london, utc, legacy)
+        ):
+            self.assertEqual({key: listing[key] for key in expected}, expected)
+
+    def test_call_zone_is_used_when_the_quote_froze_none(self):
+        self.fixture_call.port_timezone = "Europe/London"
+        trip = self.book({"fare": 100})
+        self.rule.timezone = "UTC"
+        self.db.flush()
+
+        self.assertEqual(self.monitored()[trip.booking_id], "Europe/London")
+        self.assertEqual(self.sa_bookings()[trip.booking_id], "Europe/London")
+
+    def test_explicit_null_quote_zone_overrides_the_call_zone(self):
+        self.fixture_call.port_timezone = "Europe/London"
+        trip = self.book({"port_timezone": None})
+        self.db.flush()
+
+        self.assertIsNone(self.monitored()[trip.booking_id])
+        self.assertIsNone(self.sa_bookings()[trip.booking_id])
+        self.assertIsNone(self.sa_magic_links(trip)[trip.booking_id])

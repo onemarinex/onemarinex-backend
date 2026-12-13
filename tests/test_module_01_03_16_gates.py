@@ -85,6 +85,8 @@ class _Rolled(unittest.TestCase):
         self.connection = engine.connect()
         self.trans = self.connection.begin()
         self.db = Session(bind=self.connection, join_transaction_mode="create_savepoint")
+        from tests.context_fixtures import registered_port
+        self.scope_port = registered_port(self.db, name="Test")
         self.admin = self.user("superadmin")
         self.agent = self.user("agent")
         self.other = self.user("agent")
@@ -115,7 +117,7 @@ class _Rolled(unittest.TestCase):
         self.db.add(vessel)
         self.db.flush()
         call = VesselCall(vessel_id=vessel.id, agency_id=self.profile.id, vessel_name=vessel.name,
-                          agency_name=self.profile.agency_name, port_name="port_test", status=status,
+                          agency_name=self.profile.agency_name, port_name=self.scope_port.code, port_id=self.scope_port.id, port_timezone="Asia/Kolkata", status=status,
                           eta=vessel.eta, etd=vessel.etd, started_at=started or NOW - timedelta(days=1))
         self.db.add(call)
         self.db.flush()
@@ -296,11 +298,14 @@ class ConcurrentMasterCreation(unittest.TestCase):
         number = _imo()
         users = []
         with Session(engine) as db:
+            from tests.context_fixtures import registered_port
+            port = registered_port(db, name=_uniq("Concurrent Port"))
+            port_id, port_code = port.id, port.code
             for _ in range(2):
                 u = User(email=_uniq("agent") + "@example.com", hashed_password="x", role="agent")
                 db.add(u)
                 db.flush()
-                db.add(AgentProfile(user_id=u.id, agency_name=_uniq("Agency"), location="Port", assigned_port="port_test"))
+                db.add(AgentProfile(user_id=u.id, agency_name=_uniq("Agency"), location="Port", assigned_port=port_code))
                 users.append(u.id)
             db.commit()
         results, barrier = [], threading.Barrier(2)
@@ -335,4 +340,8 @@ class ConcurrentMasterCreation(unittest.TestCase):
                     db.query(Vessel).filter(Vessel.id.in_(ids)).delete(synchronize_session=False)
                 db.query(AgentProfile).filter(AgentProfile.user_id.in_(users)).delete(synchronize_session=False)
                 db.query(User).filter(User.id.in_(users)).delete(synchronize_session=False)
+                from app.db.models.port import Port
+                from app.db.models.port_rule import PortRule
+                db.query(PortRule).filter_by(port_name=port_code).delete(synchronize_session=False)
+                db.query(Port).filter_by(id=port_id).delete(synchronize_session=False)
                 db.commit()

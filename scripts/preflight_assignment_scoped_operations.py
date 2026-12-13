@@ -261,6 +261,22 @@ def _is_blocking_finding(name: str, *, strict_historical: bool) -> bool:
     return strict_historical or name not in DEFERRED_HISTORICAL_CHECKS
 
 
+def _has_unique_booking_link(connection) -> bool:
+    # create_all and the migration name this index differently. Require the
+    # actual guarantee for every booking, independent of the index name.
+    return connection.execute(text("""
+        SELECT EXISTS (
+            SELECT 1
+            FROM pg_index i
+            JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+            WHERE i.indrelid = 'driver_magic_links'::regclass
+              AND a.attname = 'booking_id' AND NOT a.attisdropped
+              AND i.indisunique AND i.indisvalid AND i.indisready
+              AND i.indnkeyatts = 1 AND i.indpred IS NULL
+        )
+    """)).scalar_one()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -410,9 +426,6 @@ def main(argv=None):
         assignment_indexes = {
             row["name"] for row in inspector.get_indexes("crew_assignments")
         }
-        link_indexes = {
-            row["name"] for row in inspector.get_indexes("driver_magic_links")
-        }
         shore_pass_indexes = {
             row["name"] for row in inspector.get_indexes("shore_passes")
         }
@@ -438,6 +451,8 @@ def main(argv=None):
             else set()
         )
         if assignment_scoped_applied:
+            if not _has_unique_booking_link(connection):
+                failures.append("missing full unique index on driver_magic_links.booking_id")
             required = {"client_idempotency_key", "request_fingerprint"}
             if not required.issubset(columns):
                 failures.append("cab booking idempotency columns are missing")
@@ -461,7 +476,6 @@ def main(argv=None):
                     "uq_crew_assignments_active_pending_passport",
                     assignment_indexes,
                 ),
-                ("uq_driver_magic_links_booking_id", link_indexes),
                 ("ix_shore_passes_crew_assignment_id", shore_pass_indexes),
                 ("ix_shore_passes_vessel_call_id", shore_pass_indexes),
                 ("ix_crew_sos_notes_author_user_id", sos_note_indexes),

@@ -159,8 +159,8 @@ def _payload_link(db, world, otp_verified):
 
 def test_pre_otp_payload_is_minimal(db, world):
     payload = mls.serialize_magic_link_bearer_payload(_payload_link(db, world, False))
-    assert set(payload) == {"booking_id", "booking_status", "otp_verified", "port_timezone", "pickup", "itinerary"}
-    assert [s["type"] for s in payload["itinerary"]] == ["pickup"]
+    assert set(payload) == {"branding", "description", "instruction", "status", "otp_verified"}
+    assert payload["status"] == "verification_required"
     assert payload["otp_verified"] is False
 
 
@@ -205,3 +205,29 @@ def test_revocation_beats_the_ongoing_trip_grace():
     with pytest.raises(HTTPException) as caught:
         mls.assert_link_usable(link)
     assert "revoked" in caught.value.detail
+
+def test_prestart_replacement_rotates_link_and_retains_terms(db, world):
+    _assign(db, world, world.drivers[0])
+    old = _link(db, world).token
+    _link(db, world).otp_verified_at = datetime.now(timezone.utc)
+    db.commit()
+    _assign(db, world, world.drivers[1])
+    db.refresh(world.booking)
+    assert world.booking.assigned_driver_id == world.drivers[1].id
+    assert _link(db, world).token != old
+    assert _link(db, world).otp_verified_at is None
+    assert float(world.booking.estimated_price) == 100
+    with pytest.raises(HTTPException) as stale:
+        mls.get_magic_link_by_token(db, old)
+    assert stale.value.status_code == 404
+
+
+def test_started_trip_replacement_is_rejected(db, world):
+    _assign(db, world, world.drivers[0])
+    old = _link(db, world).token
+    world.booking.started_at = datetime.now(timezone.utc)
+    db.commit()
+    with pytest.raises(HTTPException):
+        _assign(db, world, world.drivers[1])
+    assert _link(db, world).token == old
+    assert world.booking.assigned_driver_id == world.drivers[0].id

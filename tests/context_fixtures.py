@@ -43,3 +43,21 @@ def immutable_call(db, vessel, agency_id):
             db.add(assignment)
             db.flush()
     return call
+
+
+def registered_port(db, *, name, timezone="Asia/Kolkata"):
+    """A reviewed registry/timezone context for positive operational fixtures."""
+    from app.db.models.port import Port
+    from app.db.models.port_rule import PortRule
+    from app.services.port_identity import canonical_port_key
+    key = canonical_port_key(name)
+    port = db.query(Port).filter_by(canonical_key=key).first()
+    if port is None:
+        port = Port(name=name, is_active=True, crew_visible=True)
+        db.add(port)
+        db.flush()
+    rule = db.query(PortRule).filter_by(port_name=port.code).first()
+    if rule is None:
+        db.add(PortRule(port_name=port.code, timezone=timezone))
+        db.flush()
+    return port

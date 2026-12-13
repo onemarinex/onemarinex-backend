@@ -161,7 +161,7 @@ class WelfareHTTP(unittest.TestCase):
         from app.db.models.port_rule import PortRule
         from app.services.welfare_publication import activate, freeze_next_month
 
-        self.db.add(PortRule(port_name=self.port.name, timezone="Asia/Kolkata"))
+        self.db.query(PortRule).filter_by(port_name=self.port.name).one().timezone = "Asia/Kolkata"
         self.db.flush()
         activate(self.db, datetime(2026, 9, 15, tzinfo=timezone.utc))
         self.db.commit()

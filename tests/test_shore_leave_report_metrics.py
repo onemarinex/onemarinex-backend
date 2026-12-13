@@ -31,6 +31,7 @@ from app.api.v1.routes_agents import shore_leave_report
 from app.db.models.agent_profile import AgentProfile
 from app.db.models.cab_booking import BookingStatus, CabBooking
 from app.db.models.crew_profile import CrewProfile
+from app.db.models.port import Port
 from app.db.models.port_rule import PortRule
 from app.db.models.shore_pass import ShorePass
 from app.db.models.user import User
@@ -68,13 +69,16 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         )
         self.db.add(self.agent_user)
         self.db.flush()
+        self.port = Port(name="Test Report Harbour", is_active=True)
+        self.db.add(self.port)
+        self.db.flush()
         self.agent_profile = AgentProfile(
             user_id=self.agent_user.id,
             agency_name="Test Agency",
             location="Test Port",
-            assigned_port="test_report_harbour",
+            assigned_port=self.port.code,
         )
-        self.db.add_all([self.agent_profile, PortRule(port_name="test_report_harbour", timezone="Asia/Kolkata")])
+        self.db.add_all([self.agent_profile, PortRule(port_name=self.port.name, timezone="Asia/Kolkata")])
         self.db.flush()
 
         # The report covers the whole port call, so the call needs dates that
@@ -92,7 +96,9 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         # A report fixture represents a known historical call even when it
         # has no crew/activity; a GET must never manufacture a departed call.
         call = immutable_call(self.db, self.vessel, self.agent_profile.id)
-        call.port_name = "test_report_harbour"
+        call.port_id = self.port.id
+        call.port_name = self.port.code
+        call.port_timezone = "Asia/Kolkata"
         self.db.flush()
 
         self.agent = SimpleNamespace(
@@ -663,12 +669,10 @@ class ResolvedSafetyRecordTests(ShoreLeaveAverageTests):
 
 
 class SeatsTakenTests(ShoreLeaveAverageTests):
-    """Crew a booking paid for but named nowhere still went ashore.
+    """Anonymous seats never create named crew movement.
 
-    Most of a manifest has no HeyPorts account, and `crew_member_ids` is only
-    filled in when the booking crew typed their shipmates' IDs by hand. Counting
-    only the people the system could name reported two crew ashore against two
-    four-seat cabs, which is the KR & Sons defect: eight seats, two names.
+    Capacity can exceed the named passengers. Only crew resolved on this call
+    contribute to shore-leave counts, returns, utilisation and duration.
     """
 
     def test_a_four_seat_cab_puts_four_ashore(self):
@@ -678,7 +682,7 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         result = self.report()
 
-        self.assertEqual(result.crew_went_ashore, 4)
+        self.assertEqual(result.crew_went_ashore, 1)
 
     def test_the_unnamed_seats_come_back_when_the_trip_completes(self):
         booker = self.crew()
@@ -687,12 +691,12 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         result = self.report()
 
-        self.assertEqual(result.returned_safely, 4)
+        self.assertEqual(result.returned_safely, 1)
         self.assertEqual(result.still_ashore, 0)
         self.assertTrue(result.all_returned)
 
     def test_the_kr_and_sons_shape(self):
-        """Two completed four-seat cabs on a 24-crew ship: eight ashore."""
+        """Two named bookers on a 24-crew ship stay two named movements."""
         for _ in range(2):
             self.trip_for(self.crew(), started=_at(10), completed=_at(13), seats=4)
         for _ in range(22):
@@ -701,17 +705,13 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
         result = self.report()
 
         self.assertEqual(result.crew_onboard, 24)
-        self.assertEqual(result.crew_went_ashore, 8)
-        self.assertEqual(result.returned_safely, 8)
+        self.assertEqual(result.crew_went_ashore, 2)
+        self.assertEqual(result.returned_safely, 2)
         self.assertEqual(result.completed_trips, 2)
-        self.assertEqual(result.shore_leave_utilisation_pct, 33)
+        self.assertEqual(result.shore_leave_utilisation_pct, 8)
 
     def test_seats_carry_the_trips_own_time_into_the_average(self):
-        """Four people in a cab for two hours is four two-hour departures.
-
-        Not one — the average answers "how long was a crew member ashore", so
-        every seat has to bring its own time or the figure means nothing.
-        """
+        """The named booker's two-hour journey is not multiplied by capacity."""
         booker = self.crew()
 
         self.trip_for(booker, started=_at(10), completed=_at(12), seats=4)
@@ -731,8 +731,8 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         result = self.report()
 
-        self.assertEqual(result.crew_went_ashore, 3)
-        self.assertEqual(result.still_ashore, 3)
+        self.assertEqual(result.crew_went_ashore, 1)
+        self.assertEqual(result.still_ashore, 1)
         self.assertFalse(result.all_returned)
 
     def test_a_running_trip_with_no_reach_event_is_neither_ashore_nor_returned(self):
@@ -764,7 +764,7 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         result = self.report()
 
-        self.assertEqual(result.returned_safely, 3)
+        self.assertEqual(result.returned_safely, 1)
         self.assertEqual(result.still_ashore, 0)
         self.assertTrue(result.all_returned)
 
@@ -810,7 +810,7 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
         self.assertEqual(result.crew_went_ashore, 4)
 
     def test_utilisation_never_exceeds_the_whole_crew(self):
-        """Seats count journeys, so a crew riding twice can outnumber itself."""
+        """Repeated bookings do not turn one identified crew member into extra people."""
         booker = self.crew()
 
         self.trip_for(booker, started=_at(8), completed=_at(9), seats=4)
@@ -818,7 +818,7 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         result = self.report()
 
-        self.assertGreater(result.crew_went_ashore, result.eligible_for_shore_leave)
+        self.assertEqual(result.crew_went_ashore, 1)
         self.assertEqual(result.shore_leave_utilisation_pct, 100)
 
 

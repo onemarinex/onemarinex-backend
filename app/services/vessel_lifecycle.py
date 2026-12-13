@@ -61,16 +61,23 @@ def _aware_utc(value: Optional[datetime]) -> Optional[datetime]:
     return value.astimezone(timezone.utc)
 
 
+def operational_call(vessel: Vessel) -> Optional[VesselCall]:
+    """Prefer the open call, then the most recent historical event period."""
+    return max(getattr(vessel, "calls", ()), key=lambda row: (
+        row.ended_at is None,
+        _aware_utc(row.started_at) or _aware_utc(row.created_at) or datetime.min.replace(tzinfo=timezone.utc),
+        row.id or 0,
+    ), default=None)
+
+
 def effective_vessel_status(
     vessel: Vessel,
     *,
     now: Optional[datetime] = None,
 ) -> str:
-    if str(vessel.status or "").strip().lower() == "scheduled":
-        return "Scheduled"
     if str(vessel.status or "").strip().lower() == "archived":
         return "Archived"
-    latest = max(getattr(vessel, "calls", ()), key=lambda row: row.id or 0, default=None)
+    latest = operational_call(vessel)
     if latest is not None and latest.ended_at is None:
         if latest.status == "SCHEDULED":
             return "Scheduled"
@@ -78,6 +85,8 @@ def effective_vessel_status(
             return "Active"
     if latest is not None and latest.status == "SAILED":
         return "Departed"
+    if latest is None and str(vessel.status or "").strip().lower() == "scheduled":
+        return "Scheduled"
     etd = _aware_utc(vessel.etd)
     if etd is None:
         # Legacy rows may have a reviewed manual state but no ETD to derive

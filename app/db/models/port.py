@@ -22,7 +22,6 @@ class Port(Base):
 
 
 @event.listens_for(Port, "before_insert")
-@event.listens_for(Port, "before_update")
 def _set_port_canonical_key(_mapper, _connection, target: Port) -> None:
     target.canonical_key = canonical_port_key(target.name or target.code)
-    target.code = canonical_port_code(target.name or target.code)
+    target.code = canonical_port_code(target.canonical_key)

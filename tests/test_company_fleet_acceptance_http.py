@@ -540,7 +540,8 @@ class FleetAcceptanceHTTP(unittest.TestCase):
         book = Workbook()
         sheet = book.active
         sheet.append(list(reversed(LABELS)))
-        for start, end in (("2025-01-01", "2025-07-01"), ("2025-07-01", "2026-01-01")):
+        # Adjacent date-only tenures use inclusive final calendar dates.
+        for start, end in (("2025-01-01", "2025-06-30"), ("2025-07-01", "2025-12-31")):
             sheet.append(
                 list(
                     reversed(

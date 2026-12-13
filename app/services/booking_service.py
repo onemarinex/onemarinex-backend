@@ -43,6 +43,7 @@ STATUS_LABELS = {
     BookingStatus.PENDING_PROVIDER_RESPONSE: "Pending Provider Response",
     BookingStatus.PROVIDER_ACCEPTED: "Provider Accepted",
     BookingStatus.PROVIDER_REJECTED: "Provider Rejected",
+    BookingStatus.SERVICE_UNAVAILABLE: "Service Unavailable",
     BookingStatus.DRIVER_ASSIGNED: "Driver Assigned",
     BookingStatus.DRIVER_ACCEPTED: "Driver Accepted",
     BookingStatus.ON_TRIP: "On Trip",
@@ -215,6 +216,7 @@ def get_eligible_providers_for_ride(
             AggregatorProfile.operating_port_id == port.id,
             AggregatorProfile.provider_type.in_(provider_types),
             func.lower(func.coalesce(AggregatorProfile.status, "")) == "active",
+            AggregatorProfile.crew_requests_enabled.is_(True),
         )
         .all()
     )
@@ -252,7 +254,7 @@ def is_provider_eligible_for_booking(
     if (provider.provider_type or "") not in provider_types:
         return False
 
-    if (provider.status or "").strip().lower() != "active":
+    if (provider.status or "").strip().lower() != "active" or not provider.crew_requests_enabled:
         return False
 
     port = resolve_port(db, booking.port)
@@ -378,13 +380,56 @@ def get_booking_by_identifier(db: Session, booking_identifier: str) -> CabBookin
 
 
 def _booking_port_timezone(booking: CabBooking) -> Optional[str]:
-    from sqlalchemy import inspect
-    from app.services.port_time import strict_port_timezone
+    snapshot = getattr(booking, "quote_snapshot", None) or {}
+    call_zone = None
+    if not isinstance(snapshot, dict) or "port_timezone" not in snapshot:
+        call = getattr(booking, "vessel_call", None)
+        call_zone = getattr(call, "port_timezone", None) if call is not None else None
+    return frozen_port_timezone(snapshot, call_zone)
 
-    state = inspect(booking, raiseerr=False)  # None for an unmapped stand-in
-    session = state.session if state is not None else None
-    return strict_port_timezone(session, port_name=booking.port) if session is not None and booking.port else None
 
+def frozen_port_timezone(snapshot: Any, call_zone: Optional[str]) -> Optional[str]:
+    """A booking's zone as frozen at booking: quote snapshot, else its call's snapshot.
+
+    Takes raw column values so list endpoints can resolve it per row without
+    loading relationships. ``snapshot`` may arrive as JSON text from raw SQL.
+    """
+    import json
+    from app.services.port_time import validate_timezone_name
+    if isinstance(snapshot, str):
+        try:
+            snapshot = json.loads(snapshot)
+        except ValueError:
+            snapshot = None
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    zone = snapshot["port_timezone"] if "port_timezone" in snapshot else call_zone
+    try:
+        return validate_timezone_name(zone if isinstance(zone, str) else "")
+    except ValueError:
+        return None
+
+
+
+def booking_timestamp_projection(booking: CabBooking) -> Dict[str, Any]:
+    """A trusted legacy import may explicitly mark an instant's provenance UNKNOWN.
+
+    Ordinary UTCDateTime storage is known UTC. Never infer unknown provenance
+    from a missing zone, nor overwrite the retained original timestamp on read.
+    """
+    import json
+    snapshot = booking.quote_snapshot or {}
+    if isinstance(snapshot, str):
+        try:
+            snapshot = json.loads(snapshot)
+        except (ValueError, TypeError):
+            snapshot = {}
+    provenance = snapshot.get("timestamp_provenance", {}) if isinstance(snapshot, dict) else {}
+    if not isinstance(provenance, dict):
+        provenance = {}
+    fields = ("created_at", "updated_at", "scheduled_time")
+    review = [field for field in fields if provenance.get(field) == "UNKNOWN"]
+    return {**{field: None if field in review else getattr(booking, field, None) for field in fields},
+            "timestamp_review_required": review}
 
 def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> Dict[str, Any]:
     provider = booking.provider or (
@@ -483,9 +528,7 @@ def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> 
         } if booking.final_return_at else None,
         **({"otp": booking.otp} if viewer and viewer.role == "crew" and booking.crew and booking.crew.user_id == viewer.id else {}),
         "helpline_number": booking.helpline_number or booking.agent_number,
-        "scheduled_time": booking.scheduled_time,
-        "created_at": booking.created_at,
-        "updated_at": booking.updated_at,
+        **booking_timestamp_projection(booking),
         "itinerary_stops": itinerary_stops,
         "tracking_available": tracking_available,
     }
@@ -699,7 +742,16 @@ def decline_booking(db: Session, booking_identifier: str, user: User) -> Dict[st
     outstanding_ids = original_offer_ids(db, booking.id) - rejected_provider_ids
     remaining = [p for p in eligible_providers if p.id in outstanding_ids]
 
-    if not remaining:
+    if not remaining and outstanding_ids:
+        booking.status = BookingStatus.SERVICE_UNAVAILABLE
+        booking.provider_response_status = "service_unavailable"
+        booking.provider_response_at = now
+        db.add(BookingTimeline(
+            booking_id=booking.id, event_type="SERVICE_UNAVAILABLE", actor_id=profile.id,
+            actor_type="provider", event_metadata={"reason": "no_eligible_original_providers"},
+            event_time=now,
+        ))
+    elif not remaining:
         booking.status = BookingStatus.PROVIDER_REJECTED
         booking.provider_response_status = "rejected"
         booking.provider_response_at = now
@@ -744,8 +796,13 @@ def assign_driver_to_booking(
         raise HTTPException(status_code=403, detail="Active provider profile required")
     # F07-05: a crew cancellation committed meanwhile must not be overwritten.
     booking = _lock_booking(db, booking)
-    if booking.status != BookingStatus.PROVIDER_ACCEPTED:
-        raise HTTPException(status_code=400, detail="Booking must be accepted before assigning a driver")
+    assignable = {BookingStatus.PROVIDER_ACCEPTED, BookingStatus.DRIVER_ASSIGNED,
+                  BookingStatus.DRIVER_ACCEPTED, BookingStatus.ARRIVED}
+    if booking.status not in assignable or booking.trip_started_at or booking.started_at:
+        raise HTTPException(status_code=400, detail="A driver can be assigned only before the trip starts")
+    previous_driver_id = booking.assigned_driver_id or booking.driver_id
+    if previous_driver_id == driver_id:
+        return booking
 
     # Row lock serialises with driver retirement, which locks the same row.
     driver = (
@@ -777,6 +834,12 @@ def assign_driver_to_booking(
     booking.driver_plate = driver.vehicle_number
     booking.driver_assigned_at = now
     booking.status = BookingStatus.DRIVER_ASSIGNED
+    if previous_driver_id and previous_driver_id != driver.id:
+        from app.services.magic_link_service import rotate_magic_link
+        rotate_magic_link(db, booking)
+        _release_driver(db, previous_driver_id, booking.id)
+    from app.services.magic_link_service import create_or_refresh_magic_link
+    create_or_refresh_magic_link(db, booking, profile.id)
 
     create_timeline_event(
         db,
@@ -785,6 +848,7 @@ def assign_driver_to_booking(
         actor_id=profile.id,
         actor_type="provider",
         metadata={
+            "previous_driver_id": previous_driver_id,
             "driver_id": driver.id,
             "driver_name": driver.name,
             "vehicle_number": driver.vehicle_number,
@@ -1248,3 +1312,31 @@ def get_provider_dashboard_metrics(db: Session, provider: AggregatorProfile) -> 
             )
         ).count(),
     }
+
+
+def reconcile_withdrawn_provider_offers(db: Session, provider_id: int, actor_id: int) -> None:
+    """Close only unaccepted offers with no remaining eligible original recipient."""
+    from app.db.models.booking_provider_rejection import BookingProviderRejection
+
+    pending = db.query(CabBooking).filter(
+        CabBooking.status == BookingStatus.PENDING_PROVIDER_RESPONSE
+    ).order_by(CabBooking.id).with_for_update().populate_existing().all()
+    for booking in pending:
+        audience = original_offer_ids(db, booking.id)
+        rejected = {row.provider_id for row in db.query(BookingProviderRejection.provider_id)
+                    .filter_by(booking_id=booking.id)}
+        outstanding = audience - rejected
+        if provider_id not in outstanding:
+            continue
+        profiles = db.query(AggregatorProfile).filter(AggregatorProfile.id.in_(outstanding)).all()
+        if any(is_provider_eligible_for_booking(db, booking, profile) for profile in profiles):
+            continue
+        booking.status = BookingStatus.SERVICE_UNAVAILABLE
+        booking.provider_response_status = "service_unavailable"
+        booking.provider_response_at = datetime.utcnow()
+        db.add(BookingTimeline(
+            booking_id=booking.id, event_type="SERVICE_UNAVAILABLE", actor_id=actor_id,
+            actor_type="superadmin",
+            event_metadata={"reason": "no_eligible_original_providers", "withdrawn_provider_id": provider_id},
+            event_time=datetime.utcnow(),
+        ))

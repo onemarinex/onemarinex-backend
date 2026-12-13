@@ -13,6 +13,7 @@ from app.db.models.user import User
 from app.db.models.agent_profile import AgentProfile
 from app.db.models.aggregator_profile import AggregatorProfile
 from app.db.models.port import Port
+from app.db.models.port_rule import PortRule
 from app.db.models.vessel import Vessel
 from app.db.models.vessel_call import VesselCall
 from app.db.models.crew_assignment import CrewAssignment
@@ -91,11 +92,12 @@ class OperationsHTTP(unittest.TestCase):
         self.port = Port(name="Fixture port", code="fixture")
         self.db.add(self.port)
         self.db.flush()
+        self.db.add(PortRule(port_name=self.port.name, timezone="Asia/Kolkata"))
         self.agency = AgentProfile(
-            user_id=self.agent.id, agency_name="Agency", location="Fixture"
+            user_id=self.agent.id, agency_name="Agency", location="Fixture", assigned_port=self.port.code
         )
         self.agency2 = AgentProfile(
-            user_id=self.other_agent.id, agency_name="Other", location="Fixture"
+            user_id=self.other_agent.id, agency_name="Other", location="Fixture", assigned_port=self.port.code
         )
         self.db.add_all([self.agency, self.agency2])
         self.db.flush()
@@ -104,12 +106,14 @@ class OperationsHTTP(unittest.TestCase):
             company_name="Provider",
             operating_port_id=self.port.id,
             status="Active",
+            authorized_agencies=[self.agency, self.agency2],
         )
         self.provider2 = AggregatorProfile(
             user_id=self.other_provider_user.id,
             company_name="OtherProvider",
             operating_port_id=self.port.id,
             status="Active",
+            authorized_agencies=[self.agency, self.agency2],
         )
         self.db.add_all([self.provider, self.provider2])
         self.db.flush()
@@ -139,6 +143,7 @@ class OperationsHTTP(unittest.TestCase):
             port_id=self.port.id,
             vessel_name=self.vessel.name,
             agency_name="Agency",
+            port_name=self.port.code, port_timezone="Asia/Kolkata", status="ARRIVED",
             started_at=JAN,
         )
         self.db.add(self.call)
@@ -1084,6 +1089,8 @@ class OperationsHTTP(unittest.TestCase):
                 migration.upgrade()
                 migration.upgrade()
                 migration.downgrade()
+            from test_welfare_onboarding_migration import revision
+            revision("f3a5c7e9b1d2_agency_transfer_other_passengers.py", connection).upgrade()
         # The old migration recreates these tables without later guarded
         # columns; rebuild them the way production boots so later tests see
         # the current schema.

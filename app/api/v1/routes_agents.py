@@ -1,3 +1,4 @@
+from app.services.agent_ports import agent_call_port_filter, require_agent_call_port, require_agent_vessel_port
 from app.services.collection_pages import page_all
 import io
 import uuid
@@ -151,7 +152,17 @@ def _agent_scope(db: Session, agent_user_id: int) -> tuple[list[int], list[int]]
     Crew are matched by HPID, which is the only link between a vessel's manifest
     (``vessel_crew``) and a registered crew account (``crew_profiles``).
     """
-    vessel_ids = [v.id for v in db.query(Vessel.id).filter(Vessel.agent_id == agent_user_id).all()]
+    user = db.get(User, agent_user_id)
+    vessel_ids = []
+    if user is None:
+        return [], []
+    for vessel in db.query(Vessel).filter(Vessel.agent_id == agent_user_id):
+        try:
+            require_agent_vessel_port(db, user, vessel)
+            vessel_ids.append(vessel.id)
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
     if not vessel_ids:
         return [], []
 
@@ -314,7 +325,8 @@ def get_dashboard_data(
 
 
     # 1. Stats
-    vessels_query = db.query(Vessel).filter(Vessel.agent_id == current_user.id)
+    vessel_ids, crew_profile_ids = _agent_scope(db, current_user.id)
+    vessels_query = db.query(Vessel).filter(Vessel.agent_id == current_user.id, Vessel.id.in_(vessel_ids))
     total_vessels = vessels_query.filter(
         Vessel.status.in_(["Active", "Departing"])
     ).count()
@@ -330,7 +342,6 @@ def get_dashboard_data(
     # Every tile below is limited to this agent's own ships. Anything unscoped
     # reports the whole platform's activity, which is what made Crew Ashore and
     # Active Trips show the same number for every agent.
-    vessel_ids, crew_profile_ids = _agent_scope(db, current_user.id)
     agency_profile_id = db.query(AgentProfile.id).filter(
         AgentProfile.user_id == current_user.id
     ).scalar()
@@ -580,7 +591,7 @@ def _agent_shore_pass_query(db, current_user):
         CrewAssignment.crew_profile_id.is_not_distinct_from(ShorePass.crew_profile_id),
     )).join(VesselCall, VesselCall.id == CrewAssignment.vessel_call_id).join(
         AgentProfile, AgentProfile.id == VesselCall.agency_id
-    ).filter(AgentProfile.user_id == current_user.id)
+    ).filter(AgentProfile.user_id == current_user.id, agent_call_port_filter(db, current_user))
 
 
 def _agent_shore_pass_or_404(db: Session, request_id: int, current_user: User) -> ShorePass:
@@ -589,6 +600,7 @@ def _agent_shore_pass_or_404(db: Session, request_id: int, current_user: User) -
     ).populate_existing().first()
     if shore_pass is None:
         raise HTTPException(404, "Shore pass request not found")
+    require_agent_call_port(db, current_user, db.get(VesselCall, shore_pass.vessel_call_id))
     return shore_pass
 
 
@@ -786,6 +798,7 @@ def get_agent_bookings(
         CabBooking.vehicle_name,
         CabBooking.vehicle_category,
         CabBooking.estimated_price,
+        CabBooking.final_fare,
         CabBooking.num_passengers,
         cast(CabBooking.status, String).label("status"),
         CabBooking.provider_id,
@@ -875,6 +888,7 @@ def get_agent_bookings(
                 "vehicle_name": booking.vehicle_name,
                 "vehicle_category": booking.vehicle_category,
                 "estimated_price": float(booking.estimated_price) if booking.estimated_price else 0,
+                "final_fare": float(booking.final_fare) if booking.final_fare is not None else None,
                 "num_passengers": booking.num_passengers,
                 "status": status_value,
                 "status_label": status_labels.get(status_value, booking.status),
@@ -964,6 +978,7 @@ def _agent_crew_detail_for_ref(db, current_user, ref, vessel_id):
         or (vessel_id is not None and call.vessel_id != vessel_id)
     ):
         raise not_found
+    require_agent_call_port(db, current_user, call)
     vessel = call.vessel
     vessel_crew = assignment.vessel_crew
     profile = assignment.crew_profile
@@ -1037,6 +1052,7 @@ def get_agent_crew_detail(
             detail="Crew belongs to multiple vessels; select a vessel",
         )
     vessel_crew, vessel = matches[0]
+    require_agent_vessel_port(db, current_user, vessel)
 
     crew_profile = db.query(CrewProfile).filter(
         func.upper(func.trim(CrewProfile.hpid)) == hp_id.strip().upper()
@@ -1073,7 +1089,7 @@ def get_agent_crew_detail(
         nationality=nationality,
         passport_number=passport_number,
         date_of_birth=date_of_birth,
-        hpid=hp_id,
+        hpid=None,
         reference=assignment.public_ref if assignment else None,
         current_port=crew_profile.current_port if crew_profile else None,
         vessel=vessel.name,
@@ -1194,6 +1210,7 @@ def _resolve_report_call(db, current_user, vessel_id, vessel_call_id):
                 call = active_vessel_call(db, vessel)
     if not vessel or not call:
         raise HTTPException(status_code=404, detail="Vessel call not found")
+    require_agent_call_port(db, current_user, call)
     return agent_profile, vessel, call, strict_call_scope
 
 
@@ -1375,23 +1392,8 @@ def shore_leave_report(
     # ship, and counting them as ashore also left them counted as never
     # returning, since there is no trip for them to finish.
     #
-    # A cab also carries crew nothing names. `num_passengers` is what the agent
-    # booked seats for; `crew_member_ids` is filled in only when the booking
-    # crew typed their shipmates' HeyPorts IDs, and most of the fleet has no
-    # account to have an ID with. Counting only the people the system can name
-    # reported two crew ashore against two four-seat cabs — eight seats — and
-    # that undercount is the reported defect, not a data-entry mistake by the
-    # agency.
-    #
-    # So the seats a booking cannot account for by name are counted as people
-    # anyway, one anonymous departure each, sharing the trip's own times. They
-    # flow through returns, still-ashore and crew-hours identically, which is
-    # what keeps "8 went / 8 returned" consistent with the average.
-    #
-    # This counts journeys, not distinct bodies: four crew taking one cab out
-    # and another back are eight seats and read as eight. Nothing in a booking
-    # distinguishes that from two cabs of four, so the figure is an upper bound
-    # on how many went ashore, exact only when each crew member rides once.
+    # Movement statistics count identified roster members. Passenger capacity
+    # cannot establish who left the vessel or returned.
     departures: List[tuple] = []
     # Whether a trip's riders are still off the ship is decided by the same
     # per-stop reach events the dashboard tile uses, so the report and the tile
@@ -1414,10 +1416,7 @@ def shore_leave_report(
         if not start and state != RETURNED:
             continue
         named = _trip_crew(t)
-        riders = list(named) + [
-            f"seat:{t.id}:{seat}"
-            for seat in range(max(0, (t.num_passengers or 0) - len(named)))
-        ]
+        riders = list(named)
         for person in riders:
             departures.append((person, start, end, finished))
         if state == UNKNOWN:
@@ -1702,6 +1701,8 @@ def _agent_vessel(db: Session, current_user, vessel_id: int):
     # Same answer for another agent's vessel as for one that does not exist.
     if vessel is None:
         raise HTTPException(status_code=404, detail="Vessel not found")
+    from app.services.agent_ports import require_agent_vessel_port
+    require_agent_vessel_port(db, current_user, vessel)
     return vessel
 
 
@@ -1734,14 +1735,14 @@ def sign_crew_on(
     from app.services.historical_context import active_vessel_call
 
     vessel = _agent_vessel(db, current_user, body.vessel_id)
-    before = crew_movement.assignment_on_call_for_passport(
-        db,
-        vessel_call_id=getattr(
-            active_vessel_call(db, vessel, create=False), "id", 0
-        ),
-        passport_number=body.passport_number,
-    )
     try:
+        call = active_vessel_call(db, vessel, create=False)
+        if call is not None:
+            db.query(VesselCall).filter_by(id=call.id).with_for_update().populate_existing().one()
+        before = crew_movement.assignment_on_call_for_passport(
+            db, vessel_call_id=call.id if call is not None else 0,
+            passport_number=body.passport_number, nationality=body.nationality,
+        )
         assignment = crew_movement.sign_on(
             db, vessel=vessel, crew_name=body.crew_name,
             passport_number=body.passport_number, nationality=body.nationality,
@@ -1779,11 +1780,41 @@ def sign_crew_off(
     )
     if assignment is None:
         raise HTTPException(status_code=404, detail="Crew assignment not found")
+    require_agent_call_port(db, current_user, assignment.vessel_call)
     try:
         crew_movement.sign_off(db, assignment=assignment, actor=current_user)
     except crew_movement.MovementError as exc:
         db.rollback()
         raise HTTPException(status_code=400, detail=str(exc)) from None
     db.commit()
+    db.refresh(assignment)
+    return _movement_out(assignment, reused=True)
+
+
+class MistakenSignOffCorrectionIn(BaseModel):
+    expected_signed_off_at: datetime
+    reason: str = Field(min_length=10, max_length=2000)
+    evidence_reference: str = Field(min_length=1, max_length=255)
+
+
+@router.post("/crew/assignments/{assignment_id}/correct-sign-off", response_model=MovementOut)
+def correct_mistaken_crew_sign_off(assignment_id: int, body: MistakenSignOffCorrectionIn,
+    db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    from app.services import crew_movement
+    if current_user.role != "agent":
+        raise HTTPException(status_code=403, detail="Only agents can correct crew movements")
+    assignment = db.query(CrewAssignment).join(VesselCall).join(Vessel, Vessel.id == VesselCall.vessel_id).filter(
+        CrewAssignment.id == assignment_id, Vessel.agent_id == current_user.id).first()
+    if assignment is None:
+        raise HTTPException(status_code=404, detail="Crew assignment not found")
+    require_agent_call_port(db, current_user, assignment.vessel_call)
+    try:
+        crew_movement.correct_mistaken_sign_off(db, assignment=assignment,
+            expected_signed_off_at=body.expected_signed_off_at, reason=body.reason,
+            evidence_reference=body.evidence_reference, actor=current_user)
+        db.commit()
+    except crew_movement.MovementError as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from None
     db.refresh(assignment)
     return _movement_out(assignment, reused=True)

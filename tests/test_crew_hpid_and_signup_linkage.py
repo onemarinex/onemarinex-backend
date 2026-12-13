@@ -48,8 +48,10 @@ class _Base(unittest.TestCase):
         agent = User(email=f"{_uniq('agent')}@example.com", hashed_password="x", role="agent")
         self.db.add(agent)
         self.db.flush()
+        from tests.context_fixtures import registered_port
+        self.port = registered_port(self.db, name="Visakhapatnam")
         self.db.add(AgentProfile(user_id=agent.id, agency_name="Alpha Shipping",
-                                 location="Visakhapatnam", assigned_port="port_visakhapatnam"))
+                                 location="Visakhapatnam", assigned_port=self.port.code))
         now = datetime.now(timezone.utc)
         self.vessel = Vessel(agent_id=agent.id, name=_uniq("MV F05 "), imo_number=_uniq("IMO"),
                              vessel_type="Bulk Carrier", agency_name="Alpha Shipping",
@@ -80,7 +82,7 @@ class _Base(unittest.TestCase):
         self.connection.close()
 
     def _manifest_row(self, passport, nationality="Indian"):
-        row = VesselCrew(vessel_id=self.vessel.id, name="Someone", rank="oiler",
+        row = VesselCrew(vessel_id=self.vessel.id, name="QA Crew", rank="oiler",
                          nationality=nationality, passport_number=passport,
                          hp_id=f"HP-{passport}-IN-VIS", status="Pending")
         self.db.add(row)

@@ -165,6 +165,32 @@ def test_raw_alembic_replay_from_empty_is_unsupported(databases):
     assert current(url) == set()
 
 
+def test_assignment_preflight_checks_booking_uniqueness_on_clean_boot(databases):
+    from scripts.preflight_assignment_scoped_operations import _has_unique_booking_link
+
+    url = databases()
+    python(url, "-c", STARTUP)
+    python(url, "-m", "scripts.preflight_assignment_scoped_operations", "--strict-historical")
+    engine = create_engine(url)
+    try:
+        with engine.connect() as connection:
+            connection.execute(text("DROP INDEX ix_driver_magic_links_booking_id"))
+            assert not _has_unique_booking_link(connection)
+            for kind, keys, expected in (
+                ("INDEX", "(booking_id)", False),
+                ("UNIQUE INDEX", "(booking_id, token)", False),
+                ("UNIQUE INDEX", "(booking_id) WHERE revoked_at IS NULL", False),
+                ("UNIQUE INDEX", "(booking_id)", True),
+            ):
+                connection.execute(text(
+                    f"CREATE {kind} uq_driver_magic_links_booking_id ON driver_magic_links {keys}"
+                ))
+                assert _has_unique_booking_link(connection) is expected
+                connection.execute(text("DROP INDEX uq_driver_magic_links_booking_id"))
+    finally:
+        engine.dispose()
+
+
 # Head before the 29 November remediation round, i.e. what a deployed database
 # booted by the previous release is stamped at.
 PREVIOUS_RELEASE = "d6f7a8b9c0d1"

@@ -246,6 +246,18 @@ def test_arrival_cannot_rewrite_a_completed_trip(db, world):
     assert world.booking.status == BookingStatus.COMPLETED
 
 
+def test_driver_arrival_records_one_attributed_timeline_event(db, world):
+    from app.api.v1 import routes_drivers
+    from app.services.timeline_service import get_booking_timeline
+
+    driver = _assigned(db, world)
+    asyncio.run(routes_drivers.driver_arrived(world.booking.id, db=db, driver=driver))
+    asyncio.run(routes_drivers.driver_arrived(world.booking.id, db=db, driver=driver))
+    events = [event for event in get_booking_timeline(db, world.booking.id) if event['event_type'] == 'DRIVER_ARRIVED']
+    assert len(events) == 1
+    assert (events[0]['actor_type'], events[0]['actor_id'], events[0]['event_label']) == ('driver', driver.id, 'Driver Arrived')
+
+
 def test_booking_service_has_no_second_reject_path():
     assert not hasattr(booking_service, "reject_booking")
 
@@ -330,3 +342,174 @@ def test_notice_without_recipient_is_skipped(db, world):
     booking_notices.add_notice(db, world.booking.id, "x", "crew", None, "crew_trip_rejection", [])
     db.commit()
     assert db.query(BookingNotice).count() == 0
+
+
+def _return_link(db, world):
+    from datetime import datetime, timedelta, timezone
+    from app.services.magic_link_service import create_or_refresh_magic_link
+    booking = world.booking
+    booking.status = BookingStatus.ON_TRIP
+    booking.trip_started_at = booking.started_at = datetime.now(timezone.utc) - timedelta(hours=6)
+    booking.quote_snapshot = {"trip_type": "package_trip", "quoted_price": 2000,
+                              "included_minutes": 300, "extra_hour_rate": 300}
+    link = create_or_refresh_magic_link(db, booking, world.a.id)
+    link.otp_verified_at = datetime.now(timezone.utc)
+    db.commit()
+    return link
+
+
+def test_first_return_persists_projection_and_fare_in_one_commit(db, world, monkeypatch):
+    from app.api.v1.routes_bookings import MarkReachedIn, mark_magic_link_stop_reached
+    link = _return_link(db, world)
+    observations = []
+    original = db.commit
+    def commit():
+        observations.append((world.booking.final_return_at, world.booking.final_fare))
+        original()
+    monkeypatch.setattr(db, "commit", commit)
+    mark_magic_link_stop_reached(link.token, "trip_end", MarkReachedIn(latitude=17.69, longitude=83.29), db)
+    assert observations
+    assert all(at is not None and fare is not None for at, fare in observations)
+    assert world.booking.final_return_at is not None
+    first = world.booking.final_return_at
+    mark_magic_link_stop_reached(link.token, "trip_end", MarkReachedIn(latitude=18, longitude=84), db)
+    assert world.booking.final_return_at == first
+
+
+def test_assignment_retry_never_extends_expired_original_link(db, world):
+    from datetime import datetime, timedelta, timezone
+    from app.services.magic_link_service import create_or_refresh_magic_link
+    link = _return_link(db, world)
+    expiry = datetime.now(timezone.utc) - timedelta(hours=1)
+    link.expires_at = expiry
+    db.commit()
+    create_or_refresh_magic_link(db, world.booking, world.a.id)
+    assert link.expires_at.replace(tzinfo=timezone.utc) == expiry
+
+
+def test_unverified_bearer_contains_only_generic_verification_fields(db, world):
+    from app.services.magic_link_service import serialize_magic_link_bearer_payload
+    link = _return_link(db, world)
+    link.otp_verified_at = None
+    result = serialize_magic_link_bearer_payload(link)
+    assert set(result) == {"otp_verified", "status", "branding", "description", "instruction"}
+    assert result["status"] == "verification_required"
+
+
+def test_recovery_reissues_fresh_scope_and_audits_current_assignment(db, world):
+    from app.api.v1.routes_bookings import MagicLinkReissueIn, reissue_booking_magic_link
+    from app.db.models.driver_magic_link import DriverMagicLink
+    from app.services.magic_link_service import get_magic_link_by_token
+    link = _return_link(db, world)
+    driver = world.a.drivers[0]
+    world.booking.provider_id = world.booking.aggregator_id = world.a.id
+    world.booking.driver_id = world.booking.assigned_driver_id = driver.id
+    old_token = link.token
+    db.commit()
+    body = MagicLinkReissueIn(reason="Driver lost access to the link", expected_driver_id=driver.id)
+    result = reissue_booking_magic_link(world.booking.booking_id, body, db, world.a_user)
+    assert result["magic_link"]["token"] != old_token
+    assert db.query(DriverMagicLink).one().otp_verified_at is None
+    audit = db.query(BookingTimeline).filter_by(event_type="MAGIC_LINK_REISSUED").one()
+    assert audit.actor_id == world.a_user.id
+    assert audit.event_metadata["reason"] == body.reason
+    with pytest.raises(HTTPException):
+        get_magic_link_by_token(db, old_token)
+    with pytest.raises(HTTPException) as stale:
+        reissue_booking_magic_link(world.booking.booking_id,
+            body.model_copy(update={"expected_driver_id": driver.id + 999}), db, world.a_user)
+    assert stale.value.status_code == 409
+
+
+def test_central_recovery_is_only_for_inactive_provider_ongoing_continuity(db, world):
+    from app.api.v1.routes_bookings import MagicLinkReissueIn, reissue_booking_magic_link
+    link = _return_link(db, world)
+    driver = world.a.drivers[0]
+    world.booking.provider_id = world.booking.aggregator_id = world.a.id
+    world.booking.driver_id = world.booking.assigned_driver_id = driver.id
+    admin = User(email="central@example.test", hashed_password="x", role="superadmin")
+    db.add(admin)
+    db.commit()
+    body = MagicLinkReissueIn(reason="Provider suspended during current trip", expected_driver_id=driver.id)
+    with pytest.raises(HTTPException) as active_provider:
+        reissue_booking_magic_link(world.booking.booking_id, body, db, admin)
+    assert active_provider.value.status_code == 403
+    world.a.status = "Inactive"
+    db.commit()
+    result = reissue_booking_magic_link(world.booking.booking_id, body, db, admin)
+    assert result["magic_link"]["token"] == link.token
+    assert db.query(BookingTimeline).filter_by(event_type="MAGIC_LINK_REISSUED").count() == 1
+    world.booking.status = BookingStatus.COMPLETED
+    db.commit()
+    with pytest.raises(HTTPException):
+        reissue_booking_magic_link(world.booking.booking_id, body, db, admin)
+
+
+def test_last_original_provider_withdrawal_closes_without_fabricating_decline(db, world):
+    from app.services.booking_service import reconcile_withdrawn_provider_offers
+    from app.services.booking_owner_guard import require_no_unfinished_booking
+    decline_booking(db, world.booking.booking_id, world.a_user)
+    world.b.status = "Suspended"
+    db.flush()
+    reconcile_withdrawn_provider_offers(db, world.b.id, world.stranger.id)
+    db.commit()
+    assert world.booking.status == BookingStatus.SERVICE_UNAVAILABLE
+    assert db.query(BookingProviderRejection).filter_by(booking_id=world.booking.id).count() == 1
+    require_no_unfinished_booking(db, world.crew.id)
+    assert db.query(BookingTimeline).filter_by(event_type="SERVICE_UNAVAILABLE").count() == 1
+    reconcile_withdrawn_provider_offers(db, world.b.id, world.stranger.id)
+    db.commit()
+    assert db.query(BookingTimeline).filter_by(event_type="SERVICE_UNAVAILABLE").count() == 1
+
+
+def test_provider_withdrawal_keeps_pending_when_original_recipient_can_serve(db, world):
+    from app.services.booking_service import reconcile_withdrawn_provider_offers
+    world.b.status = "Suspended"
+    db.flush()
+    reconcile_withdrawn_provider_offers(db, world.b.id, world.stranger.id)
+    db.commit()
+    assert world.booking.status == BookingStatus.PENDING_PROVIDER_RESPONSE
+
+
+def test_fare_failure_cannot_commit_a_half_recorded_return(db, world, monkeypatch):
+    from app.api.v1.routes_bookings import MarkReachedIn, mark_magic_link_stop_reached
+    from app.db.models.driver_magic_link import DriverMagicLinkReachEvent
+    link = _return_link(db, world)
+    token, booking_id = link.token, world.booking.id
+    def broken(*args):
+        raise RuntimeError("fare failed")
+    monkeypatch.setattr(booking_service, "finalize_fare", broken)
+    with pytest.raises(RuntimeError):
+        mark_magic_link_stop_reached(token, "trip_end", MarkReachedIn(latitude=17.69, longitude=83.29), db)
+    db.rollback()
+    db.expire_all()
+    assert db.query(DriverMagicLinkReachEvent).count() == 0
+    booking = db.get(CabBooking, booking_id)
+    assert booking.final_return_at is None
+    assert booking.final_fare is None
+
+
+def test_withdrawn_offer_notices_are_skipped_before_any_provider_call(db, world, monkeypatch):
+    from app.services import booking_notices
+    from app.db.models.booking_notice import BookingNotice
+    world.booking.status = BookingStatus.SERVICE_UNAVAILABLE
+    for kind, recipient, template in [
+        ("provider", world.a.id, "provider_transfer_trip_request"),
+        ("crew", world.crew.id, "crew_transfer_trip_state"),
+    ]:
+        booking_notices.add_notice(db, world.booking.id, template, kind, recipient, template, [])
+    db.commit()
+    def forbidden(*args):
+        raise AssertionError("A withdrawn offer must not send a pending notice")
+    monkeypatch.setattr(booking_notices, "_sender", forbidden)
+    booking_notices.deliver(db, booking_id=world.booking.id)
+    assert {row.status for row in db.query(BookingNotice).all()} == {"SKIPPED"}
+
+
+def test_service_unavailable_trip_is_excluded_from_ashore_unknown_counts(db, world):
+    from app.services.crew_ashore import crew_ashore_breakdown
+    world.booking.status = BookingStatus.SERVICE_UNAVAILABLE
+    db.commit()
+    breakdown = crew_ashore_breakdown(db, [world.crew.id])
+    assert breakdown.unknown_bookings == 0
+    assert breakdown.unknown_seats == 0

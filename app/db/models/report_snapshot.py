@@ -1,4 +1,4 @@
-from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, JSON, String
+from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, JSON, String, LargeBinary, event, inspect
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -43,8 +43,29 @@ class ReportSnapshot(Base):
     )
     payload = Column(JSON, nullable=False)
     payload_sha256 = Column(String(64), nullable=False)
+    pdf_bytes = Column(LargeBinary, nullable=True)
+    pdf_sha256 = Column(String(64), nullable=True)
+    pdf_render_options = Column(JSON, nullable=True)
+    pdf_retained_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     agency = relationship("AgentProfile")
     vessel_call = relationship("VesselCall")
     generated_by = relationship("User")
+
+
+@event.listens_for(ReportSnapshot, "before_update")
+def _preserve_snapshot_artifact(_mapper, _connection, snapshot):
+    for name in ("payload", "payload_sha256", "report_kind", "source_id", "source_reference", "created_at"):
+        if inspect(snapshot).attrs[name].history.has_changes():
+            raise ValueError("Report snapshots are immutable; generate a new snapshot")
+    pdf_history = inspect(snapshot).attrs.pdf_bytes.history
+    previous_pdf = pdf_history.deleted[0] if pdf_history.has_changes() and pdf_history.deleted else snapshot.pdf_bytes
+    if previous_pdf is not None and any(inspect(snapshot).attrs[name].history.has_changes()
+            for name in ("pdf_bytes", "pdf_sha256", "pdf_render_options", "pdf_retained_at")):
+        raise ValueError("Retained report PDF artifacts are immutable")
+
+
+@event.listens_for(ReportSnapshot, "before_delete")
+def _retain_report_snapshot(_mapper, _connection, _snapshot):
+    raise ValueError("Report snapshots are retained audit artifacts")

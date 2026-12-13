@@ -34,6 +34,10 @@ class AgencyTransfer(Base):
         Integer, ForeignKey("aggregator_profiles.id"), nullable=False, index=True
     )
     assignment_ids = Column(JSON, nullable=False)
+    # Set only for count-only "Other" passengers (no names, no assignments).
+    passenger_count = Column(Integer, nullable=True)
+    # SIGN_ON / SIGN_OFF = planned movement the cab serves; TRANSFER = transport only.
+    # Never confirms a movement: confirmation is crew_movement via /confirm.
     movement_type = Column(String(16), nullable=False)
     pickup = Column(String(500), nullable=False)
     destination = Column(String(500), nullable=False)

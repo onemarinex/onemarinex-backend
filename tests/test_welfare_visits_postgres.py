@@ -34,7 +34,10 @@ from app.db.session import get_db
 URL = os.getenv('WELFARE_TEST_POSTGRES_URL')
 if URL:
     parsed = make_url(URL)
-    if parsed.get_backend_name() != 'postgresql' or parsed.host not in ('127.0.0.1', 'localhost', '::1') or parsed.database != 'welfare_fixture':
+    if (parsed.get_backend_name(), parsed.host, parsed.port, parsed.database, parsed.username) not in {
+        ('postgresql', '127.0.0.1', 58684, 'welfare_fixture', 'postgres'),
+        ('postgresql', '127.0.0.1', 55957, 'company_ops_fixture', 'fixture'),
+    }:
         raise RuntimeError('Welfare visit tests require the local welfare_fixture PostgreSQL database.')
 pytestmark = pytest.mark.skipif(not URL, reason='Set WELFARE_TEST_POSTGRES_URL to a disposable PostgreSQL fixture')
 

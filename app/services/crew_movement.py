@@ -40,6 +40,8 @@ from app.services import assignment_source
 from app.services.assignment_ref import issue_assignment_ref
 from app.services.crew_identity import (
     normalize_passport_number,
+    validate_passport_number,
+    CrewIdentityConflict,
     normalized_passport_expression,
 )
 from app.services.crew_reference import normalize_nationality
@@ -55,7 +57,7 @@ def _utcnow() -> datetime:
 
 
 def assignment_on_call_for_passport(
-    db: Session, *, vessel_call_id: int, passport_number: Optional[str]
+    db: Session, *, vessel_call_id: int, passport_number: Optional[str], nationality: Optional[str] = None
 ) -> Optional[CrewAssignment]:
     """The open assignment on this call for this passport, if there is one.
 
@@ -66,7 +68,7 @@ def assignment_on_call_for_passport(
     passport = normalize_passport_number(passport_number)
     if not passport:
         return None
-    return (
+    candidates = (
         db.query(CrewAssignment)
         .filter(
             CrewAssignment.vessel_call_id == vessel_call_id,
@@ -74,8 +76,15 @@ def assignment_on_call_for_passport(
             normalized_passport_expression(CrewAssignment.passport_number) == passport,
         )
         .order_by(CrewAssignment.id)
-        .first()
+        .all()
     )
+    if nationality is None:
+        return candidates[0] if len(candidates) == 1 else None
+    proposed = normalize_nationality(nationality, strict=False)
+    matches = [row for row in candidates if normalize_nationality(row.nationality, strict=False) == proposed]
+    if len(matches) > 1 or any(normalize_nationality(row.nationality, strict=False) is None for row in candidates):
+        raise MovementError("Passport evidence requires nationality reconciliation")
+    return matches[0] if matches else None
 
 
 def sign_on(
@@ -99,11 +108,13 @@ def sign_on(
     """
     if not (crew_name or "").strip():
         raise MovementError("A name is required to sign someone on")
-    if not normalize_passport_number(passport_number):
-        raise MovementError(
-            "A passport number is required: it is what resolves this person "
-            "to an existing assignment rather than creating a second one"
-        )
+    try:
+        passport_number = validate_passport_number(passport_number)
+        nationality = normalize_nationality(nationality, strict=True)
+        if not nationality:
+            raise ValueError("Nationality is required")
+    except (CrewIdentityConflict, ValueError) as exc:
+        raise MovementError(str(exc)) from exc
 
     call = active_vessel_call(db, vessel, create=True)
     if call is None:
@@ -116,7 +127,7 @@ def sign_on(
 
     db.query(VesselCall).filter_by(id=call.id).with_for_update().one()
     existing = assignment_on_call_for_passport(
-        db, vessel_call_id=call.id, passport_number=passport_number
+        db, vessel_call_id=call.id, passport_number=passport_number, nationality=nationality
     )
     if existing is not None:
         supplied = normalize_nationality(nationality)
@@ -154,10 +165,10 @@ def sign_on(
             db.flush()
     except IntegrityError:
         # Two agents signing the same person on at once. The partial unique
-        # index on (call, normalised passport) refuses the second; §11.2 wants
+        # index on (call, normalised passport, nationality) refuses the second; §11.2 wants
         # one assignment and one reference, so reload rather than retry.
         found = assignment_on_call_for_passport(
-            db, vessel_call_id=call.id, passport_number=passport_number
+            db, vessel_call_id=call.id, passport_number=passport_number, nationality=nationality
         )
         if found is None:
             raise
@@ -207,5 +218,51 @@ def sign_off(db: Session, *, assignment: CrewAssignment, actor=None) -> CrewAssi
     assignment.signed_off_at = now
     assignment.ended_at = now
     _audit_movement(db, assignment, actor, "SIGN_OFF", now)
+    db.flush()
+    return assignment
+
+
+def correct_mistaken_sign_off(db, *, assignment, expected_signed_off_at, reason, evidence_reference, actor):
+    """Restore one mistaken closure while retaining its immutable movement evidence."""
+    from app.db.models.vessel_call import VesselCall
+    from app.db.models.agency_transfer import CrewMovementEvent
+    from app.db.models.shipping_company import CompanyAuditEvent
+    from app.services.vessel_lifecycle import call_is_current
+    from sqlalchemy import and_, or_
+
+    call = db.query(VesselCall).filter_by(id=assignment.vessel_call_id).with_for_update().one()
+    db.refresh(assignment, with_for_update=True)
+    def instant(value):
+        return value.replace(tzinfo=timezone.utc) if value and value.tzinfo is None else value
+    closed = instant(assignment.signed_off_at)
+    if not closed or closed != instant(expected_signed_off_at) or instant(assignment.ended_at) != closed:
+        raise MovementError("Sign-off changed; refresh the crew list before correcting it")
+    if not call_is_current(call):
+        raise MovementError("Only a current call can receive a mistaken sign-off correction")
+    if len((reason or "").strip()) < 10 or not (evidence_reference or "").strip():
+        raise MovementError("Correction requires a reason and evidence reference")
+    evidence = db.query(CrewMovementEvent).filter_by(assignment_id=assignment.id, action="SIGN_OFF").filter(
+        CrewMovementEvent.occurred_at == assignment.signed_off_at).first()
+    if evidence is None:
+        raise MovementError("The original confirmed sign-off evidence is missing; request review")
+    identity = [and_(normalized_passport_expression(CrewAssignment.passport_number) == normalize_passport_number(assignment.passport_number),
+                     CrewAssignment.nationality == assignment.nationality)]
+    if assignment.crew_profile_id:
+        identity.append(CrewAssignment.crew_profile_id == assignment.crew_profile_id)
+    if assignment.vessel_crew_id:
+        identity.append(CrewAssignment.vessel_crew_id == assignment.vessel_crew_id)
+    newer = db.query(CrewAssignment.id).filter(CrewAssignment.vessel_call_id == call.id,
+        CrewAssignment.id != assignment.id, or_(*identity),
+        or_(CrewAssignment.ended_at.is_(None), CrewAssignment.started_at >= assignment.signed_off_at)).first()
+    if newer:
+        raise MovementError("A later membership exists; use identity review instead of undoing this sign-off")
+    before = {"signed_off_at": closed.isoformat(), "ended_at": closed.isoformat(),
+              "public_ref": assignment.public_ref, "movement_event_id": evidence.id}
+    assignment.signed_off_at = None
+    assignment.ended_at = None
+    db.add(CompanyAuditEvent(actor_user_id=actor.id, target_type="crew_assignment", target_id=assignment.id,
+        action="MISTAKEN_SIGN_OFF_CORRECTED", before_state=before,
+        after_state={"signed_off_at": None, "ended_at": None, "public_ref": assignment.public_ref},
+        reason=reason.strip(), evidence_reference=evidence_reference.strip()))
     db.flush()
     return assignment

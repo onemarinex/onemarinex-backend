@@ -20,6 +20,8 @@ def require_no_unfinished_booking(db, crew_id, *, excluding_id=None):
     if excluding_id is not None:
         query = query.filter(CabBooking.id != excluding_id)
     for booking_id, status in query.all():
+        if status == BookingStatus.SERVICE_UNAVAILABLE:
+            continue
         if status in {BookingStatus.CANCELLED, BookingStatus.PROVIDER_REJECTED}:
             last = (db.query(BookingTimeline)
                     .filter(BookingTimeline.booking_id == booking_id,

@@ -144,21 +144,20 @@ def import_preview(
         raise HTTPException(422, "Use at most 500 data rows.")
     rows, valid, indexes, findings = [], [], [], []
 
-    def stamp(value):
+    def stamp(value, *, inclusive_end=False):
+        from app.services.company_fleet_declarations import boundary
         if value in (None, ""):
             return None
         if isinstance(value, datetime):
+            if value.tzinfo is None and value.time() == datetime.min.time():
+                return boundary(value.date().isoformat(), inclusive_end=inclusive_end)
             return value.replace(tzinfo=value.tzinfo or timezone.utc)
         if isinstance(value, date):
-            return datetime.combine(value, datetime.min.time(), tzinfo=timezone.utc)
+            return boundary(value.isoformat(), inclusive_end=inclusive_end)
         value = str(value).strip()
-        return (
-            datetime.fromisoformat(value.replace("Z", "+00:00")).replace(
-                tzinfo=timezone.utc
-            )
-            if len(value) == 10
-            else datetime.fromisoformat(value.replace("Z", "+00:00"))
-        )
+        if len(value) == 10:
+            return boundary(value, inclusive_end=inclusive_end)
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
     for n, cells in enumerate(data[1:], 1):
         cells = (cells + [None] * 4)[:4]
@@ -170,7 +169,7 @@ def import_preview(
                 imo_number=imo,
                 role=str(cells[1] or "").strip(),
                 effective_start=stamp(cells[2]),
-                effective_end=stamp(cells[3]),
+                effective_end=stamp(cells[3], inclusive_end=True),
             )
             rows.append(row.model_dump(mode="json"))
             valid.append(row)

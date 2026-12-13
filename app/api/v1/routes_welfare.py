@@ -20,7 +20,7 @@ from app.db.models.incident import Incident
 from app.services.company_aggregates import tenure_scoped
 from app.services.welfare_scope import filter_country
 from app.services.vessel_lifecycle import CURRENT_CALL_STATUSES
-from app.services.welfare_disclosure import threshold, month_window, eligible_rows, screened_text, safe_answers, FIELD_MAP, QUESTIONS, status, screened_facility
+from app.services.welfare_disclosure import participation_code, threshold, month_window, eligible_rows, screened_text, safe_answers, FIELD_MAP, QUESTIONS, status, screened_facility
 from app.db.models.port_geography import PortGeography
 from app.db.models.port import Port
 from app.db.models.port_rule import PortRule
@@ -85,9 +85,9 @@ class SurveyIn(BaseModel):
     experience_at: Optional[datetime] = None
     experience_local: Optional[datetime] = None
     use_current_time: bool = False
-    survey_version: Optional[Literal[2]] = None
+    survey_version: Optional[Literal[2, 3]] = None
     severity: Optional[Literal["LOW", "MODERATE", "HIGH"]] = None
-    went_ashore: Optional[Literal["YES", "NO", "DID_NOT_ATTEMPT"]] = None
+    went_ashore: Optional[Literal["YES", "NO", "ATTEMPTED_DENIED", "DID_NOT_ATTEMPT", "PERSONAL_CHOICE"]] = None
     difficulty: Optional[Literal["NONE", "DELAYED", "PREVENTED"]] = None
     barriers: list[str] = Field(default_factory=list, max_length=30)
     facility_access: Optional[Literal["YES", "PARTIALLY", "NO", "DID_NOT_TRY"]] = None
@@ -106,7 +106,11 @@ class SurveyIn(BaseModel):
     extra_charge: Optional[
         Literal["NOT_REQUESTED", "REQUESTED_NOT_PAID", "PAID", "PREFER_NOT_TO_SAY"]
     ] = None
+    demanding_party: Optional[Literal["IMMIGRATION", "PORT_AUTHORITY", "SHIPPING_AGENT", "TRANSPORT_PROVIDER", "OTHER", "PREFER_NOT_TO_SAY"]] = None
     amount_paid: Optional[float] = Field(
+        default=None, ge=0, le=1000000000, allow_inf_nan=False
+    )
+    amount_demanded: Optional[float] = Field(
         default=None, ge=0, le=1000000000, allow_inf_nan=False
     )
     currency: Optional[str] = Field(default=None, pattern="^[A-Z]{3}$")
@@ -119,12 +123,16 @@ class SurveyIn(BaseModel):
             raise ValueError("Select a known barrier.")
         if self.difficulty == "NONE" and self.barriers:
             raise ValueError("No difficulties cannot be combined with barriers.")
-        if self.amount_paid is not None and (
-            self.extra_charge != "PAID" or not self.currency
+        if self.amount_paid is not None and not (
+            self.extra_charge == "PAID" or (self.extra_charge == "REQUESTED_NOT_PAID" and self.amount_paid == 0)
         ):
-            raise ValueError("A paid amount requires a paid response and currency.")
+            raise ValueError("The paid amount must match the payment response.")
+        if self.amount_demanded is not None and self.extra_charge not in ("PAID", "REQUESTED_NOT_PAID"):
+            raise ValueError("A demanded amount requires a payment request.")
+        if self.survey_version != 3 and (self.amount_paid is not None or self.amount_demanded is not None) and not self.currency:
+            raise ValueError("Amounts require a currency.")
         if (
-            self.went_ashore in ("NO", "DID_NOT_ATTEMPT")
+            self.went_ashore in ("NO", "ATTEMPTED_DENIED", "DID_NOT_ATTEMPT", "PERSONAL_CHOICE")
             and self.satisfaction is not None
         ):
             raise ValueError(
@@ -143,7 +151,9 @@ class SurveyIn(BaseModel):
                     self.satisfaction,
                     self.nonparticipation_reason,
                     self.amount_paid,
+                    self.amount_demanded,
                     self.currency,
+                    self.demanding_party,
                     self.experience_at,
                     self.experience_local,
                     self.severity,
@@ -163,30 +173,41 @@ class SurveyIn(BaseModel):
             raise ValueError("Choose one experience time method.")
         if self.experience_local is not None and self.experience_local.tzinfo is not None:
             raise ValueError("Local experience time must not include a time zone.")
-        if self.survey_version == 2:
-            if (self.amount_paid is None) != (self.currency is None):
-                raise ValueError("Amount paid and currency must be supplied together.")
+        if self.survey_version in (2, 3):
+            if self.survey_version == 2 and self.currency is not None and self.amount_paid is None and self.amount_demanded is None:
+                raise ValueError("Currency requires an amount.")
+            if self.survey_version == 3 and self.currency is not None and self.extra_charge not in ("PAID", "REQUESTED_NOT_PAID"):
+                raise ValueError("Currency requires a reported payment request.")
             if self.went_ashore == "YES" and self.difficulty == "PREVENTED":
                 raise ValueError("Shore leave cannot be both taken and prevented.")
             if self.went_ashore != "YES" and self.difficulty is not None:
                 raise ValueError("Difficulty is only applicable when shore leave was taken.")
             if self.went_ashore != "YES" and self.facility_access is not None:
                 raise ValueError("Facility access is only applicable when shore leave was taken.")
-            if self.went_ashore != "YES" and self.extra_charge is not None:
-                raise ValueError("Charge details are only applicable when shore leave was taken.")
             if self.went_ashore is None and (self.barriers or self.extra_charge or self.satisfaction or self.nonparticipation_reason):
                 raise ValueError("Choose a shore-leave response before related answers.")
-            if self.went_ashore == "DID_NOT_ATTEMPT" and (self.barriers or self.extra_charge):
-                raise ValueError("Barriers and charges are not applicable when shore leave was not attempted.")
+            if self.went_ashore in ("DID_NOT_ATTEMPT", "PERSONAL_CHOICE") and self.barriers:
+                raise ValueError("Barriers are not applicable when shore leave was not attempted.")
             if self.went_ashore == "YES" and self.difficulty != "DELAYED" and self.barriers:
                 raise ValueError("Select a difficulty before reporting barriers.")
-            expected = {"YES": ("DELAYED_SHORTENED", "NO_SIGNIFICANT_IMPACT"), "NO": ("COULD_NOT_GO",), "DID_NOT_ATTEMPT": ("PERSONAL_CHOICE",)}
+            expected = {"YES": ("DELAYED_SHORTENED", "NO_SIGNIFICANT_IMPACT"), "NO": ("COULD_NOT_GO",), "DID_NOT_ATTEMPT": ("PERSONAL_CHOICE",), "PERSONAL_CHOICE": ("PERSONAL_CHOICE",), "ATTEMPTED_DENIED": ("COULD_NOT_GO",)}
+            if self.survey_version == 3:
+                expected["DID_NOT_ATTEMPT"] = ()
             if self.outcome and self.outcome not in expected.get(self.went_ashore, ()):
                 raise ValueError("Outcome does not match the shore-leave response.")
             if self.went_ashore == "YES" and self.outcome and ((self.difficulty == "NONE" and self.outcome != "NO_SIGNIFICANT_IMPACT") or (self.difficulty == "DELAYED" and self.outcome != "DELAYED_SHORTENED")):
                 raise ValueError("Outcome does not match the reported difficulty.")
-            if self.severity and not (self.went_ashore == "NO" or self.difficulty == "DELAYED"):
+            if self.severity and not (self.went_ashore in ("NO", "ATTEMPTED_DENIED") or self.difficulty == "DELAYED"):
                 raise ValueError("Severity requires a reported difficulty.")
+        if self.survey_version == 3 and self.nonparticipation_reason is not None:
+            if self.went_ashore == "PERSONAL_CHOICE" and self.nonparticipation_reason not in ("REST_CHOICE", "OTHER"):
+                raise ValueError("Personal choice requires a voluntary reason.")
+            if self.went_ashore != "PERSONAL_CHOICE" and self.nonparticipation_reason == "REST_CHOICE":
+                raise ValueError("Select personal choice for a voluntary decision to stay aboard.")
+        if self.demanding_party is not None and self.extra_charge not in ("PAID", "REQUESTED_NOT_PAID"):
+            raise ValueError("A demanding-party category requires a reported payment request.")
+        if self.survey_version != 3 and self.went_ashore in ("ATTEMPTED_DENIED", "PERSONAL_CHOICE"):
+            raise ValueError("Use survey version 3 for the five-outcome questionnaire.")
         return self
 
 
@@ -349,8 +370,8 @@ def submit(
         mode="json",
         exclude={"assignment_id", "experience_at", "experience_local", "use_current_time", "message", "contact_opt_in"},
     )
-    if body.survey_version == 2 and not body.outcome:
-        if body.went_ashore == "NO":
+    if body.survey_version in (2, 3) and not body.outcome:
+        if body.went_ashore in ("NO", "ATTEMPTED_DENIED"):
             row.answers["outcome"] = "COULD_NOT_GO"
         elif body.went_ashore == "YES" and body.difficulty in ("NONE", "DELAYED"):
             row.answers["outcome"] = "NO_SIGNIFICANT_IMPACT" if body.difficulty == "NONE" else "DELAYED_SHORTENED"
@@ -503,12 +524,15 @@ def statistics(rows, suppress=False, publication_ids=None):
             "coverage": "Survey results are withheld under privacy rules.",
         }
 
-    def share(key, positive):
+    def share(key, positive, *, exclude_values=()):
         answers = {}
         for r in ordered:
-            value = (r.answers or {}).get(key)
+            value = participation_code(r.answers or {}) if key == "went_ashore" else (r.answers or {}).get(key)
             if value is not None and r.user_id not in answers:
                 answers[r.user_id] = value
+        # Keep the latest answer before excluding ambiguous legacy categories,
+        # so an older answer cannot replace a newer unclassifiable response.
+        answers = {person: value for person, value in answers.items() if value not in exclude_values}
         # Each question also has its own privacy boundary.
         globally_hidden = suppress and publication_ids is not None and any(r.id not in publication_ids["rate:"+key] for r in rows if (r.answers or {}).get(key) is not None)
         n = sum(weights[person] for person in answers)
@@ -550,7 +574,7 @@ def statistics(rows, suppress=False, publication_ids=None):
     for key in QUESTIONS:
         latest = {}
         for r in ordered:
-            value = (r.answers or {}).get(key)
+            value = participation_code(r.answers or {}) if key == "went_ashore" else (r.answers or {}).get(key)
             if value is not None and r.user_id not in latest:
                 latest[r.user_id] = value
         counts = {}
@@ -570,7 +594,13 @@ def statistics(rows, suppress=False, publication_ids=None):
         "responses": sum(getattr(row, "weight", 1) for row in rows),
         "obstacles": share("difficulty", {"DELAYED", "PREVENTED"}),
         "extra_charge_requested": share("extra_charge", {"REQUESTED_NOT_PAID", "PAID"}),
-        "unable_to_go_ashore": share("went_ashore", {"NO"}),
+        "extra_charge_paid": share("extra_charge", {"PAID"}),
+        "attempted_and_denied": share("went_ashore", {"ATTEMPTED_DENIED"}, exclude_values={"LEGACY_UNABLE_OR_DENIED"}),
+        "did_not_attempt": share("went_ashore", {"DID_NOT_ATTEMPT"}, exclude_values={"LEGACY_NONATTEMPT_OR_CHOICE"}),
+        "personal_choice": share("went_ashore", {"PERSONAL_CHOICE"}, exclude_values={"LEGACY_NONATTEMPT_OR_CHOICE"}),
+        "legacy_nonattempt_or_choice": share("went_ashore", {"LEGACY_NONATTEMPT_OR_CHOICE"}),
+        "unable_to_go_ashore": share("went_ashore", {"NO"}, exclude_values={"LEGACY_UNABLE_OR_DENIED"}),
+        "legacy_unable_or_denied": share("went_ashore", {"LEGACY_UNABLE_OR_DENIED"}),
         "satisfaction": share("satisfaction", {4, 5}),
         "barriers": sorted((row for row in barriers if row["respondents"] > 0), key=lambda row: (-row["respondents"], row["code"])),
         "coverage": "Survey respondents only. Missing answers are excluded per question. Allegations are unverified. Category selections can overlap.",
@@ -666,7 +696,7 @@ def admin_feedback(
                 "experience_at": r.experience_at,
                 "updated_at": r.updated_at,
                 "message": "Original text requires audited investigation.",
-                "answers": {k:v for k,v in (r.answers or {}).items() if k not in ("amount_paid", "currency")},
+                "answers": {k:v for k,v in (r.answers or {}).items() if k not in ("amount_paid", "amount_demanded", "currency", "demanding_party")},
                 "field_map": FIELD_MAP,
                 "port_name": db.get(Port, r.port_id).name if r.port_id and db.get(Port, r.port_id) else None,
                 "vessel_name": db.get(VesselCall, r.vessel_call_id).vessel_name if r.vessel_call_id and db.get(VesselCall, r.vessel_call_id) else None,
@@ -1266,7 +1296,8 @@ def company_feedback(start: datetime, end: datetime, port_id: Optional[int] = No
         groups[(row.experience_at.strftime("%Y-%m"), row.port_id, row.vessel_id, signature(row))].append(row)
     items = []
     for (month, port, vessel, _), rows in sorted(groups.items(), key=lambda item: str(item[0])):
-        call = db.get(VesselCall, rows[0].vessel_call_id)
+        call_id = rows[0].vessel_call_id
+        call = db.get(VesselCall, call_id) if call_id is not None else None
         record = {"month": month, "port_name": db.get(Port, port).name if port and db.get(Port, port) else "Not recorded", "vessel_name": call.vessel_name if call else (db.get(Vessel, vessel).name if vessel and db.get(Vessel, vessel) else "Not recorded"), "port_timezone": getattr(rows[0], "port_timezone", None), "respondents": sum({r.user_id: getattr(r, "weight", 1) for r in rows}.values()), "answers": safe_answers(rows[0]), "message": screened_text(rows[0].message), "text_status": "available" if screened_text(rows[0].message) else "withheld"}
         if not search or search.casefold() in str(record).casefold():
             items.append(record)

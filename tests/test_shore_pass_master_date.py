@@ -25,6 +25,9 @@ from app.api.v1.routes_vessels import (
     set_vessel_shore_pass_validity,
 )
 from app.db.models.user import User
+from app.db.models.port import Port
+from app.db.models.agent_profile import AgentProfile
+from app.db.models.vessel_call import VesselCall
 from app.db.models.vessel import Vessel
 from app.db.models.vessel_crew import VesselCrew
 from app.db.session import engine
@@ -43,7 +46,13 @@ class ShorePassMasterDateTests(unittest.TestCase):
         agent = User(email=_uniq("agent") + "@example.com", hashed_password="x", role="agent")
         self.db.add(agent)
         self.db.flush()
-        self.agent = SimpleNamespace(id=agent.id, role="agent", agent_profile=None)
+        port = Port(name="Mumbai", is_active=True)
+        self.db.add(port)
+        self.db.flush()
+        agency = AgentProfile(user_id=agent.id, agency_name="Master Date Agency", location="Mumbai", assigned_port=port.code)
+        self.db.add(agency)
+        self.db.flush()
+        self.agent = SimpleNamespace(id=agent.id, role="agent", agent_profile=agency)
 
         self.vessel = Vessel(
             agent_id=agent.id, name=_uniq("MV"), imo_number=_uniq("IMO"),
@@ -52,6 +61,10 @@ class ShorePassMasterDateTests(unittest.TestCase):
         self.db.add(self.vessel)
         self.db.flush()
 
+        self.db.add(VesselCall(vessel_id=self.vessel.id, vessel_name=self.vessel.name,
+            agency_id=agency.id, port_id=port.id, port_name=port.code,
+            port_timezone="Asia/Kolkata", status="ARRIVED"))
+        self.db.flush()
         self.master = datetime(2026, 8, 20, 18, 0, tzinfo=timezone.utc)
         self.other = self.master + timedelta(days=2)
 

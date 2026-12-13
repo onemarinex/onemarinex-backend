@@ -9,6 +9,8 @@ from app.db.session import get_db
 from app.db.models.user import User
 from app.db.models.crew_profile import CrewProfile
 from app.db.models.aggregator_profile import AggregatorProfile
+from app.db.models.agent_profile import AgentProfile
+from app.db.models.shipping_company import CompanyAuditEvent
 from app.db.models.email_verification import EmailVerification
 from app.services.auth import get_password_hash, verify_password
 from app.services.auth_sessions import create_session, revoke_all_sessions
@@ -42,10 +44,11 @@ def _check_otp_locked(db: Session, email: str, code: str) -> bool:
         db.query(EmailVerification)
         .filter(EmailVerification.email == email)
         .order_by(EmailVerification.id.desc())
+        .populate_existing()
         .with_for_update()
         .first()
     )
-    if not rec or rec.expires_at < datetime.utcnow() or rec.attempts >= OTP_MAX_ATTEMPTS:
+    if not rec or rec.expires_at <= datetime.utcnow() or rec.attempts >= OTP_MAX_ATTEMPTS:
         return False
     if not verify_password(code, rec.code_hash):
         rec.attempts += 1
@@ -110,6 +113,9 @@ class AggregatorRegistrationIn(BaseModel):
     operating_port_id: int
     aggregator_identifier: Optional[str] = None
     status: str = Field(default="Active", pattern="^(Active|Suspended|Inactive)$")
+    crew_requests_enabled: bool = True
+    agency_transfers_enabled: bool = True
+    authorized_agency_ids: List[int] = Field(default_factory=list, max_length=200)
 
 class FleetItem(BaseModel):
     type: str
@@ -129,6 +135,41 @@ class AggregatorUpdate(BaseModel):
 
     fleet: Optional[List[FleetItem]] = None
     documents: Optional[List[str]] = None
+    crew_requests_enabled: Optional[bool] = None
+    agency_transfers_enabled: Optional[bool] = None
+    authorized_agency_ids: Optional[List[int]] = Field(default=None, max_length=200)
+
+
+def _eligibility(aggregator: AggregatorProfile) -> dict:
+    return {
+        "crew_requests_enabled": aggregator.crew_requests_enabled,
+        "agency_transfers_enabled": aggregator.agency_transfers_enabled,
+        "authorized_agency_ids": aggregator.authorized_agency_ids,
+    }
+
+
+def _authorized_agencies(db: Session, agency_ids: List[int], port_id: int) -> List[AgentProfile]:
+    """M08-15: every authorised agency must exist and serve the provider's port."""
+    from app.services.agent_ports import verified_agent_port
+
+    ids = sorted(set(agency_ids))
+    agencies = db.query(AgentProfile).filter(AgentProfile.id.in_(ids)).order_by(AgentProfile.id).all() if ids else []
+    if len(agencies) != len(ids):
+        raise HTTPException(status_code=422, detail="Unknown agency in authorized_agency_ids")
+    for agency in agencies:
+        try:
+            same_port = verified_agent_port(db, agency.assigned_port).id == port_id
+        except HTTPException:
+            same_port = False
+        if not same_port:
+            raise HTTPException(status_code=422, detail=f"Agency {agency.id} does not serve this provider's port")
+    return agencies
+
+
+def _aggregator_out(aggregator: AggregatorProfile) -> dict:
+    data = {c.name: getattr(aggregator, c.name) for c in AggregatorProfile.__table__.columns}
+    data["authorized_agency_ids"] = aggregator.authorized_agency_ids
+    return data
 
 @router.post("/send-otp", status_code=status.HTTP_200_OK)
 def send_registration_otp(body: SendOtpIn, db: Session = Depends(get_db)):
@@ -159,7 +200,8 @@ def send_registration_otp(body: SendOtpIn, db: Session = Depends(get_db)):
         attempts=carried,
     ))
     db.commit()
-    send_email_verification_code(to=email, code=code)
+    if not send_email_verification_code(to=email, code=code):
+        raise HTTPException(status_code=503, detail="Could not send verification code. Try again shortly.")
     return {"message": "Verification code sent."}
 
 
@@ -172,9 +214,11 @@ def verify_registration_otp(body: VerifyOtpIn, db: Session = Depends(get_db)):
         db.query(EmailVerification)
         .filter(EmailVerification.email == email)
         .order_by(EmailVerification.id.desc())
+        .populate_existing()
+        .with_for_update()
         .first()
     )
-    if not rec or rec.expires_at < datetime.utcnow():
+    if not rec or rec.expires_at <= datetime.utcnow():
         raise HTTPException(status_code=400, detail="Code expired — request a new one.")
     if rec.attempts >= OTP_MAX_ATTEMPTS:
         raise HTTPException(status_code=429, detail="Too many attempts — request a new code.")
@@ -312,6 +356,7 @@ def register_aggregator(
 
     if body.mobile_number and db.query(User).filter(User.mobile_number == body.mobile_number).first():
         raise HTTPException(status_code=409, detail="Mobile number already registered")
+    agencies = _authorized_agencies(db, body.authorized_agency_ids, body.operating_port_id)
 
     # 1. Create User
     user = User(
@@ -337,9 +382,16 @@ def register_aggregator(
         operating_port_id=body.operating_port_id,
         aggregator_identifier=agg_id,
         contact_person=body.full_name,
-        status=body.status
+        status=body.status,
+        crew_requests_enabled=body.crew_requests_enabled,
+        agency_transfers_enabled=body.agency_transfers_enabled,
+        authorized_agencies=agencies,
     )
     db.add(aggregator_profile)
+    db.flush()
+    db.add(CompanyAuditEvent(actor_user_id=current_user.id, target_type="aggregator",
+        target_id=aggregator_profile.id, action="provider_eligibility_set",
+        before_state=None, after_state=_eligibility(aggregator_profile)))
 
     try:
         db.commit()
@@ -350,7 +402,7 @@ def register_aggregator(
     db.refresh(aggregator_profile)
     logger.info("aggregator_created actor=%s aggregator=%s user=%s", current_user.id, aggregator_profile.id, user.id)
     # No session is issued: the admin must not receive the new account's tokens.
-    return {"message": "Aggregator created successfully", "data": aggregator_profile}
+    return {"message": "Aggregator created successfully", "data": _aggregator_out(aggregator_profile)}
 
 @router.post("/check", response_model=RegistrationCheckOut)
 def registration_check(body: RegistrationCheckIn, db: Session = Depends(get_db)):
@@ -386,9 +438,18 @@ def update_aggregator(
 
     update_data = payload.dict(exclude_unset=True)
     # Explicit nulls must not blank NOT NULL profile columns.
-    for key in ("company_name", "provider_type", "operating_port_id", "status"):
+    for key in ("company_name", "provider_type", "operating_port_id", "status",
+                "crew_requests_enabled", "agency_transfers_enabled", "authorized_agency_ids"):
         if update_data.get(key, "") is None:
             update_data.pop(key)
+
+    before_eligibility = _eligibility(aggregator)
+    agency_ids = update_data.pop("authorized_agency_ids", None)
+    port_id = update_data.get("operating_port_id", aggregator.operating_port_id)
+    if agency_ids is not None or port_id != aggregator.operating_port_id:
+        # A port move re-checks the kept list so no cross-port mapping survives.
+        aggregator.authorized_agencies = _authorized_agencies(
+            db, aggregator.authorized_agency_ids if agency_ids is None else agency_ids, port_id)
 
     # email/mobile_number/password live on the linked User row, not AggregatorProfile
     user_fields = {"email", "mobile_number", "password"}
@@ -413,6 +474,17 @@ def update_aggregator(
     for key, value in update_data.items():
         setattr(aggregator, key, value)
 
+    if set(update_data) & {"status", "operating_port_id", "provider_type", "crew_requests_enabled"}:
+        db.flush()
+        from app.services.booking_service import reconcile_withdrawn_provider_offers
+        reconcile_withdrawn_provider_offers(db, aggregator.id, current_user.id)
+
+    after_eligibility = _eligibility(aggregator)
+    if after_eligibility != before_eligibility:
+        db.add(CompanyAuditEvent(actor_user_id=current_user.id, target_type="aggregator",
+            target_id=aggregator.id, action="provider_eligibility_changed",
+            before_state=before_eligibility, after_state=after_eligibility))
+
     db.commit()
     db.refresh(aggregator)
     # shortcut: audit is a structured log line (field names only, never values); a durable aggregator audit table needs an approved migration.
@@ -423,5 +495,5 @@ def update_aggregator(
 
     return {
         "message": "Aggregator updated successfully",
-        "data": aggregator
+        "data": _aggregator_out(aggregator)
     }

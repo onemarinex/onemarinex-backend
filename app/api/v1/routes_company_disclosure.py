@@ -181,6 +181,22 @@ class EscalateIn(BaseModel):
     urgency: Literal["ROUTINE", "HIGH", "URGENT"] = "HIGH"
 
 
+@admin_router.get("/safety-escalations/recipients")
+def escalation_recipients(
+    source_kind: Literal["INCIDENT", "SOS"], source_id: int,
+    db: Session = Depends(get_db), actor=Depends(admin),
+):
+    source = case_source(db, source_kind, source_id)
+    call = db.get(VesselCall, source.vessel_call_id) if source.vessel_call_id else None
+    if call is None or classify(source, call) not in CONFIRMED:
+        return []
+    result = []
+    for company in db.query(ShippingCompany).filter_by(status="VERIFIED").order_by(ShippingCompany.id):
+        if covering_claim(db, company_id=company.id, vessel_id=call.vessel_id, occurred_at=case_time(source)):
+            result.append({"id": company.id, "legal_name": company.legal_name, "status": company.status})
+    return result
+
+
 @admin_router.post("/safety-escalations", status_code=201)
 def escalate(body: EscalateIn, db: Session = Depends(get_db), actor=Depends(admin)):
     company = db.get(ShippingCompany, body.company_id)
@@ -332,12 +348,11 @@ def ask(
     if (
         body.event_start.tzinfo is None
         or body.event_end.tzinfo is None
-        or not aware(call.started_at)
-        <= body.event_start
-        < body.event_end
-        <= aware(call.ended_at or now() + timedelta(days=7))
+        or not body.event_start < body.event_end
+        or body.event_start >= aware(call.ended_at or now() + timedelta(days=7))
+        or body.event_end <= aware(call.started_at)
     ):
-        raise HTTPException(422, "Select an event window inside this call.")
+        raise HTTPException(422, "Select an event window overlapping this call.")
     # Serialize duplicate submissions on the company row.
     db.query(ShippingCompany).filter_by(id=company.id).with_for_update().one()
     if (
@@ -525,6 +540,10 @@ def scope_for(db, row, body):
     expiry = body.expires_at or now() + timedelta(days=7)
     if row.source_kind == "CALL":
         call = selected_call(db, row.company_id, row.vessel_call_id)
+        start = max(start, aware(call.started_at))
+        end = min(end, aware(call.ended_at or now() + timedelta(days=7)))
+        if start >= end:
+            raise HTTPException(422, "The requested window no longer overlaps this call.")
         verified = (
             db.query(VesselRoleClaim.id)
             .filter(

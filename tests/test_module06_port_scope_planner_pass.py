@@ -125,6 +125,7 @@ class Module06Db(unittest.TestCase):
         dead = self.vendor(port, 1, category="sightseeing", status="Inactive")
         detail = get_single_sightseeing(live.id, db=self.db)
         self.assertEqual((detail["open_time"], detail["port_timezone"]), ("09:00", "Europe/London"))
+        self.assertIsNone(detail["timings"])
         with self.assertRaises(HTTPException) as gone:
             get_single_sightseeing(dead.id, db=self.db)
         self.assertEqual(gone.exception.status_code, 404)

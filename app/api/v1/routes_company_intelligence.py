@@ -68,7 +68,10 @@ def calls_query(db, company_id, active=False):
         claim_matches_vessel(VesselCall.vessel_id),
         VesselRoleClaim.status.in_(("APPROVED", "AUTO_ACCEPTED")),
         VesselRoleClaim.revoked_at.is_(None),
-        VesselRoleClaim.effective_start < func.least(func.coalesce(VesselCall.ended_at, now), func.coalesce(_legacy_departure_estimate(), now), now),
+        VesselRoleClaim.effective_start <= now,
+        or_(VesselCall.ended_at.is_(None), VesselRoleClaim.effective_start < VesselCall.ended_at),
+        or_(_legacy_departure_estimate().is_(None),
+            VesselRoleClaim.effective_start < _legacy_departure_estimate()),
         or_(
             VesselRoleClaim.effective_end.is_(None),
             VesselRoleClaim.effective_end > VesselCall.started_at,
@@ -84,7 +87,9 @@ def calls_query(db, company_id, active=False):
         )
     query = db.query(VesselCall).filter(claims.exists(), VesselCall.started_at <= now, VesselCall.status != "SCHEDULED")
     if active:
-        query = query.filter(or_(current_call_predicate(now), open_operation_predicate()))
+        from app.services.company_fleet_identity import unambiguous_operational_vessel
+        query = query.filter(unambiguous_operational_vessel(VesselCall.vessel_id),
+                             or_(current_call_predicate(now), open_operation_predicate()))
     return query
 
 
@@ -456,7 +461,7 @@ def selected_port(port_id: int, historical: bool = False,
     rows = query.all()
     if not rows:
         # An eligible port can have no calls in the chosen current/history view.
-        if not calls_query(db, company.id).filter(VesselCall.port_id == port_id).first():
+        if not calls_query(db, company.id, active=not historical).filter(VesselCall.port_id == port_id).first():
             raise HTTPException(404, "Port not found.")
     port = db.get(Port, port_id)
     geography = db.get(PortGeography, port_id)
@@ -475,6 +480,7 @@ def detail(
     company, _ = context
     call = selected_call(db, company.id, call_id)
     result = call_out(db, company.id, call, reporting_period=reporting_window(period_start, period_end))
+    result["current_port_call"] = calls_query(db, company.id, active=True).filter(VesselCall.id == call.id).first() is not None
     result["generated_at"] = datetime.now(UTC)
     return result
 

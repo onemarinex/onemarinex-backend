@@ -1,13 +1,14 @@
+from app.services.agent_ports import agent_call_port_filter, require_agent_call_port
 """Exclusive selected-provider transport. Completion never confirms vessel movement."""
 
-from typing import Optional
+from typing import Literal, Optional
 
 from datetime import datetime, timedelta, timezone
 import hashlib
 import secrets
 import json
 from fastapi import APIRouter, Depends, HTTPException, Response, Query, Header
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 from app.api.v1.routes_auth import get_current_user
 from app.api.v1.routes_agents import _agent_vessel, _movement_out
@@ -63,14 +64,18 @@ def release_driver(db, t):
             driver.status = "Available"
 
 
-def selected_provider(db, provider_id, call):
+def selected_provider(db, provider_id, call, agency_id):
     row = (
         db.query(AggregatorProfile)
         .filter_by(id=provider_id, operating_port_id=call.port_id)
+        .with_for_update()
         .first()
     )
     if row is None or (row.status or "").lower() != "active":
         raise HTTPException(422, "Select an active provider at this call's port")
+    # PD-08/PD-09: only new offers are gated; past transfers keep their provider.
+    if not row.accepts_agency_transfers_from(agency_id):
+        raise HTTPException(403, "This provider is not authorised for your agency's transfers")
     return row
 
 
@@ -101,6 +106,10 @@ def call_zone(row, call_id):
     return call_port_timezone(db, db.get(VesselCall, call_id)) if db is not None else None
 
 
+def passenger_count(t):
+    return t.passenger_count if t.passenger_count is not None else len(t.assignment_ids or [])
+
+
 def serialize(t):
     return {
         "id": t.id,
@@ -108,6 +117,8 @@ def serialize(t):
         "port_timezone": call_zone(t, t.vessel_call_id),
         "provider_id": t.provider_id,
         "assignment_ids": t.assignment_ids,
+        "passenger_kind": "OTHER" if t.passenger_count is not None else "CREW",
+        "passenger_count": passenger_count(t),
         "movement_type": t.movement_type,
         "pickup": t.pickup,
         "destination": t.destination,
@@ -134,6 +145,7 @@ def scoped(db, transfer_id, actor, *, lock=False):
     row = query.first()
     if row is None:
         raise HTTPException(404, "Transfer not found")
+    require_agent_call_port(db, actor, db.get(VesselCall, row.vessel_call_id))
     return row
 
 
@@ -143,6 +155,7 @@ def providers(
     db: Session = Depends(get_db),
     actor: User = Depends(get_current_user),
 ):
+    agency = agent(db, actor)
     vessel = _agent_vessel(db, actor, vessel_id)
     call = db.query(VesselCall).filter_by(vessel_id=vessel.id, ended_at=None).first()
     if call is None:
@@ -153,6 +166,8 @@ def providers(
         .filter(
             AggregatorProfile.operating_port_id == call.port_id,
             AggregatorProfile.status.ilike("active"),
+            AggregatorProfile.agency_transfers_enabled.is_(True),
+            AggregatorProfile.authorized_agencies.any(id=agency.id),
         )
         .order_by(AggregatorProfile.id)
         .limit(500)
@@ -182,15 +197,37 @@ def assignments(
 
 
 class TransferIn(BaseModel):
+    """Stage 2 A2. CREW passengers are manifest assignments; OTHER passengers
+    (owner reps, agency staff) are a bare count with no identity and no
+    assignment, so they can only ride a general TRANSFER, never a movement."""
+
     vessel_call_id: int = Field(gt=0)
     provider_id: int = Field(gt=0)
-    assignment_ids: list[int] = Field(min_length=1, max_length=100)
-    movement_type: str = Field(pattern="^(SIGN_ON|SIGN_OFF)$")
+    passenger_kind: Literal["CREW", "OTHER"] = "CREW"
+    assignment_ids: list[int] = Field(default_factory=list, max_length=100)
+    passenger_count: Optional[int] = Field(default=None, ge=1, le=100)
+    movement_type: str = Field(pattern="^(SIGN_ON|SIGN_OFF|TRANSFER)$")
     pickup: str = Field(min_length=2, max_length=500)
     destination: str = Field(min_length=2, max_length=500)
     travel_at: datetime
     requirements: str = Field(default="", max_length=2000)
     client_request_id: Optional[str] = Field(default=None, min_length=8, max_length=64)
+
+    @model_validator(mode="after")
+    def passengers_match_kind(self):
+        if self.passenger_kind == "CREW":
+            if not self.assignment_ids:
+                raise ValueError("Select at least one crew member")
+            if self.passenger_count is not None:
+                raise ValueError("Crew passengers are counted from the selected crew")
+        else:
+            if self.assignment_ids:
+                raise ValueError("Other passengers cannot reference crew assignments")
+            if self.passenger_count is None:
+                raise ValueError("Enter the number of other passengers")
+            if self.movement_type != "TRANSFER":
+                raise ValueError("Other passengers can only travel on a Crew Transfer")
+        return self
 
 
 @router.post("", status_code=201)
@@ -203,6 +240,10 @@ def create(
     if body.travel_at.tzinfo is None:
         raise HTTPException(422, "Travel time must include a timezone")
     db.query(AgentProfile).filter_by(id=agency.id).with_for_update().one()
+    call = db.query(VesselCall).filter_by(id=body.vessel_call_id).with_for_update().populate_existing().first()
+    if call is None or call.agency_id != agency.id:
+        raise HTTPException(404, "Port call not found")
+    require_agent_call_port(db, actor, call)
     payload = body.model_dump(mode="json", exclude={"client_request_id"})
     payload["travel_at"] = aware(body.travel_at).astimezone(timezone.utc).isoformat()
     fingerprint = digest(json.dumps(payload, sort_keys=True))
@@ -218,12 +259,9 @@ def create(
                     409, "Retry key already belongs to a different transfer request"
                 )
             return serialize(previous)
-    call = db.get(VesselCall, body.vessel_call_id)
-    if call is None or call.agency_id != agency.id:
-        raise HTTPException(404, "Port call not found")
     if call.ended_at:
         raise HTTPException(409, "Port call is closed")
-    selected_provider(db, body.provider_id, call)
+    selected_provider(db, body.provider_id, call, agency.id)
     ids = list(dict.fromkeys(body.assignment_ids))
     passengers = (
         db.query(CrewAssignment)
@@ -245,7 +283,7 @@ def create(
         agency_id=agency.id,
         created_by_user_id=actor.id,
         request_fingerprint=fingerprint,
-        **body.model_dump(exclude={"assignment_ids"}),
+        **body.model_dump(exclude={"assignment_ids", "passenger_kind"}),
         assignment_ids=ids,
     )
     db.add(t)
@@ -265,7 +303,10 @@ def transfers(
 ):
     query = db.query(AgencyTransfer)
     if actor.role == "agent":
-        query = query.filter_by(agency_id=agent(db, actor).id)
+        agency = agent(db, actor)
+        query = query.filter_by(agency_id=agency.id).join(VesselCall).filter(
+            agent_call_port_filter(db, actor)
+        )
     elif actor.role == "aggregator":
         query = query.filter_by(provider_id=provider(db, actor).id)
     else:
@@ -308,7 +349,7 @@ def action(
             raise HTTPException(422, "A reason is required")
         if body.action == "reassign":
             selected_provider(
-                db, body.provider_id, db.get(VesselCall, t.vessel_call_id)
+                db, body.provider_id, db.get(VesselCall, t.vessel_call_id), t.agency_id
             )
             if body.provider_id == t.provider_id:
                 raise HTTPException(422, "Select a different provider")
@@ -419,7 +460,7 @@ def driver_output(t):
         "destination": t.destination,
         "travel_at": t.travel_at,
         "port_timezone": call_zone(t, t.vessel_call_id),
-        "passenger_count": len(t.assignment_ids),
+        "passenger_count": passenger_count(t),
         "status": t.status,
     }
 
@@ -473,6 +514,7 @@ class PrepareIn(BaseModel):
     crew_name: str = Field(min_length=1, max_length=255)
     passport_number: str = Field(min_length=1, max_length=64)
     nationality: str = Field(min_length=2, max_length=80)
+    rank: Optional[str] = Field(default=None, max_length=100)
 
 
 @router.post("/passengers", status_code=201)
@@ -489,6 +531,7 @@ def prepare_passenger(
             crew_name=body.crew_name,
             passport_number=body.passport_number,
             nationality=body.nationality,
+            rank=body.rank,
             actor=actor,
             confirmed=False,
         )
@@ -523,9 +566,17 @@ def confirm_movement(
     )
     if a is None:
         raise HTTPException(404, "Active assignment not found")
+    require_agent_call_port(db, actor, a.vessel_call)
     if a.ended_at is not None:
         raise HTTPException(409, "Assignment is already closed")
     if body.action == "SIGN_ON":
+        from app.services.crew_identity import validate_passport_number, normalize_nationality, CrewIdentityConflict
+        try:
+            validate_passport_number(a.passport_number)
+            if not normalize_nationality(a.nationality, strict=True):
+                raise ValueError("Nationality is required")
+        except (CrewIdentityConflict, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
         if a.signed_on_at is None:
             a.signed_on_at = now()
             crew_movement._audit_movement(db, a, actor, "SIGN_ON", a.signed_on_at)

@@ -31,6 +31,17 @@ def identity_key():
     )
 
 
+def unambiguous_operational_vessel(vessel_column):
+    target, duplicate = aliased(Vessel), aliased(Vessel)
+    number = canonical_imo(target.imo_number)
+    matches = select(func.count(duplicate.id)).where(
+        canonical_imo(duplicate.imo_number) == number
+    ).correlate(target).scalar_subquery()
+    return select(target.id).where(
+        target.id == vessel_column, or_(number.is_(None), matches == 1)
+    ).correlate_except(target).exists()
+
+
 def claim_matches_vessel(vessel_column):
     if vessel_column is None:
         return false()

@@ -308,14 +308,19 @@ def mark_magic_link_stop_reached(
         longitude=body.longitude,
         notes=body.notes,
         on_new_event=_queue_arrival,
+        commit=False,
     )
     if stop_type == "trip_end" or stop_id == "trip_end":
         # PD-05: the first Trip End (Port) reach fixes the final fare once.
         from app.services.booking_service import finalize_fare
         locked = _lock_booking(db, magic_link.booking)
         if locked.status in (BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS):
-            finalize_fare(locked, reach_event.reached_at)
-        db.commit()
+            if locked.final_return_at is None:
+                locked.final_return_at = reach_event.reached_at
+                locked.final_return_latitude = reach_event.latitude
+                locked.final_return_longitude = reach_event.longitude
+            finalize_fare(locked, locked.final_return_at)
+    db.commit()
 
     if booking and event_created:
         deliver(db, booking_id=booking.id)
@@ -592,7 +597,7 @@ def assign_driver_endpoint(
     if (provider.status or "").lower() != "active":
         raise HTTPException(status_code=403, detail="Active provider profile required")
 
-    booking = _get_booking_action_row(db, booking_id)
+    booking = _lock_booking(db, get_booking_by_identifier(db, booking_id))
     assigned_provider_id = booking.provider_id or booking.aggregator_id
     if assigned_provider_id != provider.id:
         raise HTTPException(status_code=403, detail="Booking not assigned to your provider account")
@@ -620,8 +625,10 @@ def assign_driver_endpoint(
             },
         }
 
-    if current_status != BookingStatus.PROVIDER_ACCEPTED.value:
-        raise HTTPException(status_code=400, detail="Booking must be accepted before assigning a driver")
+    assignable = {BookingStatus.PROVIDER_ACCEPTED.value, BookingStatus.DRIVER_ASSIGNED.value,
+                  BookingStatus.DRIVER_ACCEPTED.value, BookingStatus.ARRIVED.value}
+    if current_status not in assignable or booking.trip_started_at or booking.started_at:
+        raise HTTPException(status_code=400, detail="A driver can be assigned only before the trip starts")
 
     # Row lock serialises with driver retirement, which locks the same row.
     driver = (
@@ -650,7 +657,7 @@ def assign_driver_endpoint(
         db.query(CabBooking)
         .filter(
             CabBooking.id == booking.id,
-            func.lower(cast(CabBooking.status, String)) == BookingStatus.PROVIDER_ACCEPTED.value,
+            func.lower(cast(CabBooking.status, String)).in_(assignable),
             CabBooking.provider_id == provider.id,
         )
         .update(
@@ -669,6 +676,10 @@ def assign_driver_endpoint(
     if updated_rows == 0:
         raise HTTPException(status_code=409, detail="Booking is no longer in accepted state")
 
+    db.refresh(booking)
+    if already_assigned_driver_id and already_assigned_driver_id != driver.id:
+        from app.services.booking_service import _release_driver
+        _release_driver(db, already_assigned_driver_id, booking.id)
     create_timeline_event(
         db,
         booking_db_id=booking.id,
@@ -676,6 +687,7 @@ def assign_driver_endpoint(
         actor_id=provider.id,
         actor_type="provider",
         metadata={
+            "previous_driver_id": already_assigned_driver_id,
             "driver_id": driver.id,
             "driver_name": driver.name,
             "vehicle_number": driver.vehicle_number,
@@ -745,3 +757,61 @@ def complete_trip_endpoint(
     booking = get_booking_by_identifier(db, booking_id)
     updated = complete_trip(db, booking, current_driver, **body.model_dump())
     return serialize_booking(updated)
+
+
+class MagicLinkReissueIn(BaseModel):
+    reason: str = Field(min_length=10, max_length=2000)
+    expected_driver_id: int = Field(gt=0)
+
+
+@router.post("/{booking_id}/magic-link/reissue")
+def reissue_booking_magic_link(
+    booking_id: str,
+    body: MagicLinkReissueIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Issue a new bearer scope with an attributable recovery record."""
+    from app.db.models.aggregator_profile import AggregatorProfile
+    from app.services.booking_service import ensure_provider_access, resolve_port
+
+    reason = body.reason.strip()
+    if len(reason) < 10:
+        raise HTTPException(422, "Give a recovery reason of at least 10 characters.")
+    if current_user.role not in {"aggregator", "superadmin"}:
+        raise HTTPException(403, "Not authorized to reissue trip links")
+    booking = get_booking_by_identifier(db, booking_id)
+    # Match the public write lock order to avoid recovery/start deadlocks.
+    db.query(DriverMagicLink).filter_by(booking_id=booking.id).with_for_update().first()
+    booking = _lock_booking(db, booking)
+    provider_id = booking.provider_id or booking.aggregator_id
+    provider = db.get(AggregatorProfile, provider_id) if provider_id else None
+    driver_id = booking.assigned_driver_id or booking.driver_id
+    if driver_id != body.expected_driver_id:
+        raise HTTPException(409, "The driver assignment changed. Reload the trip.")
+    driver = db.get(Driver, driver_id) if driver_id else None
+    if provider is None or driver is None or driver.aggregator_id != provider.id:
+        raise HTTPException(409, "A current provider and driver assignment are required.")
+    ongoing = booking.status in {BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS}
+    prestart = booking.status in {BookingStatus.DRIVER_ASSIGNED, BookingStatus.DRIVER_ACCEPTED, BookingStatus.ARRIVED}
+    if not ongoing and not prestart:
+        raise HTTPException(409, "This trip cannot receive a new link.")
+    if current_user.role == "aggregator":
+        ensure_provider_access(booking, current_user)
+        port = resolve_port(db, booking.port)
+        if (provider.status or "").lower() != "active" or not port or provider.operating_port_id != port.id:
+            raise HTTPException(403, "An active provider assigned to this trip port is required.")
+    elif (provider.status or "").lower() == "active" or not ongoing or not (booking.trip_started_at or booking.started_at):
+        raise HTTPException(403, "Central recovery requires an already started trip with an inactive provider.")
+    link = rotate_magic_link(db, booking)
+    if link is None:
+        link = create_or_refresh_magic_link(db, booking, provider.id)
+    db.add(BookingTimeline(
+        booking_id=booking.id, event_type="MAGIC_LINK_REISSUED",
+        actor_id=current_user.id, actor_type=current_user.role,
+        event_metadata={"reason": reason, "driver_id": driver_id, "provider_id": provider.id},
+        event_time=datetime.now(timezone.utc),
+    ))
+    db.commit()
+    return {"booking_id": booking.booking_id,
+            "magic_link": {"token": link.token, "path": f"/magic-link/{link.token}"}}

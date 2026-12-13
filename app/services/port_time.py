@@ -35,18 +35,20 @@ def strict_port_timezone(db, port_id=None, port_name=None) -> Optional[str]:
     key = canonical_port_key(port_name)
     if port_id is not None:
         port = db.get(Port, port_id)
-        if port is None or (key and key != canonical_port_key(port.name)):
+        if port is None or (key and key not in {port.canonical_key, canonical_port_key(port.name), canonical_port_key(port.code)}):
             return None
-        key = canonical_port_key(port.name)
+        key = port.canonical_key or canonical_port_key(port.code)
     else:
-        matches = [port for port in db.query(Port) if canonical_port_key(port.name) == key] if key else []
+        matches = [port for port in db.query(Port) if key in {port.canonical_key, canonical_port_key(port.name), canonical_port_key(port.code)}] if key else []
         if len(matches) > 1:
             return None
         port = matches[0] if matches else None
+        if port is not None:
+            key = port.canonical_key or canonical_port_key(port.code)
     if not key:
         return None
     configured = {row.timezone.strip() for row in db.query(PortRule)
-        if canonical_port_key(row.port_name) == key and (row.timezone or "").strip()}
+        if canonical_port_key(row.port_name) in ({key, canonical_port_key(port.name)} if port else {key}) and (row.timezone or "").strip()}
     if configured:
         if len(configured) != 1:
             return None

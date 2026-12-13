@@ -193,34 +193,26 @@ def record_login(db: Session, *, role: str, email: str,
 
 
 def _check_credential(db: Session, row, password: str, hashed: str) -> bool:
-    """Verify a password under the shared attempt policy.
-
-    Returns True on success. Raises 429 when the account is locked or the
-    attempt is too soon after the last, and returns False for a wrong
-    password — which the caller turns into the same 401 an unknown email
-    gets, so a failure still says nothing about whether the account exists.
-
-    `row` is None for an unknown email. There is nothing to count against, and
-    inventing a record for every string anyone types is its own problem, so
-    those are simply not counted. The rate an attacker can enumerate addresses
-    is an infrastructure limit, not this one.
-    """
+    """Enforce persisted account limits while returning one public failure shape."""
     from app.services import attempt_limits
 
     if row is None:
         return False
 
     now = datetime.now(timezone.utc)
-    attempt_limits.assert_attempt_allowed(row, now=now, fields=attempt_limits.AUTH)
+    try:
+        attempt_limits.assert_attempt_allowed(row, now=now, fields=attempt_limits.AUTH)
+    except HTTPException as exc:
+        if exc.status_code != 429:
+            raise
+        return False
 
     if verify_password(password, hashed):
         attempt_limits.record_success(row, fields=attempt_limits.AUTH)
         return True
 
-    locked = attempt_limits.record_failure(row, now=now, fields=attempt_limits.AUTH)
+    attempt_limits.record_failure(row, now=now, fields=attempt_limits.AUTH)
     db.commit()
-    if locked:
-        raise attempt_limits.locked_out_error()
     return False
 
 
@@ -366,6 +358,17 @@ def forgot_password(body: ForgotPasswordIn, db: Session = Depends(get_db)):
     return {"message": "If that email is registered, a reset code has been sent."}
 
 
+def check_reset_challenge(db: Session, reset: PasswordReset, code: str) -> bool:
+    """The locked challenge carries its own issued guess budget."""
+    if reset.failed_attempts >= reset.max_attempts:
+        return False
+    if verify_password(code, reset.token):
+        return True
+    reset.failed_attempts += 1
+    db.commit()
+    return False
+
+
 @router.post("/reset-password")
 def reset_password(body: ResetPasswordIn, db: Session = Depends(get_db)):
     generic_error = HTTPException(status_code=400, detail="Invalid or expired reset code")
@@ -379,10 +382,9 @@ def reset_password(body: ResetPasswordIn, db: Session = Depends(get_db)):
         .with_for_update()
         .first()
     )
-    if not reset or reset.expires_at < datetime.utcnow():
+    if not reset or reset.expires_at <= datetime.utcnow():
         raise generic_error
-    # F05-04: wrong codes count against the account's shared attempt lockout (429 once locked).
-    if not _check_credential(db, user, body.code, reset.token):
+    if not check_reset_challenge(db, reset, body.code):
         raise generic_error
 
     user.hashed_password = get_password_hash(body.new_password)

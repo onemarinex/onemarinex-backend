@@ -149,7 +149,7 @@ class DemoReports(unittest.TestCase):
         self.assertEqual(source.call_args.args[-1], 9)
 
     def test_demo_survey_adapter_keeps_exact_public_fictional_context(self):
-        from app.api.v1.routes_welfare import statistics
+        from app.api.v1.routes_welfare import statistics, SurveyIn
         fixture = create_demo_data(self.anchor)
         source = fixture["surveys"]
         calls = {call["id"]: call for call in fixture["calls"]}
@@ -165,6 +165,8 @@ class DemoReports(unittest.TestCase):
             self.assertEqual(record.port_id, calls[row["call_id"]]["port_id"])
             self.assertEqual(record.vessel_call_id, row["call_id"])
             self.assertEqual(record.message, row["comment"])
+            self.assertEqual(record.answers["survey_version"], 3)
+            SurveyIn(assignment_id=1, experience_at=record.experience_at, **record.answers)
         self.assertTrue(reducer.call_args.kwargs["suppress"])
         self.assertEqual(reducer.call_args.kwargs["publication_ids"]["population"], {row["id"] for row in source})
         self.assertEqual(result["respondents"], 40)

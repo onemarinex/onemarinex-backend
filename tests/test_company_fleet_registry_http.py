@@ -133,7 +133,8 @@ class RegistryHTTP(unittest.TestCase):
                                         occurred_at=datetime(2026, 8, 1, tzinfo=timezone.utc), include_declared=True))
 
     def test_competing_period_change_keeps_original_access_and_enters_real_conflict_queue(self):
-        self.add(self.declaration(end_date="2026-07-01"))
+        # Exact UTC handover; date-only end inputs include the entire local day.
+        self.add(self.declaration(end_date=fixture.JUL.isoformat()))
         other = self.other_company()
         self.db.add(VesselRoleClaim(company_id=other.id, vessel_id=self.vessel.id, imo_number=self.vessel.imo_number,
                                    role="REGISTERED_OWNER", status="AUTO_ACCEPTED", effective_start=fixture.JUL))

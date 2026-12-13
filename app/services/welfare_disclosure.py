@@ -15,7 +15,9 @@ SURVEY_PUBLICATION_POLICY_VERSION = 3
 QUESTIONS = ("went_ashore", "difficulty", "barriers", "facility_access", "outcome",
              "nonparticipation_reason", "satisfaction", "extra_charge")
 FIELD_MAP = {**{k: "aggregate and screened cohort explorer" for k in QUESTIONS},
+    "demanding_party": "restricted payment-demand evidence",
     "amount_paid": "restricted evidence only: precise amount can identify a person",
+    "amount_demanded": "restricted evidence only: precise amount can identify a person",
     "currency": "restricted evidence only: payment context can identify a person",
     "message": "allowlisted generic phrases only; other originals restricted",
     "experience_at": "UTC calendar month; source for survey period attribution",
@@ -41,9 +43,23 @@ def screened_text(value):
     normalized = " ".join((value or "").strip().rstrip(".! ").lower().split())
     return normalized.capitalize() + "." if normalized in SAFE_PHRASES else None
 
+def participation_code(answers):
+    value = answers.get("went_ashore")
+    if answers.get("survey_version") != 3:
+        if value == "DID_NOT_ATTEMPT":
+            return "LEGACY_NONATTEMPT_OR_CHOICE"
+        if value == "NO":
+            return "LEGACY_UNABLE_OR_DENIED"
+    return value
+
+
 def safe_answers(row):
     answers = row.answers or {}
-    return {k: answers.get(k) for k in QUESTIONS}
+    output = {k: answers.get(k) for k in QUESTIONS}
+    output["went_ashore"] = participation_code(answers)
+    if answers.get("survey_version") == 3:
+        output["survey_version"] = 3
+    return output
 
 def signature(row):
     return json.dumps({"answers": safe_answers(row), "text": screened_text(row.message)}, sort_keys=True)

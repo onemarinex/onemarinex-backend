@@ -28,6 +28,12 @@ class LifecycleEntitlement(unittest.TestCase):
     card = fixture.ShoreLeaveStatusTests.card
 
     def member(self):
+        from app.db.models.port import Port
+        from app.db.models.port_rule import PortRule
+        if self.db.query(Port).filter_by(code="port_test").first() is None:
+            self.db.add(Port(name="Test", code="port_test", crew_visible=True, is_active=True))
+            self.db.add(PortRule(port_name="port_test", timezone="Asia/Kolkata"))
+            self.db.flush()
         vessel = self.vessel(agency_name=self.agency.agency_name)
         call = self.assign(vessel, eligible=True)
         assignment = self.db.query(CrewAssignment).filter_by(vessel_call_id=call.id).one()
@@ -203,6 +209,19 @@ class LifecycleEntitlement(unittest.TestCase):
             manifest.shore_pass_valid_upto = fixture.NOW-timedelta(days=1); self.db.flush()
             retry = book_cab(body, db=self.db, current_user=self.crew)
             self.assertEqual(retry.booking_id, booked.booking_id)
+
+    def test_port_hidden_during_quote_rejects_booking_before_commit(self):
+        from app.db.models.port import Port
+        self.member()
+        def hide(*args, **kwargs):
+            self.db.query(Port).filter_by(code="port_test").one().crew_visible = False
+            self.db.flush()
+            return (100, 1)
+        with self.booking_stubs(fare=hide):
+            with self.assertRaises(HTTPException) as failure:
+                book_cab(self.body(), db=self.db, current_user=self.crew)
+        self.assertEqual(failure.exception.status_code, 409)
+        self.assertEqual(self.db.query(CabBooking).count(), 0)
 
     def test_real_booking_route_rejects_expiry_during_provider_lookup(self):
         _, _, _, manifest = self.member()

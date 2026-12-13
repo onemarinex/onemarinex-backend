@@ -42,7 +42,7 @@ def test_sos_admin_rows_carry_their_own_port_zone(db):
 
 
 def test_booking_serializer_zone_follows_the_booking_port(db):
-    vizag, dubai, none = CabBooking(port="Port of Visakhapatnam"), CabBooking(port="Jebel Ali"), CabBooking(port=None)
+    vizag, dubai, none = CabBooking(port="Port of Visakhapatnam", quote_snapshot={"port_timezone": "Asia/Kolkata"}), CabBooking(port="Jebel Ali", quote_snapshot={"port_timezone": "Asia/Dubai"}), CabBooking(port=None)
     with db.no_autoflush:  # Attached but never flushed: no row is written.
         db.add_all([vizag, dubai, none])
         assert [_booking_port_timezone(b) for b in (vizag, dubai, none)] == ["Asia/Kolkata", "Asia/Dubai", None]

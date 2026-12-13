@@ -205,7 +205,7 @@ def apply_change(db, company, actor, rows, body):
         raise HTTPException(422, "Use Correct Vessel Details in the fleet registry for this independent declaration.")
     try:
         point = fleet.boundary(body.effective_date)
-        end = fleet.boundary(body.end_date)
+        end = fleet.boundary(body.end_date, inclusive_end=True)
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     if body.action in ("END", "ROLES") and (
@@ -391,7 +391,7 @@ def apply_reviewed_change(db, change, actor, decision):
         else first.effective_start
     )
     end = (
-        fleet.boundary(body.end_date) if body.action == "TYPO" else first.effective_end
+        fleet.boundary(body.end_date, inclusive_end=True) if body.action == "TYPO" else first.effective_end
     )
     row = fleet.DeclarationIn(
         imo_number=vessel.imo_number,

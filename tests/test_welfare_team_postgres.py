@@ -26,7 +26,10 @@ def postgres_fixture():
     if not url:
         pytest.skip("Set WELFARE_TEAM_TEST_DATABASE_URL to the disposable local fixture database")
     parsed = make_url(url)
-    if (parsed.host, parsed.port, parsed.database, parsed.username) != ("127.0.0.1", 58684, "welfare_fixture", "postgres"):
+    if (parsed.get_backend_name(), parsed.host, parsed.port, parsed.database, parsed.username) not in {
+        ("postgresql", "127.0.0.1", 58684, "welfare_fixture", "postgres"),
+        ("postgresql", "127.0.0.1", 55957, "company_ops_fixture", "fixture"),
+    }:
         pytest.fail("Refusing to run outside the designated disposable local fixture")
     schema = f"test_welfare_team_{uuid4().hex}"
     control = create_engine(url)

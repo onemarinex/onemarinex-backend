@@ -3,7 +3,7 @@ from app.db.models.crew_sos import CrewSos
 from app.services.collection_pages import page_all
 from fastapi import Response
 from app.services.result_limits import capped_response
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, status, Request
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from typing import List, Optional
@@ -1331,9 +1331,13 @@ def get_agent_safety_report_snapshot(
     current_user = Depends(get_current_user),
 ):
     """Read an artifact without rebuilding it from mutable current state."""
+    from app.services.report_snapshots import serialize_report_snapshot
+    return serialize_report_snapshot(_report_snapshot_or_404(db, current_user, snapshot_id))
+
+
+def _report_snapshot_or_404(db, current_user, snapshot_id, *, lock=False):
     from app.db.models.agent_profile import AgentProfile
     from app.db.models.report_snapshot import ReportSnapshot
-    from app.services.report_snapshots import serialize_report_snapshot
 
     query = db.query(ReportSnapshot).filter(ReportSnapshot.id == snapshot_id)
     if current_user.role == "agent":
@@ -1346,10 +1350,80 @@ def get_agent_safety_report_snapshot(
     elif current_user.role != "superadmin":
         raise HTTPException(status_code=403, detail="Not authorized")
 
-    snapshot = query.first()
+    snapshot = (query.with_for_update().populate_existing() if lock else query).first()
     if not snapshot:
         raise HTTPException(status_code=404, detail="Report snapshot not found")
+    return snapshot
+
+
+@router.put("/agent/report-snapshots/{snapshot_id}/pdf")
+async def retain_agent_safety_report_pdf(snapshot_id: int, request: Request,
+    db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """Retain the publisher-rendered export once; canonical JSON remains authoritative."""
+    import json
+    from starlette.concurrency import run_in_threadpool
+    if current_user.role not in {"agent", "superadmin"}:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/pdf":
+        raise HTTPException(status_code=415, detail="Supply an application/pdf export")
+    try:
+        options = json.loads(request.headers.get("X-Report-Render-Options", "{}"))
+        if not isinstance(options, dict) or set(options) - {"timeline", "notes", "location", "system"} or any(type(value) is not bool for value in options.values()):
+            raise ValueError()
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=422, detail="Invalid report section choices") from None
+    content = bytearray()
+    async for chunk in request.stream():
+        if len(content) + len(chunk) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="The report PDF exceeds 20 MiB")
+        content.extend(chunk)
+    pdf = bytes(content)
+    if not pdf.startswith(b"%PDF-") or not pdf.rstrip().endswith(b"%%EOF"):
+        raise HTTPException(status_code=422, detail="The report export is not a PDF document")
+    # A slow upload must not hold the lock needed by another publisher retry.
+    # Keep the blocking row lock and commit off the ASGI event loop.
+    return await run_in_threadpool(_store_report_pdf, db, current_user, snapshot_id,
+                                   request.headers.get("X-Report-Payload-SHA256"), options, pdf)
+
+
+def _store_report_pdf(db, current_user, snapshot_id, payload_hash, options, pdf):
+    import hashlib
+    from app.services.report_snapshots import serialize_report_snapshot
+    snapshot = _report_snapshot_or_404(db, current_user, snapshot_id, lock=True)
+    if snapshot.generated_by_user_id != current_user.id:
+        raise HTTPException(status_code=403, detail="Only this snapshot's publisher can retain its rendered export")
+    if payload_hash != snapshot.payload_sha256:
+        raise HTTPException(status_code=409, detail="The rendered export must identify its original snapshot payload")
+    digest = hashlib.sha256(pdf).hexdigest()
+    if snapshot.pdf_bytes is not None:
+        if snapshot.pdf_sha256 != digest or bytes(snapshot.pdf_bytes) != pdf or snapshot.pdf_render_options != options:
+            raise HTTPException(status_code=409, detail="This report export is already retained; generate a new snapshot for another export")
+        return serialize_report_snapshot(snapshot)
+    snapshot.pdf_bytes = pdf
+    snapshot.pdf_sha256 = digest
+    snapshot.pdf_render_options = options
+    snapshot.pdf_retained_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(snapshot)
     return serialize_report_snapshot(snapshot)
+
+
+@router.get("/agent/report-snapshots/{snapshot_id}/pdf")
+def get_agent_safety_report_pdf(snapshot_id: int, db: Session = Depends(get_db),
+                                current_user=Depends(get_current_user)):
+    from fastapi import Response
+    import hashlib
+    snapshot = _report_snapshot_or_404(db, current_user, snapshot_id)
+    if snapshot.pdf_bytes is None:
+        raise HTTPException(status_code=409, detail="This older snapshot has no retained PDF artifact; its original payload remains available")
+    if hashlib.sha256(snapshot.pdf_bytes).hexdigest() != snapshot.pdf_sha256:
+        raise HTTPException(status_code=409, detail="The retained report artifact failed integrity verification")
+    return Response(bytes(snapshot.pdf_bytes), media_type="application/pdf", headers={
+        "Content-Disposition": f'attachment; filename="heyports-report-{snapshot.id}.pdf"',
+        "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+        "X-Report-SHA256": snapshot.pdf_sha256,
+    })
+
 
 
 @router.get("/{id:int}/timeline")

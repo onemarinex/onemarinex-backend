@@ -16,9 +16,13 @@ app.include_router(routes_chat_moderation.router, prefix="/api/v1/superadmin")
 crew, profile = _crew(fixture.db, "Browser SOS Crew")
 crew.email = "sos-browser@example.com"
 crew.hashed_password = FIXTURE_PASSWORD_HASH
-_, _, _, _, assignment = _context(fixture.db, profile, "Browser Agency", "Browser Vessel")
-port_id = fixture.db.query(Port.id).filter_by(name="Fixture port").one()[0]
+_, agency, _, _, assignment = _context(fixture.db, profile, "Browser Agency", "Browser Vessel")
+port = fixture.db.query(Port).filter_by(name="Fixture port").one()
+port_id = port.id
 assignment.vessel_call.port_id = port_id
+assignment.vessel_call.port_name = port.code
+assignment.vessel_call.port_timezone = "Asia/Kolkata"
+agency.assigned_port = port.code
 _trip(fixture.db, profile, assignment)
 for label, created in (
     ("Before chat access", datetime.now(timezone.utc) - timedelta(days=90)),

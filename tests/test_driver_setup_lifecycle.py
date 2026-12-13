@@ -11,12 +11,10 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-import app.db.base  # noqa: F401
+from app.db.base import Base
 from app.api.v1 import routes_auth, routes_drivers
 from app.db.models.aggregator_profile import AggregatorProfile
-from app.db.models.auth_session import AuthSession
 from app.db.models.driver import Driver
-from app.db.models.login_event import LoginEvent
 from app.db.models.password_reset import PasswordReset
 from app.db.models.user import User
 from app.db.session import get_db
@@ -35,9 +33,7 @@ def env(monkeypatch):
                         lambda *, to, name, code, hours: sent.append({"to": to, "code": code}) or True)
 
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    for table in (User.__table__, AggregatorProfile.__table__, Driver.__table__, AuthSession.__table__,
-                  LoginEvent.__table__, PasswordReset.__table__):
-        table.create(engine)
+    Base.metadata.create_all(engine)
     with Session(engine) as db:
         for n in (1, 2):
             user = User(email=f"p{n}@example.com", hashed_password=get_password_hash(PROVIDER_PASSWORD), role="aggregator")
@@ -120,6 +116,23 @@ def test_expired_and_wrong_codes_fail_like_an_unknown_email(env):
         db.commit()
     assert setup(client, "driver2@example.test", code).status_code == 400
     assert login(client, "driver2@example.test", NEW_PASSWORD).status_code == 401
+
+
+def test_setup_code_is_expired_at_exact_boundary(env, monkeypatch):
+    client, sent, engine = env
+    create_driver(client)
+    now = datetime(2026, 12, 9, 12)
+    with Session(engine) as db:
+        db.query(PasswordReset).update({"expires_at": now})
+        db.commit()
+    class Clock(datetime):
+        @classmethod
+        def utcnow(cls):
+            return now
+    monkeypatch.setattr(routes_drivers, 'datetime', Clock)
+    assert setup(client, 'driver2@example.test', sent[0]['code']).status_code == 400
+    with Session(engine) as db:
+        assert db.query(PasswordReset).count() == 1
 
 
 def test_provider_reset_revokes_sessions_and_never_returns_a_password(env):

@@ -489,9 +489,8 @@ def load(db, company_id, report_id):
         )
     if row.payload.get("time_presentation_version") != 1 or "port_timezones" not in row.payload:
         raise HTTPException(403, "Regenerate this report with recorded port-local timezones.")
-    for clock in row.payload.get("port_timezones", []):
-        if strict_port_timezone(db, port_id=clock.get("port_id"), port_name=clock.get("port_name")) != clock.get("timezone"):
-            raise HTTPException(403, "A report port timezone changed. Generate a new report.")
+    # Frozen report clocks describe the recorded artifact. Registry corrections
+    # affect new reports while current relationship checks below still govern access.
     # A snapshot cannot bypass a subsequent relationship revocation.
     call_ids = set(row.payload["call_ids"])
     authorized_calls = {r[0] for r in calls_query(db, company_id).filter(

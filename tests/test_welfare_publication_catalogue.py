@@ -127,7 +127,7 @@ def test_full_cohort_returns_and_union_counts_once(db):
     freeze(db, at(2, 1))
     result = published(db)
     assert result["respondents"] == 6 and result["responses"] == 12
-    assert result["unable_to_go_ashore"]["numerator"] == 6
+    assert result["legacy_unable_or_denied"]["numerator"] == 6
     assert db.query(WelfarePublicationCohort).count() == 1
 
 

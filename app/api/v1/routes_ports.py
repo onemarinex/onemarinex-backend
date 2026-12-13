@@ -172,9 +172,10 @@ def port_quality_report(
     rules = db.query(PortRule).all()
     groups = {}
     for port in ports:
-        groups.setdefault(
-            port.canonical_key or canonical_port_key(port.code or port.name), []
-        ).append(port)
+        for key in {port.canonical_key, canonical_port_key(port.code), canonical_port_key(port.name)}:
+            if key:
+                groups.setdefault(key, {})[port.id] = port
+    duplicates = {tuple(sorted(group)): list(group.values()) for group in groups.values() if len(group) > 1}
     missing_contacts = []
     for port in ports:
         if not port.is_active:
@@ -192,7 +193,12 @@ def port_quality_report(
         "missing_support_contacts": missing_contacts,
         "duplicate_port_groups": [
             [{"id": p.id, "name": p.name, "code": p.code} for p in group]
-            for group in groups.values() if len(group) > 1
+            for group in duplicates.values()
+        ],
+        "unknown_timezones": [
+            {"port_id": port.id, "name": port.name, "code": port.code,
+             "quality": "TIMEZONE_UNVERIFIED"}
+            for port in ports if strict_port_timezone(db, port_id=port.id) is None
         ],
     }
 
@@ -273,11 +279,13 @@ def _apply_zone_and_country(db: Session, port: Port, actor: User, timezone, coun
             timezone = validate_timezone_name(timezone)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
-        rule = _port_rule(db, port)
+        aliases = db.query(PortRule).filter(PortRule.port_name.in_(_rule_candidates(db, port.code))).all()
+        rule = aliases[0] if aliases else None
         if rule is None:
             db.add(PortRule(port_name=port.code, rules=[], timezone=timezone))
         else:
-            rule.timezone = timezone
+            for alias in aliases:
+                alias.timezone = timezone
     if country_code is not None:
         geography = db.get(PortGeography, port.id)
         if geography is None:
@@ -303,7 +311,8 @@ def create_registry_port(body: RegistryPortIn, db: Session = Depends(get_db),
     key = canonical_port_key(body.name)
     if not key:
         raise HTTPException(status_code=422, detail="Enter a port name with letters or digits.")
-    if db.query(Port.id).filter(Port.canonical_key == key).first():
+    if any(key in {other.canonical_key, canonical_port_key(other.code), canonical_port_key(other.name)}
+           for other in db.query(Port)):
         raise HTTPException(status_code=409, detail="A port with this identity already exists.")
     port = Port(name=body.name, code=body.name, is_active=body.is_active, crew_visible=False)
     db.add(port)
@@ -326,10 +335,13 @@ def update_registry_port(port_id: int, body: RegistryPortPatch, db: Session = De
         raise HTTPException(status_code=404, detail="Port not found.")
     before = _registry_row(db, port)
     if body.name is not None and body.name != port.name:
-        # Code and canonical key follow the name, and string references follow
-        # the code, so only a rename that keeps the identity is safe here.
-        if canonical_port_key(body.name) != port.canonical_key:
-            raise HTTPException(status_code=409, detail="This rename changes the port identity and needs a reviewed migration of its references.")
+        if not canonical_port_key(body.name):
+            raise HTTPException(status_code=422, detail="Enter a port name with letters or digits.")
+        display_key = canonical_port_key(body.name)
+        duplicate = any(display_key in {other.canonical_key, canonical_port_key(other.code), canonical_port_key(other.name)}
+                        for other in db.query(Port).filter(Port.id != port.id))
+        if duplicate:
+            raise HTTPException(status_code=409, detail="A port with this display name already exists.")
         port.name = body.name
     if body.is_active is not None:
         port.is_active = body.is_active
@@ -351,6 +363,7 @@ def _visible_rules(
     port_rules: list,
     *,
     crew_assignment_id: Optional[int] = None,
+    port_name: Optional[str] = None,
 ) -> list:
     """The rules this reader should see.
 
@@ -364,14 +377,28 @@ def _visible_rules(
     - anyone else, signed in or not, gets the port's rules alone.
     """
     if viewer is not None and viewer.role == "agent":
-        return _agency_rules_for(db, viewer)
+        return _agency_rules_for(db, viewer, port_name=port_name)
     return list(port_rules) + _agency_rules_for(
-        db, viewer, crew_assignment_id=crew_assignment_id
+        db, viewer, crew_assignment_id=crew_assignment_id, port_name=port_name
     )
 
 
+def _same_port(db: Session, left: Optional[str], right: Optional[str]) -> bool:
+    if not left or not right:
+        return False
+    ports = db.query(Port).all()
+    left_key, right_key = canonical_port_key(left), canonical_port_key(right)
+    left_ids = {port.id for port in ports if left_key in {
+        port.canonical_key, canonical_port_key(port.code), canonical_port_key(port.name)}}
+    right_ids = {port.id for port in ports if right_key in {
+        port.canonical_key, canonical_port_key(port.code), canonical_port_key(port.name)}}
+    if left_ids or right_ids:
+        return len(left_ids) == len(right_ids) == 1 and left_ids == right_ids
+    return left_key == right_key
+
+
 def _agency_rules_for(
-    db: Session, viewer, *, crew_assignment_id: Optional[int] = None
+    db: Session, viewer, *, crew_assignment_id: Optional[int] = None, port_name: Optional[str] = None
 ) -> list:
     """Rules authored by the agency responsible for `viewer`.
 
@@ -382,7 +409,9 @@ def _agency_rules_for(
 
     if viewer.role == "agent":
         profile = getattr(viewer, "agent_profile", None)
-        return safe_parse_json(getattr(profile, "agency_rules", None), []) if profile else []
+        if profile is None or not _same_port(db, port_name, profile.assigned_port):
+            return []
+        return safe_parse_json(getattr(profile, "agency_rules", None), [])
 
     if viewer.role == "crew":
         from app.db.models.agent_profile import AgentProfile
@@ -401,7 +430,7 @@ def _agency_rules_for(
         except ValueError:
             return []
         call = assignment.vessel_call if assignment else None
-        if call is None or call.agency_id is None:
+        if call is None or call.agency_id is None or not _same_port(db, port_name, call.port_name):
             return []
         profile = db.query(AgentProfile).filter(
             AgentProfile.id == call.agency_id
@@ -439,6 +468,7 @@ def get_port_rules(
                 viewer,
                 [],
                 crew_assignment_id=crew_assignment_id,
+                port_name=canonical_port,
             ),
             "port_rules": [],
             "opening_time": None,
@@ -473,6 +503,7 @@ def get_port_rules(
             viewer,
             port_rule_items,
             crew_assignment_id=crew_assignment_id,
+            port_name=rules.port_name,
         ),
         # Keep the port-wide rules separate so an agent can display them
         # without loading them into the agency-owned editor and saving them
@@ -578,6 +609,9 @@ def update_port_rules(
         .first()
     )
 
+    shared_fields = tuple(PortRulesIn.model_fields)
+    before_shared = {key: getattr(port_rules, key, None) for key in shared_fields} if port_rules else None
+
     update_data = body.model_dump(exclude_unset=True)
     if is_agent:
         # Both already went to the agency profile above; letting either through
@@ -641,6 +675,16 @@ def update_port_rules(
         )
         db.add(port_rules)
     
+    if not is_agent:
+        if "timezone" in update_data:
+            for alias in db.query(PortRule).filter(PortRule.port_name.in_(_rule_candidates(db, canonical_port_name))):
+                alias.timezone = update_data["timezone"]
+        if port is None:
+            raise HTTPException(status_code=404, detail="Registered port not found")
+        after_shared = {key: getattr(port_rules, key, None) for key in shared_fields}
+        _record_port_change(db, port, current_user, "port_rules_updated",
+                            before_shared, after_shared, "Port rules editor")
+
     try:
         db.commit()
         if port_rules is not None:
@@ -844,6 +888,7 @@ def record_facility_scan(
             status_code=409,
             detail="You can only scan facilities at your current port. Select this port first.",
         )
+    require_crew_port(db, port_id=port.id)
 
     # Registered facility QRs encode <frontend>/review?type=<category>&id=<id>.
     url = urlparse((body.scanned_data or "").strip())

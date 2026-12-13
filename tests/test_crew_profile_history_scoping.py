@@ -41,8 +41,10 @@ class CrewProfileHistoryScopingTests(unittest.TestCase):
         self.db.add_all([self.agent, self.rival, self.admin, crew_user])
         self.db.flush()
 
-        self.agency = AgentProfile(user_id=self.agent.id, agency_name=_uniq("Agency A"), location="Port A")
-        self.rival_agency = AgentProfile(user_id=self.rival.id, agency_name=_uniq("Agency B"), location="Port B")
+        from tests.context_fixtures import registered_port
+        self.port = registered_port(self.db, name="Mumbai")
+        self.agency = AgentProfile(user_id=self.agent.id, agency_name=_uniq("Agency A"), location="Port A", assigned_port=self.port.code)
+        self.rival_agency = AgentProfile(user_id=self.rival.id, agency_name=_uniq("Agency B"), location="Port B", assigned_port=self.port.code)
         self.profile = CrewProfile(
             user_id=crew_user.id, full_name="Shared Crew", rank="able_seaman",
             nationality="IN", hpid=_uniq("HP"),
@@ -93,7 +95,9 @@ class CrewProfileHistoryScopingTests(unittest.TestCase):
         return booking
 
     def _pass(self, port, vessel_id):
-        call = VesselCall(vessel_id=vessel_id, vessel_name="MV", port_name=port)
+        call = VesselCall(vessel_id=vessel_id, vessel_name="MV", port_name=self.port.code,
+            port_id=self.port.id, port_timezone="Asia/Kolkata",
+            agency_id=self.agency.id if vessel_id == self.vessel.id else self.rival_agency.id)
         self.db.add(call)
         self.db.flush()
         return ShorePass(

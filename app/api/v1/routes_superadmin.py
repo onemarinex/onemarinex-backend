@@ -736,10 +736,12 @@ def track_cab_bookings(
     current_user: User = Depends(get_current_user),
 ):
     verify_superadmin(current_user)
+    from app.db.models.vessel_call import VesselCall
     status_labels = {
         "pending_provider_response": "Pending Provider Response",
         "provider_accepted": "Provider Accepted",
         "provider_rejected": "Provider Rejected",
+        "service_unavailable": "Service Unavailable",
         "driver_assigned": "Driver Assigned",
         "driver_accepted": "Driver Accepted",
         "on_trip": "On Trip",
@@ -789,6 +791,8 @@ def track_cab_bookings(
         CabBooking.scheduled_time,
         CabBooking.created_at,
         CabBooking.updated_at,
+        CabBooking.quote_snapshot,
+        VesselCall.port_timezone.label("call_port_timezone"),
         CrewProfile.id.label("crew_id"),
         CrewProfile.full_name.label("crew_name"),
         # HP-02: the booking's opaque assignment reference, not the legacy alias.
@@ -806,6 +810,7 @@ def track_cab_bookings(
     query = query.outerjoin(
         CrewAssignment, CabBooking.crew_assignment_id == CrewAssignment.id
     )
+    query = query.outerjoin(VesselCall, CabBooking.vessel_call_id == VesselCall.id)
     query = query.outerjoin(User, CrewProfile.user_id == User.id)
     query = query.outerjoin(
         AggregatorProfile,
@@ -841,9 +846,8 @@ def track_cab_bookings(
         collection="routes_superadmin.track_cab_bookings.0",
         label="Cab bookings",
     )
-    from app.services.port_time import strict_port_timezone
-    # TZ-01: one lookup per distinct port, not per row.
-    port_clocks = {name: strict_port_timezone(db, port_name=name) for name in {b.port for b in bookings if b.port}}
+    # The zone frozen at booking, or None; never the mutable current registry.
+    from app.services.booking_service import frozen_port_timezone
     response: List[Dict[str, Any]] = []
     for booking in bookings:
         status_value = (booking.status or "").lower() if booking.status else None
@@ -855,7 +859,7 @@ def track_cab_bookings(
                 "ride_type": ride_type_value,
                 "ride_type_label": ride_type_labels.get(ride_type_value),
                 "port": booking.port,
-                "port_timezone": port_clocks.get(booking.port),
+                "port_timezone": frozen_port_timezone(booking.quote_snapshot, booking.call_port_timezone),
                 "crew": {
                     "id": booking.crew_id,
                     "name": booking.crew_name,
@@ -901,6 +905,7 @@ def track_magic_links(
     current_user: User = Depends(get_current_user),
 ):
     verify_superadmin(current_user)
+    from app.db.models.vessel_call import VesselCall
     link_query = (
         db.query(
             DriverMagicLink.id,
@@ -911,6 +916,8 @@ def track_magic_links(
             CabBooking.id.label("cab_booking_id"),
             CabBooking.booking_id,
             CabBooking.port.label("booking_port"),
+            CabBooking.quote_snapshot,
+            VesselCall.port_timezone.label("call_port_timezone"),
             CabBooking.aggregator_name,
             CabBooking.driver_name,
             CabBooking.pickup_address,
@@ -920,6 +927,7 @@ def track_magic_links(
             CrewAssignment.public_ref.label("crew_hpid"),
         )
         .join(CabBooking, DriverMagicLink.booking_id == CabBooking.id)
+        .outerjoin(VesselCall, CabBooking.vessel_call_id == VesselCall.id)
         .outerjoin(CrewProfile, CabBooking.crew_id == CrewProfile.id)
         .outerjoin(CrewAssignment, CabBooking.crew_assignment_id == CrewAssignment.id)
         .outerjoin(Driver, CabBooking.assigned_driver_id == Driver.id)
@@ -983,8 +991,8 @@ def track_magic_links(
             if event.magic_link_id not in latest_event_by_link:
                 latest_event_by_link[event.magic_link_id] = event
 
-    from app.services.port_time import strict_port_timezone
-    port_clocks = {name: strict_port_timezone(db, port_name=name) for name in {r.booking_port for r in link_rows if r.booking_port}}
+    # The booking's frozen zone, or None; never the mutable current registry.
+    from app.services.booking_service import frozen_port_timezone
     response: List[Dict[str, Any]] = []
     for row in link_rows:
         itinerary = row.itinerary_stops or []
@@ -995,7 +1003,7 @@ def track_magic_links(
                 "token": row.token,
                 "magic_path": f"/magic-link/{row.token}",
                 "booking_id": row.booking_id,
-                "port_timezone": port_clocks.get(row.booking_port),
+                "port_timezone": frozen_port_timezone(row.quote_snapshot, row.call_port_timezone),
                 "aggregator_name": row.aggregator_name,
                 "driver_name": row.driver_name,
                 "crew_name": row.crew_name,
@@ -1125,6 +1133,16 @@ def track_aggregators(
                     {"total_drivers": 0, "available_drivers": 0},
                 )["available_drivers"] = int(available_count or 0)
 
+        from app.db.models.aggregator_profile import aggregator_authorized_agencies as mapping
+        agency_ids: Dict[int, List[int]] = {}
+        if provider_ids:
+            for provider_id, agency_id in (
+                db.query(mapping.c.aggregator_profile_id, mapping.c.agent_profile_id)
+                .filter(mapping.c.aggregator_profile_id.in_(provider_ids))
+                .order_by(mapping.c.agent_profile_id)
+            ):
+                agency_ids.setdefault(provider_id, []).append(agency_id)
+
         response: List[Dict[str, Any]] = []
         for provider, user, port in providers:
             counts = driver_counts.get(provider.id, {"total_drivers": 0, "available_drivers": 0})
@@ -1147,6 +1165,9 @@ def track_aggregators(
                     "aggregator_identifier": provider.aggregator_identifier,
                     "fleet": provider.fleet,
                     "documents": provider.documents,
+                    "crew_requests_enabled": provider.crew_requests_enabled,
+                    "agency_transfers_enabled": provider.agency_transfers_enabled,
+                    "authorized_agency_ids": agency_ids.get(provider.id, []),
                     "user": (
                         {
                             "id": user.id,
@@ -1483,6 +1504,7 @@ class SuperAdminAgentCreate(BaseModel):
 
 class SuperAdminAgentOut(BaseModel):
     id: int
+    status: str = "Active"
     agency_id: Optional[int] = None  # agent profile id; the call agency correction targets it
     name: str
     email: str
@@ -1510,6 +1532,7 @@ def list_agents_superadmin(
         prof = db.query(AgentProfile).filter(AgentProfile.user_id == u.id).first()
         out.append({
             "id": u.id,
+            "status": prof.status if prof else "Inactive",
             "agency_id": prof.id if prof else None,  # agent profile id (call agency correction)
             "name": u.name or u.email,
             "email": u.email,
@@ -1522,6 +1545,43 @@ def list_agents_superadmin(
             "auth_document_url": prof.auth_document_url if prof else None
         })
     return out
+
+class AgentStatusIn(BaseModel):
+    status: Literal["Active", "Inactive"]
+    expected_status: Literal["Active", "Inactive"]
+    evidence_reference: str = Field(min_length=6, max_length=500)
+
+    @field_validator("evidence_reference")
+    @classmethod
+    def meaningful_evidence(cls, value):
+        if len(value.strip()) < 6:
+            raise ValueError("Record a meaningful reason or evidence reference.")
+        return value.strip()
+
+
+@router.patch("/agents/{agent_id}/status")
+def change_agent_status(agent_id: int, body: AgentStatusIn, db: Session = Depends(get_db),
+                        current_user: User = Depends(get_current_user)):
+    verify_superadmin(current_user)
+    profile = db.query(AgentProfile).join(User, User.id == AgentProfile.user_id).filter(
+        AgentProfile.user_id == agent_id, User.role == "agent"
+    ).with_for_update().populate_existing().first()
+    if profile is None:
+        raise HTTPException(404, "Agent profile not found")
+    if profile.status != body.expected_status:
+        raise HTTPException(409, "Agent status changed. Refresh before trying again.")
+    if profile.status == body.status:
+        return {"id": agent_id, "status": profile.status}
+    from app.db.models.shipping_company import CompanyAuditEvent
+    before = {"status": profile.status, "user_id": agent_id}
+    profile.status = body.status
+    db.add(CompanyAuditEvent(actor_user_id=current_user.id, target_type="agent",
+        target_id=profile.id, action="agent_status_changed", before_state=before,
+        after_state={"status": body.status, "user_id": agent_id},
+        evidence_reference=body.evidence_reference))
+    db.commit()
+    return {"id": agent_id, "status": profile.status}
+
 
 class SuperAdminAgentUpdate(BaseModel):
     full_name: Optional[str] = None
@@ -1540,10 +1600,12 @@ def update_agent_superadmin(
 ):
     verify_superadmin(current_user)
 
-    user = db.query(User).filter(User.id == agent_id, User.role == "agent").first()
+    user = db.query(User).filter(User.id == agent_id, User.role == "agent").with_for_update().populate_existing().first()
     if not user:
         raise HTTPException(status_code=404, detail="Agent not found")
 
+    from app.services.agent_ports import verified_agent_port
+    selected_port = verified_agent_port(db, body.assigned_port) if body.assigned_port is not None else None
     if body.full_name is not None:
         user.name = body.full_name
     if body.mobile_number is not None:
@@ -1553,15 +1615,22 @@ def update_agent_superadmin(
     if not agent_profile:
         raise HTTPException(status_code=404, detail="Agent profile not found")
 
+    before_port = agent_profile.assigned_port
     if body.agency_name is not None:
         agent_profile.agency_name = body.agency_name
     if body.location is not None:
         agent_profile.location = body.location
     if body.assigned_port is not None:
-        agent_profile.assigned_port = body.assigned_port
+        agent_profile.assigned_port = selected_port.code
     if body.license_number is not None:
         agent_profile.license_number = body.license_number
 
+    if before_port != agent_profile.assigned_port:
+        from app.db.models.shipping_company import CompanyAuditEvent
+        db.add(CompanyAuditEvent(actor_user_id=current_user.id, target_type="agent",
+            target_id=agent_profile.id, action="agent_port_reassigned",
+            before_state={"assigned_port": before_port},
+            after_state={"assigned_port": agent_profile.assigned_port, "port_id": selected_port.id}))
     try:
         db.commit()
         db.refresh(user)
@@ -1598,6 +1667,9 @@ def create_agent_superadmin(
     current_user: User = Depends(get_current_user)
 ):
     verify_superadmin(current_user)
+    from app.services.agent_ports import verified_agent_port
+    port = verified_agent_port(db, assigned_port)
+    assigned_port = port.code
     email = email.lower().strip()
 
     if db.query(User).filter(User.email == email).first():
@@ -1667,6 +1739,8 @@ def create_agent_superadmin(
 
 class SuperAdminVesselCreate(BaseModel):
     expected_revision: Optional[datetime] = None
+    correction_reason: Optional[str] = None
+    evidence_reference: Optional[str] = None
     name: str
     imo_number: str
     vessel_type: str
@@ -1681,7 +1755,7 @@ class SuperAdminVesselCreate(BaseModel):
     etd: Optional[datetime] = None
     status: Literal["Active"] = "Active"
 
-from app.api.v1.routes_vessels import VesselOut, is_partnered_agency, vessel_out
+from app.api.v1.routes_vessels import VesselOut, is_partnered_agency, vessel_out, vessel_rows_with_actuals
 
 @router.get("/vessels", response_model=List[VesselOut])
 def list_all_vessels_superadmin(
@@ -1713,28 +1787,10 @@ def list_all_vessels_superadmin(
         collection="routes_superadmin.list_all_vessels_superadmin.0",
         label="All vessels superadmin",
     )
-    from app.db.models.vessel_call import VesselCallActual
-    latest = {v.id: max(v.calls, key=lambda c: c.id, default=None) for v in vessels}
-    confirmed = [c.id for c in latest.values() if c and c.status in {"ARRIVED", "SAILED"}]
-    recorded = {}
-    if confirmed:
-        for event in db.query(VesselCallActual).filter(VesselCallActual.call_id.in_(confirmed)):
-            fields = recorded.setdefault(event.call_id, {})
-            if event.event == "ATA":
-                fields.update(actual_arrival=event.occurred_at, arrival_timezone=event.port_timezone)
-            elif event.event == "ATD":
-                fields.update(actual_departure=event.occurred_at, departure_timezone=event.port_timezone)
-    output = []
-    for vessel in vessels:
-        serialized = vessel_out(vessel)
-        call = latest[vessel.id]
-        if call is not None and call.id in recorded:
-            serialized = serialized.model_copy(update=recorded[call.id])
-        # vessel_out already carries the call's own zone (snapshot first, TZ-07).
-        if not serialized.agency_name:
-            serialized = serialized.model_copy(update={"agency_name": "Other"})
-        output.append(serialized)
-    return output
+    return [
+        row if row.agency_name else row.model_copy(update={"agency_name": "Other"})
+        for row in vessel_rows_with_actuals(db, vessels)
+    ]
 
 class CallActualIn(BaseModel):
     event: Literal["ATA", "ATD"]
@@ -1807,6 +1863,7 @@ def _agent_for_new_vessel(db: Session, body, current_user: User) -> int:
     refused, because silently keeping the vessel is what hid it.
     """
     from app.db.models.agent_profile import AgentProfile
+    from app.services.agent_ports import verified_agent_for_voyage
 
     if body.agent_id:
         agent = db.query(User).filter(
@@ -1814,6 +1871,7 @@ def _agent_for_new_vessel(db: Session, body, current_user: User) -> int:
         ).first()
         if not agent:
             raise HTTPException(status_code=404, detail="Agent user not found")
+        verified_agent_for_voyage(db, agent.id)
         return agent.id
 
     if not is_partnered_agency(body.agency_name):
@@ -1844,6 +1902,7 @@ def _agent_for_new_vessel(db: Session, body, current_user: User) -> int:
                 "Assign the vessel from that agency's own row instead."
             ),
         )
+    verified_agent_for_voyage(db, profiles[0].user_id)
     return profiles[0].user_id
 
 
@@ -1917,9 +1976,9 @@ def update_vessel_superadmin(
     from app.api.v1.routes_vessels import _canonical_master_imo, _check_edit_revision
 
     _check_edit_revision(vessel, body.expected_revision)
+    from app.api.v1.routes_vessels import _correct_vessel_imo
+    _correct_vessel_imo(db, vessel, _canonical_master_imo(body.imo_number, vessel.imo_number), body, current_user)
     vessel.name = body.name
-
-    vessel.imo_number = _canonical_master_imo(body.imo_number, vessel.imo_number)
     vessel.vessel_type = body.vessel_type
     vessel.berth_assignment = body.berth_assignment
     vessel.flag = body.flag
@@ -1988,6 +2047,8 @@ def update_vessel_superadmin(
     return vessel
 
 class CallAgencyCorrectionIn(BaseModel):
+    expected_revision: int = Field(ge=0)
+    evidence_reference: str = Field(min_length=1, max_length=500)
     agency_id: int  # agent profile id of the correct agency
     port_id: Optional[int] = None  # omit: the call's port, else the agency's assigned port
     reason: str = Field(min_length=10, max_length=2000)
@@ -2006,7 +2067,8 @@ def correct_vessel_call_agency(
 
     audit = correct_call_agency(
         db, call_id=call_id, to_agency_id=body.agency_id, to_port_id=body.port_id,
-        reason=body.reason, actor=current_user,
+        reason=body.reason, actor=current_user, expected_revision=body.expected_revision,
+        evidence_reference=body.evidence_reference,
     )
     return serialize_correction(audit)
 
@@ -2194,6 +2256,7 @@ def list_all_reviews(
             CabBookingModel.port,
             CabBookingModel.vehicle_name,
             CabBookingModel.estimated_price,
+            CabBookingModel.final_fare,
             CrewProfileModel.full_name.label("crew_name"),
             CrewProfileModel.hpid.label("crew_hpid"),
             DriverModel.name.label("driver_name"),
@@ -2228,6 +2291,7 @@ def list_all_reviews(
             "booking_id": row.booking_id,
             "port": row.port,
             "vehicle_name": row.vehicle_name,
+            "final_fare": float(row.final_fare) if row.final_fare is not None else None,
             "estimated_price": (
                 float(row.estimated_price) if row.estimated_price else None
             ),

@@ -18,6 +18,7 @@ class CompanyLifecycleHTTP(unittest.TestCase):
     api = existing.IntelligenceHTTP.api
 
     def test_clock_expired_stored_active_call_moves_to_history(self):
+        self.call.status = "ACTIVE"  # Legacy estimate-only call, without confirmed arrival.
         self.call.etd = self.vessel.etd = fixture.NOW-timedelta(days=1)
         self.db.commit()
         self.assertEqual(self.api("/calls").json()["total"], 0)
@@ -42,6 +43,8 @@ class CompanyLifecycleHTTP(unittest.TestCase):
 
     def test_claim_after_actual_departure_cannot_read_stale_active_call(self):
         self.call.etd = self.vessel.etd = fixture.NOW-timedelta(days=2)
+        self.call.ended_at = self.call.etd
+        self.call.status = "ENDED"
         self.db.query(VesselRoleClaim).update({"effective_start": fixture.NOW-timedelta(days=1)})
         self.db.commit()
         self.assertEqual(self.api("/calls?active=false").json()["total"], 0)

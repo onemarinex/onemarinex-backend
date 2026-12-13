@@ -29,7 +29,7 @@ def matching_port_values(ports: Iterable, value: str | None) -> list[str]:
         port_key = getattr(port, "canonical_key", None) or canonical_port_key(
             port.code or port.name
         )
-        if key and key == port_key:
+        if key and key in {port_key, canonical_port_key(port.name), canonical_port_key(port.code)}:
             values.extend([port.name, port.code])
     return list(dict.fromkeys(item for item in values if item))
 
@@ -67,7 +67,7 @@ def reconcile_port_identities(connection) -> dict[str, int]:
     ports = list(connection.execute(sa.select(ports_table)).mappings())
     groups: dict[str, list[dict]] = {}
     for row in ports:
-        key = canonical_port_key(row.get("name") or row.get("code"))
+        key = row.get("canonical_key") or canonical_port_key(row.get("code") or row.get("name"))
         if not key:
             raise RuntimeError(f"Port id {row.get('id')} has no usable identity")
         groups.setdefault(key, []).append(row)
@@ -83,7 +83,7 @@ def reconcile_port_identities(connection) -> dict[str, int]:
     canonical_by_key: dict[str, str] = {}
     for key, rows in groups.items():
         row = rows[0]
-        code = canonical_port_code(row.get("name") or row.get("code"))
+        code = canonical_port_code(key)
         canonical_by_key[key] = code
         values = {"code": code}
         if "canonical_key" in ports_table.c:

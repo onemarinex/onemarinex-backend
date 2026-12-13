@@ -278,9 +278,8 @@ def create_or_refresh_magic_link(
         if magic_link.created_by_aggregator_id is None:
             magic_link.created_by_aggregator_id = aggregator_id
         magic_link.itinerary_stops = stops
-        # A refresh means the trip is live again, so the clock restarts rather
-        # than the link quietly ageing out mid-trip.
-        magic_link.expires_at = _utc_now() + timedelta(hours=MAGIC_LINK_TTL_HOURS)
+        # Assignment retries retain the original expiry. Only an explicitly
+        # authorized replacement may issue a fresh lifetime.
         db.flush()
         return magic_link
 
@@ -454,25 +453,20 @@ def serialize_magic_link_public_payload(magic_link: DriverMagicLink) -> Dict[str
 
 
 def serialize_magic_link_bearer_payload(magic_link: DriverMagicLink) -> Dict[str, Any]:
-    """What a token holder sees (F09-10).
+    """Only generic verification content is public before crew OTP verification.
 
-    The token alone is a bearer credential, so before the crew's OTP is
-    verified it gets only what the driver needs to reach the pickup and ask
-    for the code. Crew, vessel, driver contact, fare and the rest of the
-    itinerary stay behind OTP. The port zone is not about the crew, so it is
-    sent before OTP too and the pickup time shows in port time (owner decision).
-    Staff views use the full payload directly.
+    Staff views use the full payload directly. The bearer receives trip
+    identifiers, locations, people and fares after OTP verification.
     """
     full = serialize_magic_link_public_payload(magic_link)
     if full["otp_verified"]:
         return full
     return {
-        "booking_id": full["booking_id"],
-        "booking_status": full["booking_status"],
         "otp_verified": False,
-        "port_timezone": full["port_timezone"],
-        "pickup": full["pickup"],
-        "itinerary": [s for s in full["itinerary"] if s["type"] == "pickup" or s["id"] == "pickup"],
+        "status": "verification_required",
+        "branding": "HeyPorts",
+        "description": "Secure driver trip access",
+        "instruction": "Enter the crew-provided OTP to view this trip.",
     }
 
 
@@ -484,6 +478,7 @@ def mark_stop_reached(
     longitude: float,
     notes: Optional[str] = None,
     on_new_event=None,
+    commit: bool = True,
 ) -> Tuple[DriverMagicLinkReachEvent, bool]:
     matching_stop = None
     for stop in magic_link.itinerary_stops or []:
@@ -517,7 +512,10 @@ def mark_stop_reached(
     if on_new_event:
         on_new_event()  # F11-03: rows added here commit (or roll back) with the event
     try:
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
     except IntegrityError:
         # A concurrent retry may have inserted the same stop after the lookup.
         # The database constraint is the final idempotency boundary.

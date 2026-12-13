@@ -3,8 +3,9 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy import func, cast, String, or_, and_
 from typing import List, Optional, Dict, Any
-from datetime import datetime, date
+from datetime import datetime, date, timezone
 import logging
+from sqlalchemy.dialects.postgresql import JSONB
 
 from app.db.session import get_db
 from app.db.models.aggregator_profile import AggregatorProfile
@@ -15,11 +16,11 @@ from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.crew_profile import CrewProfile
 from app.db.models.vessel_call import VesselCall
 from app.db.models.pricing_controls import PricingDuration, PricingRideType, PricingRule, PricingVehicleCategory
-from app.db.models.booking_timeline import BookingTimeline
+from app.db.models.booking_timeline import BookingTimeline, TimelineEventType
 from app.api.v1.routes_auth import get_current_user
 from app.db.models.user import User
 from pydantic import BaseModel, EmailStr
-from app.services.booking_service import get_eligible_providers_for_ride, original_offer_ids
+from app.services.booking_service import get_eligible_providers_for_ride
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ class BookingDashboardOut(BaseModel):
     ride_type: Optional[str] = None
     ride_type_label: Optional[str] = None
     estimated_price: float
+    final_fare: Optional[float] = None
     status: str
     status_label: Optional[str] = None
     created_at: datetime
@@ -282,6 +284,7 @@ def get_aggregator_dashboard(
             cast(CabBooking.vehicle_type, String).label("vehicle_type"),
             cast(CabBooking.ride_type, String).label("ride_type"),
             CabBooking.estimated_price,
+            CabBooking.final_fare,
             cast(CabBooking.status, String).label("status"),
             CabBooking.created_at,
             CabBooking.updated_at,
@@ -311,6 +314,13 @@ def get_aggregator_dashboard(
                     CabBooking.provider_id.is_(None),
                     CabBooking.aggregator_id.is_(None),
                     func.lower(cast(CabBooking.status, String)) == "pending_provider_response",
+                    # Foreign offers are dropped here, before any per-row audience
+                    # lookup; the exact first-broadcast rule is applied below.
+                    db.query(BookingTimeline.id).filter(
+                        BookingTimeline.booking_id == CabBooking.id,
+                        BookingTimeline.event_type == TimelineEventType.PROVIDER_NOTIFIED.value,
+                        cast(BookingTimeline.event_metadata, JSONB)["eligible_provider_ids"].contains([agg_profile.id]),
+                    ).exists(),
                 ),
             )
         )
@@ -318,28 +328,45 @@ def get_aggregator_dashboard(
         .all()
     )
 
-    visible_booking_ids = [row.id for row in rows]
+    def normalized_status(row: Any) -> str:
+        return (row.status or "").lower()
+
+    broadcast_ids = [
+        row.id for row in rows
+        if row.provider_id is None and row.aggregator_id is None
+        and normalized_status(row) == "pending_provider_response"
+    ]
     declined_by_me: set[int] = set()
-    if visible_booking_ids:
+    first_offers: Dict[int, Any] = {}
+    if broadcast_ids:
         from app.db.models.booking_provider_rejection import BookingProviderRejection
         declined_by_me = {
             booking_id
             for (booking_id,) in (
                 db.query(BookingProviderRejection.booking_id)
                 .filter(
-                    BookingProviderRejection.booking_id.in_(visible_booking_ids),
+                    BookingProviderRejection.booking_id.in_(broadcast_ids),
                     BookingProviderRejection.provider_id == agg_profile.id,
                 )
                 .distinct()
                 .all()
             )
         }
+        # One query for every candidate's first broadcast (original_offer_ids, batched).
+        for event in (
+            db.query(BookingTimeline.booking_id, BookingTimeline.event_metadata)
+            .filter(
+                BookingTimeline.booking_id.in_(broadcast_ids),
+                BookingTimeline.event_type == TimelineEventType.PROVIDER_NOTIFIED.value,
+            )
+            .order_by(BookingTimeline.booking_id, BookingTimeline.id)
+        ):
+            first_offers.setdefault(event.booking_id, event.event_metadata)
 
-    def normalized_status(row: Any) -> str:
-        return (row.status or "").lower()
-
-    from app.services.port_time import strict_port_timezone
-    port_clocks = {name: strict_port_timezone(db, port_name=name) for name in {row.port for row in rows if row.port}}
+    def originally_offered(booking_id: int) -> bool:
+        metadata = first_offers.get(booking_id)
+        ids = metadata.get("eligible_provider_ids") if isinstance(metadata, dict) else None
+        return isinstance(ids, list) and any(type(i) is int and i == agg_profile.id for i in ids)
 
     def transform(row: Any) -> BookingDashboardOut:
         ride_type_value = (row.ride_type or "").lower() if row.ride_type else None
@@ -359,6 +386,7 @@ def get_aggregator_dashboard(
             ride_type=ride_type_value,
             ride_type_label=ride_type_labels.get(ride_type_value),
             estimated_price=float(row.estimated_price),
+            final_fare=float(row.final_fare) if row.final_fare is not None else None,
             status=status_value,
             status_label=status_labels.get(status_value, row.status),
             created_at=row.created_at,
@@ -366,7 +394,7 @@ def get_aggregator_dashboard(
             driver_name=row.driver_name,
             num_passengers=row.num_passengers,
             magic_link_path=f"/magic-link/{row.magic_token}" if row.magic_token else None,
-            port_timezone=port_clocks.get(row.port),
+            port_timezone=booking_clocks.get(row.id),
         )
 
     def row_visible_to_provider(row: Any) -> bool:
@@ -379,7 +407,7 @@ def get_aggregator_dashboard(
             return False
         if row.provider_id is not None or row.aggregator_id is not None:
             return False
-        if row.id in declined_by_me or agg_profile.id not in original_offer_ids(db, row.id):
+        if row.id in declined_by_me or not originally_offered(row.id):
             return False
 
         ride_type_value = (row.ride_type or "").lower()
@@ -388,16 +416,25 @@ def get_aggregator_dashboard(
         except Exception:
             return False
 
-        eligible_providers = get_eligible_providers_for_ride(
-            db,
-            ride_type_enum,
-            row.port,
-            (row.vehicle_type or "ac"),
-            (row.vehicle_name or ""),
-        )
-        return any(provider.id == agg_profile.id for provider in eligible_providers)
+        key = (ride_type_enum, row.port, row.vehicle_type or "ac", row.vehicle_name or "")
+        if key not in eligibility:
+            eligibility[key] = any(
+                provider.id == agg_profile.id
+                for provider in get_eligible_providers_for_ride(db, *key)
+            )
+        return eligibility[key]
 
+    eligibility: Dict[tuple, bool] = {}
     visible_rows = [row for row in rows if row_visible_to_provider(row)]
+
+    from sqlalchemy.orm import joinedload
+    from app.services.booking_service import _booking_port_timezone
+    visible_ids = [row.id for row in visible_rows]
+    booking_clocks = {
+        booking.id: _booking_port_timezone(booking)
+        for booking in db.query(CabBooking).options(joinedload(CabBooking.vessel_call))
+            .filter(CabBooking.id.in_(visible_ids)).all()
+    } if visible_ids else {}
 
     def pick(status_values: set[str], limit: Optional[int] = None, sort_by_updated: bool = False) -> List[Any]:
         filtered = [r for r in visible_rows if normalized_status(r) in status_values]
@@ -410,21 +447,33 @@ def get_aggregator_dashboard(
     new_requests_rows = pick({"pending_provider_response"})
     accepted_rows = pick({"provider_accepted"})
     active_rows = pick({"driver_assigned", "driver_accepted", "on_trip"})
+    all_completed_rows = pick({"completed"})
     completed_rows = pick({"completed"}, limit=50, sort_by_updated=True)
     cancelled_rows = pick({"cancelled", "provider_rejected"}, limit=50, sort_by_updated=True)
 
-    today = datetime.utcnow().date()
+    # M08-11: "Today" is the port's calendar day, counted over every completed
+    # trip, not over the 50-row display list.
+    from zoneinfo import ZoneInfo
+    from app.services.port_time import strict_port_timezone
+    provider_zone = strict_port_timezone(db, port_id=agg_profile.operating_port_id) or "UTC"
+    now_utc = datetime.now(timezone.utc)
+
+    def completed_today(row: Any) -> bool:
+        if not row.completed_at:
+            return False
+        zone = ZoneInfo(booking_clocks.get(row.id) or provider_zone)
+        completed = row.completed_at if row.completed_at.tzinfo else row.completed_at.replace(tzinfo=timezone.utc)
+        return completed.astimezone(zone).date() == now_utc.astimezone(zone).date()
+
     stats = {
         "new_requests": len(new_requests_rows),
         "accepted": len(accepted_rows),
         "active_trips": len(pick({"on_trip"})),
-        "completed": len(pick({"completed"})),
+        "completed": len(all_completed_rows),
         "cancelled": len(cancelled_rows),
         "assigned": len(pick({"driver_assigned", "driver_accepted"})),
         "pending_requests": len(new_requests_rows),
-        "today_completed_trips": len(
-            [r for r in completed_rows if r.completed_at and r.completed_at.date() == today]
-        ),
+        "today_completed_trips": sum(1 for r in all_completed_rows if completed_today(r)),
     }
 
     return AggregatorDashboardData(

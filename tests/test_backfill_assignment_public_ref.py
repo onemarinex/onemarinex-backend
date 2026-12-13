@@ -154,5 +154,83 @@ class BackfillTests(unittest.TestCase):
                     backfill.main(argv)
 
 
+    def _reviewer(self, role="superadmin"):
+        from app.db.models.user import User
+        actor = User(email=_uniq("reviewer") + "@example.invalid", hashed_password="unused", role=role)
+        self.db.add(actor)
+        self.db.flush()
+        return actor
+
+    def _verified(self, rows, *, actor=None, apply=False):
+        actor = actor or self._reviewer()
+        return backfill.verified_subset(self.db, [row.id for row in rows],
+            actor_user_id=actor.id, evidence_reference="CASE-HP-T15", reason="Verified original call evidence", apply=apply)
+
+    def test_scoped_preview_preserves_rows_and_has_no_audit_or_commit(self):
+        from app.db.models.shipping_company import CompanyAuditEvent
+        selected, ambiguous = self._assignment(), self._assignment()
+        actor = self._reviewer()
+        initial = self.db.query(CompanyAuditEvent).count()
+        with mock.patch.object(self.db, "commit") as committed:
+            self.assertEqual(self._verified([selected], actor=actor), [selected.id])
+        committed.assert_not_called()
+        self.assertIsNone(self._ref_of(selected.id))
+        self.assertIsNone(self._ref_of(ambiguous.id))
+        self.assertEqual(self.db.query(CompanyAuditEvent).count(), initial)
+
+    def test_apply_changes_only_verified_missing_refs_and_audits_each_once(self):
+        from app.db.models.shipping_company import CompanyAuditEvent
+        first, second, ambiguous = self._assignment(), self._assignment(), self._assignment()
+        existing = self._assignment("HP-" + "F" * 26)
+        actor = self._reviewer()
+        untouched = self.db.execute(text("SELECT * FROM crew_assignments WHERE id = :id"), {"id": first.id}).mappings().one()
+        written = self._verified([second, existing, first], actor=actor, apply=True)
+        self.assertEqual(written, [first.id, second.id])
+        first_ref = self._ref_of(first.id)
+        self.assertTrue(looks_like_assignment_ref(first_ref))
+        self.assertTrue(looks_like_assignment_ref(self._ref_of(second.id)))
+        self.assertIsNone(self._ref_of(ambiguous.id))
+        self.assertEqual(self._ref_of(existing.id), "HP-" + "F" * 26)
+        after = self.db.execute(text("SELECT * FROM crew_assignments WHERE id = :id"), {"id": first.id}).mappings().one()
+        self.assertEqual({key: value for key, value in untouched.items() if key != "public_ref"},
+                         {key: value for key, value in after.items() if key != "public_ref"})
+        audits = self.db.query(CompanyAuditEvent).filter(CompanyAuditEvent.actor_user_id == actor.id).all()
+        self.assertEqual(len(audits), 2)
+        event = next(item for item in audits if item.target_id == first.id)
+        self.assertEqual(event.before_state, {"public_ref": None, "vessel_call_id": self.call_id})
+        self.assertEqual(event.after_state, {"public_ref": first_ref, "vessel_call_id": self.call_id})
+        self.assertEqual(event.evidence_reference, "CASE-HP-T15")
+        self.assertEqual(event.reason, "Verified original call evidence")
+        self.assertEqual(self._verified([first, second, existing], actor=actor, apply=True), [])
+        self.assertEqual(self.db.query(CompanyAuditEvent).filter(CompanyAuditEvent.actor_user_id == actor.id).count(), 2)
+
+    def test_apply_refuses_unscoped_missing_evidence_unauthorized_or_unknown_selection(self):
+        from app.db.models.shipping_company import CompanyAuditEvent
+        selected = self._assignment()
+        actor, crew_actor = self._reviewer(), self._reviewer("crew")
+        cases = [([], actor.id, "CASE", "Verified evidence"),
+                 ([selected.id, selected.id], actor.id, "CASE", "Verified evidence"),
+                 ([selected.id], crew_actor.id, "CASE", "Verified evidence"),
+                 ([selected.id], actor.id, " ", "Verified evidence"),
+                 ([selected.id], actor.id, "CASE", " "),
+                 ([selected.id, -1], actor.id, "CASE", "Verified evidence"),
+                 ([selected.id, 2147483647], actor.id, "CASE", "Verified evidence")]
+        initial = self.db.query(CompanyAuditEvent).count()
+        for ids, actor_id, evidence, reason in cases:
+            with self.subTest(ids=ids, actor=actor_id, evidence=evidence), self.assertRaises(ValueError):
+                backfill.verified_subset(self.db, ids, actor_user_id=actor_id,
+                    evidence_reference=evidence, reason=reason, apply=True)
+        self.assertIsNone(self._ref_of(selected.id))
+        self.assertEqual(self.db.query(CompanyAuditEvent).count(), initial)
+
+    def test_cli_never_opens_database_for_global_apply_or_incomplete_scope(self):
+        for argv in (["--apply"], ["--apply", "--limit", "5"], ["--assignment-id", "1"],
+                     ["--apply", "--assignment-id", "1", "--actor-user-id", "1"]):
+            with self.subTest(argv=argv), mock.patch.object(backfill, "SessionLocal") as factory:
+                with self.assertRaises(SystemExit):
+                    backfill.main(argv)
+                factory.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

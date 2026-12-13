@@ -14,6 +14,8 @@ def survey(**answers):
 def test_adaptive_branches_and_paired_amount():
     survey(went_ashore="YES", difficulty="NONE", extra_charge="PAID", amount_paid=20, currency="INR")
     survey(went_ashore="NO", barriers=["transport_unavailable"], severity="HIGH")
+    survey(went_ashore="NO", extra_charge="REQUESTED_NOT_PAID", amount_demanded=1000, amount_paid=0, currency="INR")
+    survey(went_ashore="DID_NOT_ATTEMPT", extra_charge="PAID", amount_paid=20, currency="INR")
     survey(went_ashore="DID_NOT_ATTEMPT", nonparticipation_reason="REST_CHOICE")
     for answers in (
         {"went_ashore": "YES", "difficulty": "PREVENTED"},
@@ -22,12 +24,23 @@ def test_adaptive_branches_and_paired_amount():
         {"went_ashore": "DID_NOT_ATTEMPT", "barriers": ["transport_unavailable"]},
         {"went_ashore": "YES", "extra_charge": "PAID", "currency": "INR"},
         {"went_ashore": "NO", "outcome": "NO_SIGNIFICANT_IMPACT"},
-        {"went_ashore": "NO", "extra_charge": "REQUESTED_NOT_PAID"},
+        {"went_ashore": "NO", "extra_charge": "REQUESTED_NOT_PAID", "amount_paid": 1, "currency": "INR"},
+        {"went_ashore": "NO", "extra_charge": "REQUESTED_NOT_PAID", "amount_demanded": 1000},
+        {"went_ashore": "NO", "extra_charge": "NOT_REQUESTED", "amount_demanded": 1000, "currency": "INR"},
         {"went_ashore": "YES", "difficulty": "NONE", "outcome": "DELAYED_SHORTENED"},
         {"went_ashore": "YES", "difficulty": "DELAYED", "outcome": "NO_SIGNIFICANT_IMPACT"},
     ):
         with pytest.raises(ValidationError):
             survey(**answers)
+
+
+def test_payment_amounts_are_excluded_from_publication():
+    from types import SimpleNamespace
+    from app.services.welfare_disclosure import safe_answers
+
+    row = SimpleNamespace(answers={"went_ashore": "NO", "amount_demanded": 1000, "amount_paid": 0, "currency": "INR"})
+    assert safe_answers(row)["went_ashore"] == "LEGACY_UNABLE_OR_DENIED"
+    assert not {"amount_demanded", "amount_paid", "currency"} & safe_answers(row).keys()
 
 
 def test_time_methods_and_legacy_payloads():
@@ -88,6 +101,9 @@ def test_owned_response_and_time_validation_on_database():
         assert saved["answers"]["timestamp_source"] == "port_local"
         assert saved["answers"]["went_ashore"] == "YES"
         assert saved["answers"]["outcome"] == "NO_SIGNIFICANT_IMPACT"
+        submit(SurveyIn(assignment_id=1, experience_local=local, survey_version=2, went_ashore="NO", extra_charge="REQUESTED_NOT_PAID", amount_demanded=1000, amount_paid=0, currency="INR"), db, actor)
+        saved = own_survey(1, db, actor)["response"]["answers"]
+        assert (saved["amount_demanded"], saved["amount_paid"], saved["currency"]) == (1000, 0, "INR")
         with pytest.raises(HTTPException) as forbidden:
             own_survey(1, db, other)
         assert forbidden.value.status_code == 404
@@ -98,10 +114,103 @@ def test_owned_response_and_time_validation_on_database():
         call = db.get(VesselCall, 1)
         assignment = db.get(CrewAssignment, 1)
         call.ended_at = assignment.ended_at = None
-        for status in ("IN_PORT", "DEPARTING"):
+        for status in ("IN_PORT", "DEPARTING", "ARRIVED"):
             call.status = status
             db.commit()
             result = submit(SurveyIn(assignment_id=1, use_current_time=True, survey_version=2), db, actor)
             assert result["created"] is False
         assert db.query(WelfareFeedback).count() == 1
     engine.dispose()
+
+
+def test_five_outcomes_and_denied_payment_example_are_distinct():
+    from app.services.welfare_disclosure import safe_answers, participation_code
+    from types import SimpleNamespace
+    for outcome in ("YES", "NO", "ATTEMPTED_DENIED", "DID_NOT_ATTEMPT", "PERSONAL_CHOICE"):
+        body = SurveyIn(assignment_id=1, use_current_time=True, survey_version=3, went_ashore=outcome)
+        assert participation_code(body.model_dump()) == outcome
+    body = SurveyIn(assignment_id=1, use_current_time=True, survey_version=3,
+        went_ashore="ATTEMPTED_DENIED", barriers=["agent_extra_money"], severity="HIGH",
+        extra_charge="REQUESTED_NOT_PAID", amount_demanded=1000, amount_paid=0,
+        currency="INR", demanding_party="SHIPPING_AGENT")
+    assert body.went_ashore == "ATTEMPTED_DENIED"
+    assert body.amount_demanded == 1000 and body.amount_paid == 0
+    public = safe_answers(SimpleNamespace(answers=body.model_dump()))
+    assert public["went_ashore"] == "ATTEMPTED_DENIED"
+    assert not {"amount_demanded", "amount_paid", "currency", "demanding_party"} & public.keys()
+    assert participation_code({"went_ashore": "DID_NOT_ATTEMPT", "survey_version": 2}) == "LEGACY_NONATTEMPT_OR_CHOICE"
+
+
+def test_new_outcome_branches_reject_obsolete_dependent_answers():
+    for answers in (
+        {"went_ashore": "ATTEMPTED_DENIED", "satisfaction": 5},
+        {"went_ashore": "ATTEMPTED_DENIED", "facility_access": "YES"},
+        {"went_ashore": "PERSONAL_CHOICE", "barriers": ["pass_denied"]},
+        {"went_ashore": "DID_NOT_ATTEMPT", "severity": "HIGH"},
+        {"went_ashore": "NO", "extra_charge": "NOT_REQUESTED", "demanding_party": "SHIPPING_AGENT"},
+    ):
+        with pytest.raises(ValidationError):
+            SurveyIn(assignment_id=1, use_current_time=True, survey_version=3, **answers)
+
+
+def test_participation_and_money_denominators_keep_legacy_and_voluntary_separate():
+    from types import SimpleNamespace
+    from app.api.v1.routes_welfare import statistics
+    now = datetime.now(timezone.utc)
+    choices = ["YES", "NO", "ATTEMPTED_DENIED", "DID_NOT_ATTEMPT", "PERSONAL_CHOICE"]
+    rows = [SimpleNamespace(id=i, user_id=i, updated_at=now,
+        answers={"survey_version": 3, "went_ashore": choice,
+                 "extra_charge": "PAID" if i == 1 else "REQUESTED_NOT_PAID"})
+        for i, choice in enumerate(choices, 1)]
+    rows.append(SimpleNamespace(id=6, user_id=6, updated_at=now,
+        answers={"survey_version": 2, "went_ashore": "DID_NOT_ATTEMPT"}))
+    rows.append(SimpleNamespace(id=7, user_id=7, updated_at=now,
+        answers={"survey_version": 2, "went_ashore": "NO"}))
+    result = statistics(rows)
+    for metric in ("unable_to_go_ashore", "attempted_and_denied", "did_not_attempt", "personal_choice"):
+        assert result[metric]["numerator"] == 1
+        assert result[metric]["denominator"] == 6
+    assert result["extra_charge_requested"]["numerator"] == 5
+    assert result["extra_charge_paid"]["numerator"] == 1
+    assert result["extra_charge_paid"]["denominator"] == 5
+    for metric in ("legacy_nonattempt_or_choice", "legacy_unable_or_denied"):
+        assert result[metric]["numerator"] == 1
+        assert result[metric]["denominator"] == 7
+    assert rows[-1].answers["went_ashore"] == "NO"
+
+
+def test_version3_nonattempt_is_distinct_from_legacy_personal_choice_outcome():
+    with pytest.raises(ValidationError):
+        SurveyIn(assignment_id=1, use_current_time=True, survey_version=3,
+            went_ashore="DID_NOT_ATTEMPT", nonparticipation_reason="WORK", outcome="PERSONAL_CHOICE")
+    legacy = SurveyIn(assignment_id=1, use_current_time=True, survey_version=2,
+        went_ashore="DID_NOT_ATTEMPT", outcome="PERSONAL_CHOICE")
+    assert legacy.outcome == "PERSONAL_CHOICE"
+
+
+def test_version3_demand_currency_does_not_require_optional_amounts():
+    body = SurveyIn(assignment_id=1, use_current_time=True, survey_version=3,
+        went_ashore="ATTEMPTED_DENIED", extra_charge="REQUESTED_NOT_PAID", currency="INR")
+    assert body.amount_paid is None and body.amount_demanded is None
+    for payment in ("NOT_REQUESTED", "PREFER_NOT_TO_SAY"):
+        with pytest.raises(ValidationError):
+            SurveyIn(assignment_id=1, use_current_time=True, survey_version=3,
+                went_ashore="NO", extra_charge=payment, currency="INR")
+    with pytest.raises(ValidationError):
+        SurveyIn(assignment_id=1, use_current_time=True, survey_version=2,
+            went_ashore="NO", extra_charge="REQUESTED_NOT_PAID", currency="INR")
+
+
+def test_latest_ambiguous_answer_does_not_fall_back_to_older_outcome():
+    from types import SimpleNamespace
+    from datetime import timedelta
+    from app.api.v1.routes_welfare import statistics
+    now = datetime.now(timezone.utc)
+    rows = [SimpleNamespace(id=1, user_id=1, updated_at=now-timedelta(days=1),
+        answers={"survey_version": 3, "went_ashore": "NO"}),
+        SimpleNamespace(id=2, user_id=1, updated_at=now,
+        answers={"survey_version": 2, "went_ashore": "NO"})]
+    result = statistics(rows)
+    assert result["unable_to_go_ashore"]["denominator"] == 0
+    assert result["unable_to_go_ashore"]["numerator"] == 0
+    assert result["legacy_unable_or_denied"]["numerator"] == 1

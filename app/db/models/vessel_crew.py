@@ -8,7 +8,7 @@ class VesselCrew(Base):
     __tablename__ = "vessel_crew"
 
     id = Column(Integer, primary_key=True, index=True)
-    vessel_id = Column(Integer, ForeignKey("vessels.id", ondelete="CASCADE"), nullable=False)
+    vessel_id = Column(Integer, ForeignKey("vessels.id", ondelete="CASCADE"), nullable=True)
     
     name = Column(String(255), nullable=False)
     rank = Column(String(100), nullable=False)
