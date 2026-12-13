@@ -9,8 +9,18 @@ depends_on = None
 
 
 def upgrade():
-    op.add_column("facility_scans", sa.Column("event_key", sa.String(64), nullable=True))
-    op.create_index("uq_facility_scan_event", "facility_scans", ["user_id", "event_key"], unique=True)
+    # Startup may have added either object while the Alembic stamp was older.
+    inspector = sa.inspect(op.get_bind())
+    if not any(c["name"] == "event_key" for c in inspector.get_columns("facility_scans")):
+        op.add_column("facility_scans", sa.Column("event_key", sa.String(64), nullable=True))
+    name = "uq_facility_scan_event"
+    keys = ["user_id", "event_key"]
+    index = next((i for i in inspector.get_indexes("facility_scans") if i["name"] == name), None)
+    if index is None:
+        op.create_index(name, "facility_scans", keys, unique=True)
+    elif (not index["unique"] or index["column_names"] != keys
+          or index.get("dialect_options", {}).get("postgresql_where")):
+        raise RuntimeError("Expected a unique facility scan index on (user_id, event_key)")
 
 
 def downgrade():

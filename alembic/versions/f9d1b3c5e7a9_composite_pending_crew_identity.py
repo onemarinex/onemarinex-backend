@@ -11,6 +11,10 @@ WHERE = "ended_at IS NULL AND crew_profile_id IS NULL AND passport_number IS NOT
 
 
 def upgrade():
+    if op.get_bind().dialect.name == "postgresql":
+        from app.db.handoff_schema import ensure_pending_identity_index
+        ensure_pending_identity_index(op.get_bind())
+        return
     op.drop_index(INDEX, table_name="crew_assignments")
     op.create_index(INDEX, "crew_assignments", [
         "vessel_call_id", sa.text("upper(replace(trim(passport_number), ' ', ''))"),

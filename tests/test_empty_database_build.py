@@ -208,3 +208,36 @@ def test_guarded_database_at_previous_stamp_upgrades_cleanly(databases):
     result = alembic(url, "upgrade", "heads")
     assert result.returncode == 0, result.stderr[-1500:]
     assert current(url) == heads()
+
+
+def test_guarded_database_at_december_stamp_preserves_existing_scan_keys(databases):
+    """Replay the December stamp with the scan guard present and five fields absent."""
+    from sqlalchemy.exc import IntegrityError
+
+    url = databases()
+    python(url, "-c", STARTUP)
+    engine = create_engine(url)
+    try:
+        with engine.begin() as db:
+            db.execute(text("ALTER TABLE password_resets DROP COLUMN failed_attempts, DROP COLUMN max_attempts"))
+            db.execute(text("ALTER TABLE agency_transfers DROP COLUMN passenger_count"))
+            db.execute(text("ALTER TABLE aggregator_profiles DROP COLUMN crew_requests_enabled, "
+                            "DROP COLUMN agency_transfers_enabled"))
+            user_id = db.scalar(text("INSERT INTO users (email, hashed_password) "
+                                     "VALUES ('scan@example.invalid', 'x') RETURNING id"))
+            insert = text("INSERT INTO facility_scans (user_id, event_key) VALUES (:id, 'scan-retry')")
+            db.execute(insert, {"id": user_id})
+        assert alembic(url, "stamp", "--purge", "s0t1u2v3w4x5").returncode == 0
+        python(url, "-m", "app.db.migrate")
+        assert current(url) == heads()
+        # Confirm the migration itself repaired the schema before startup guards run.
+        with engine.connect() as db:
+            db.execute(text("SELECT failed_attempts, max_attempts FROM password_resets LIMIT 0"))
+            db.execute(text("SELECT passenger_count FROM agency_transfers LIMIT 0"))
+            db.execute(text("SELECT crew_requests_enabled, agency_transfers_enabled FROM aggregator_profiles LIMIT 0"))
+            assert db.execute(text("SELECT user_id, event_key FROM facility_scans")).one() == (user_id, "scan-retry")
+            with pytest.raises(IntegrityError, match="uq_facility_scan_event"):
+                db.execute(insert, {"id": user_id})
+        python(url, "-c", STARTUP)
+    finally:
+        engine.dispose()
