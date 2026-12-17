@@ -41,6 +41,13 @@ from test_company_operations_http import OperationsHTTP
 @app.post('/__fixture/reverify/reset')
 def reset_synthetic_only():
     assert engine.url.database=='company_ops_fixture' and engine.url.host=='127.0.0.1'
+    # QA-only defensive reset: requests can leave checked-out pool slots on the
+    # long-lived loopback fixture server; dispose the pool between scenarios so
+    # one scenario's leaked slots cannot cascade into later TimeoutErrors.
+    import gc
+    pool_before=getattr(engine.pool,'status',lambda:'unavailable')()
+    gc.collect()
+    engine.dispose()
     if CLOCK.is_file():set_clock(datetime(2027,1,19,8,0,tzinfo=timezone.utc))
     reset=OperationsHTTP(); reset.setUp()
     reset.port.name='Visakhapatnam'
@@ -57,7 +64,7 @@ def reset_synthetic_only():
     from sqlalchemy import text
     reset.db.execute(text("select setval(pg_get_serial_sequence('vessel_calls','id'),1000000,false)"))
     reset.db.commit()
-    result={'agent_id':reset.agent.id,'agency_id':reset.agency.id,'company_id':reset.company.id,'port_id':reset.port.id,'port_name':reset.port.name}
+    result={'agent_id':reset.agent.id,'agency_id':reset.agency.id,'company_id':reset.company.id,'port_id':reset.port.id,'port_name':reset.port.name,'pool_before_reset':pool_before}
     reset.tearDown();outbox.clear();WHATSAPP_OUTBOX.clear()
     return result
 
