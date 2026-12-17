@@ -192,3 +192,5 @@ def package_pricing():
             db.add(rule)
         db.commit()
         return {'rule_id':rule.id,'provider_id':provider.id,'driver_id':driver.id,'vehicle_name':'QA Sedan 5h Package','duration_minutes':300}
+
+import batcha_historical_fixture  # QA synthetic prerequisite routes only
