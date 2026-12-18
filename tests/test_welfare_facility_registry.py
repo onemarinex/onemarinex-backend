@@ -44,6 +44,7 @@ def test_institutional_defaults_and_multiple_links(db):
                                created_by_user_id=1, updated_by_user_id=1)
     db.add(facility)
     db.flush()
+    assert facility.public_image_urls == []
     assert (facility.operational_state, facility.publication_state, facility.verification_state) == ("UNKNOWN", "DRAFT", "UNVERIFIED")
     db.add_all([WelfareFacilityPortLink(facility_id=facility.id, port_id=1, terminal="A"),
                 WelfareFacilityPortLink(facility_id=facility.id, port_id=1, terminal="B"),
@@ -87,5 +88,10 @@ def test_migration_is_idempotent_with_or_without_startup_tables(monkeypatch):
             inspector = inspect(connection)
             assert {model.__tablename__ for model in MODELS} <= set(inspector.get_table_names())
             for model in MODELS:
-                assert {column.name for column in model.__table__.columns} == {column["name"] for column in inspector.get_columns(model.__tablename__)}
+                expected = {column.name for column in model.__table__.columns}
+                # This test replays only n0c1d2e3f4a5. The public gallery was
+                # introduced later in d4f6b8c0e2a4 and on current ORM startup.
+                if model is WelfareFacility and not startup_created:
+                    expected.remove("public_image_urls")
+                assert expected == {column["name"] for column in inspector.get_columns(model.__tablename__)}
         engine.dispose()

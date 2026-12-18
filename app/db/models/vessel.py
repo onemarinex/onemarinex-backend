@@ -31,6 +31,13 @@ class Vessel(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
 
+    @property
+    def vessel_classification(self):
+        """The vessel master does not own a second copy of the current class."""
+        from app.services.vessel_lifecycle import operational_call
+        call = operational_call(self)
+        return call.vessel_classification if call else None
+
     # Relationships
     agent = relationship("User", backref="vessels")
     crew_manifest = relationship("VesselCrew", back_populates="vessel", cascade="save-update, merge")

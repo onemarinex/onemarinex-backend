@@ -431,6 +431,18 @@ def booking_timestamp_projection(booking: CabBooking) -> Dict[str, Any]:
     return {**{field: None if field in review else getattr(booking, field, None) for field in fields},
             "timestamp_review_required": review}
 
+def frozen_provider_terms(snapshot):
+    """Project only booked values. A historical booking may have no breakdown."""
+    if not isinstance(snapshot, dict):
+        return {}
+    terms = snapshot.get("commercial_terms") or {}
+    return {
+        "vessel_classification": snapshot.get("vessel_classification"),
+        "provider_tariff": terms.get("provider_tariff"),
+        "commission_amount": terms.get("commission_amount"),
+    }
+
+
 def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> Dict[str, Any]:
     provider = booking.provider or (
         booking.aggregator if booking.aggregator_id else None
@@ -501,6 +513,8 @@ def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> 
         "vehicle_type": booking.vehicle_type.value if booking.vehicle_type else None,
         "vehicle_name": booking.vehicle_name,
         "vehicle_category": booking.vehicle_category,
+        **(frozen_provider_terms(getattr(booking, "quote_snapshot", None))
+           if viewer and viewer.role in ("aggregator", "superadmin") else {}),
         "estimated_price": float(booking.estimated_price),
         "final_fare": float(booking.final_fare) if booking.final_fare is not None else None,
         "num_passengers": booking.num_passengers,

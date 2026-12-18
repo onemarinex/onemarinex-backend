@@ -12,6 +12,7 @@ from app.db.models.agent_profile import AgentProfile
 from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.port_geography import PortGeography
 from app.db.models.port_rule import PortRule
+from app.db.models.pricing_controls import PricingAuditLog
 from app.db.models.port import Port
 from app.db.models.user import User
 from app.db.models.vessel import Vessel
@@ -22,7 +23,8 @@ from app.services.vessel_lifecycle import call_is_current, current_call_predicat
 
 def test_estimates_and_returns_never_replace_recorded_events_or_end_crew():
     engine = create_engine("sqlite://")
-    for model in (User, AgentProfile, Port, PortRule, PortGeography, Vessel, VesselCall, VesselCallActual, CrewAssignment, VesselCrew):
+    for model in (User, AgentProfile, Port, PortRule, PortGeography, Vessel, VesselCall, VesselCallActual, CrewAssignment, VesselCrew,
+                  PricingAuditLog):
         model.__table__.create(engine)
     with Session(engine) as db:
         crew_agent = User(email="agent@example.test", role="agent", hashed_password="x")
@@ -36,14 +38,14 @@ def test_estimates_and_returns_never_replace_recorded_events_or_end_crew():
         arrival, departure = now - timedelta(hours=4), now - timedelta(hours=1)
         body = VesselIn(name="Example", imo_number="9876505", vessel_type="Cargo",
                         eta=now+timedelta(days=1), etd=departure)
-        vessel = create_vessel(body, crew_agent, db)
+        vessel = create_vessel(body.model_copy(update={"vessel_classification": "COASTAL"}), crew_agent, db)
         call = db.query(VesselCall).one()
         assert call.status == "SCHEDULED"
         assert not call_is_current(call)
         db.add(CrewAssignment(vessel_call_id=call.id, crew_name="Crew"))
         db.commit()
         with pytest.raises(HTTPException) as duplicate:
-            create_vessel(body.model_copy(update={"name": "Second"}), crew_agent, db)
+            create_vessel(body.model_copy(update={"name": "Second", "vessel_classification": "COASTAL"}), crew_agent, db)
         assert duplicate.value.status_code == 409
         assert db.get(Vessel, vessel.id).name == "Example"
         assert db.query(VesselCall).count() == 1
@@ -92,7 +94,7 @@ def test_estimates_and_returns_never_replace_recorded_events_or_end_crew():
         assert {e.port_timezone for e in db.query(VesselCallActual)} == {"Asia/Kolkata"}
         assert {e.event for e in db.query(VesselCallActual)} == {"ATA", "ATD"}
         assert {e.actor_id for e in db.query(VesselCallActual)} == {admin.id}
-        assert create_vessel(changed_estimate, crew_agent, db).id == vessel.id
+        assert create_vessel(changed_estimate.model_copy(update={"vessel_classification": "FOREIGN_GOING"}), crew_agent, db).id == vessel.id
         assert [c.status for c in db.query(VesselCall).order_by(VesselCall.id)] == ["SAILED","SCHEDULED"]
         returned_row, = get_vessels(crew_agent, db)
         assert returned_row.actual_arrival is None

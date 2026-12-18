@@ -1,5 +1,6 @@
 """Institutional welfare facilities, independent of commercial vendors."""
 from sqlalchemy import Boolean, CheckConstraint, Column, DateTime, Float, ForeignKey, Integer, JSON, String, Text, UniqueConstraint, func
+from sqlalchemy.dialects.postgresql import JSONB
 
 from app.db.base import Base
 
@@ -17,6 +18,8 @@ class WelfareFacility(Base):
     id = Column(Integer, primary_key=True)
     canonical_name = Column(String(255), nullable=False)
     aliases = Column(JSON, nullable=True)
+    public_image_urls = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=False,
+                               default=list, server_default="[]")
     facility_type = Column(String(120), nullable=False)
     description = Column(Text, nullable=True)
     address = Column(Text, nullable=True)
@@ -37,6 +40,8 @@ class WelfareFacility(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
     archived_at = Column(DateTime(timezone=True), nullable=True)
     __table_args__ = (
+        CheckConstraint("jsonb_typeof(public_image_urls) = 'array'",
+                        name="ck_welfare_facilities_public_image_urls_array").ddl_if(dialect="postgresql"),
         CheckConstraint("length(trim(canonical_name)) > 0", name="ck_welfare_facility_name"),
         CheckConstraint("latitude IS NULL OR latitude BETWEEN -90 AND 90", name="ck_welfare_facility_latitude"),
         CheckConstraint("longitude IS NULL OR longitude BETWEEN -180 AND 180", name="ck_welfare_facility_longitude"),

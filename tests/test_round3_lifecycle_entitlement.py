@@ -159,7 +159,7 @@ class LifecycleEntitlement(unittest.TestCase):
         vessel.shore_pass_valid_upto = fixture.NOW + timedelta(days=10)
         self.db.flush()
         from app.api.v1.routes_vessels import _start_return_call, VesselIn
-        body = VesselIn(name=vessel.name, imo_number=vessel.imo_number,
+        body = VesselIn(name=vessel.name, imo_number=vessel.imo_number, vessel_classification="COASTAL",
             vessel_type=vessel.vessel_type, eta=fixture.NOW-timedelta(hours=1),
             etd=fixture.NOW+timedelta(days=2))
         _start_return_call(self.db, vessel, body, agent_id=self.agent_user.id, agency_name=self.agency.agency_name)

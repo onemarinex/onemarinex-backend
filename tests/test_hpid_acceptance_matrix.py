@@ -193,7 +193,7 @@ class AcceptanceMatrixTests(unittest.TestCase):
         first_reference = first.public_ref
         self._close_call(vessel)
         # Model an explicit authorized new call, not a manifest-triggered reopen.
-        active_vessel_call(self.db, vessel, allow_new_call=True)
+        active_vessel_call(self.db, vessel, allow_new_call=True, vessel_classification="COASTAL")
 
         second = self._join(vessel)
         self.assertNotEqual(second.id, first.id)
@@ -298,7 +298,7 @@ class DuplicateManifestRowTests(AcceptanceMatrixTests):
         self._join(vessel)
         self._manifest(vessel)  # the duplicate the agent left behind
         self._close_call(vessel)
-        active_vessel_call(self.db, vessel, allow_new_call=True)
+        active_vessel_call(self.db, vessel, allow_new_call=True, vessel_classification="COASTAL")
 
         reopened = self._join(vessel)
         self.assertIsNotNone(reopened)

@@ -1,4 +1,4 @@
-from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, String, text
+from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, String, text
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
@@ -16,6 +16,10 @@ class VesselCall(Base):
 
     __tablename__ = "vessel_calls"
     __table_args__ = (
+        CheckConstraint(
+            "vessel_classification IN ('COASTAL', 'FOREIGN_GOING')",
+            name="ck_vessel_calls_vessel_classification",
+        ),
         Index(
             "uq_vessel_calls_active_vessel",
             "vessel_id",
@@ -39,6 +43,7 @@ class VesselCall(Base):
         Integer, ForeignKey("ports.id", ondelete="SET NULL"), nullable=True, index=True
     )
 
+    vessel_classification = Column(String(20), nullable=True)
     vessel_name = Column(String(255), nullable=False)
     imo_number = Column(String(100), nullable=True)
     flag = Column(String(100), nullable=True)
