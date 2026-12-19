@@ -18,7 +18,8 @@ from app.db.models.user import User
 from app.db.models.crew_profile import CrewProfile
 from app.db.models.shore_pass import LEGACY_APP_VERIFICATION_LABEL, ShorePass
 from app.db.models.cab_booking import CabBooking
-from app.db.models.cab_pricing import CabPricing
+from app.services.cab_tariff import quote_components
+from app.db.models.vessel_call import VesselCall
 from app.db.models.driver import Driver, driver_on_duty
 from app.db.models.incident import Incident, IncidentStatus, IncidentType
 from app.db.models.notification import Notification
@@ -57,6 +58,7 @@ from app.services.port_time import (
 )
 from pydantic import AwareDatetime, BaseModel, EmailStr, Field
 
+from app.services.cab_tariff import tariff_class
 router = APIRouter()
 logger = logging.getLogger(__name__)
 DEFAULT_TRIP_SPEED_KMPH = 28.0
@@ -427,6 +429,7 @@ class CabBookingCreateIn(BaseModel):
     vehicle_type: str  # 'ac', 'premium', 'xl'
     vehicle_name: str
     estimated_price: float
+    quote_reference: Optional[str] = Field(None, max_length=64)
     distance_km: float
     num_passengers: int = Field(default=1, ge=1)
     port: Optional[str] = None
@@ -608,12 +611,14 @@ class CabVehiclePricing(BaseModel):
     price_per_extra_hour: Optional[float] = None
     price_per_extra_stop: Optional[float]
     # commercial
-    platform_commission_pct: Optional[float]
+    platform_commission_pct: Optional[float] = Field(exclude=True)
     # dynamic adjustments attached to this rule
-    adjustments: List[dict]
+    adjustments: List[dict] = Field(exclude=True)
     # ride type to pass to /cab/book
     ride_type: str
     # Rule identity and package duration, frozen into the booking quote (F07-01).
+    quote_reference: Optional[str] = None
+    commercial_terms: dict = Field(default_factory=dict, exclude=True)
     pricing_rule_id: Optional[int] = None
     pricing_rule_version: Optional[int] = None
     included_minutes: Optional[int] = None
@@ -677,102 +682,45 @@ def map_dynamic_vehicle_type(vehicle_type: str, vehicle_name: str, passenger_cou
     return "premium"
 
 
-def get_dynamic_cab_estimates(
-    db: Session,
-    distance: float,
-    port_value: Optional[str],
-    estimate_minutes: Optional[float] = None,
-) -> List[CabEstimate]:
-    port = resolve_port_for_pricing(db, port_value)
-    if not port:
-        return []
-
-    ride_type = (
-        db.query(PricingRideType)
-        .filter(PricingRideType.code == "coordinated_transfer")
-        .first()
-    )
-    if not ride_type:
-        return []
-
-    rules = (
-        db.query(PricingRule, PricingVehicleCategory)
-        .join(PricingVehicleCategory, PricingVehicleCategory.id == PricingRule.vehicle_category_id)
-        .filter(
-            PricingRule.port_id == port.id,
-            PricingRule.ride_type_id == ride_type.id,
-            PricingRule.is_active.is_(True),
-            PricingRule.is_archived.is_(False),
-            PricingRule.duration_id.is_(None),
-            PricingVehicleCategory.is_active.is_(True),
-        )
-        .all()
-    )
-
-    cheapest_by_vehicle: dict[int, CabEstimate] = {}
-    applied_minutes = float(estimate_minutes if estimate_minutes is not None else _estimate_minutes_from_distance(distance))
-    for rule, vehicle in rules:
-        subtotal = (
-            (rule.base_fare or 0)
-            + (distance * (rule.price_per_km or 0))
-            + (applied_minutes * (rule.price_per_minute or 0))
-        )
-        subtotal = max(subtotal, rule.minimum_fare or 0)
-        adjustment_multiplier = 1.0
-        for adjustment in rule.adjustments or []:
-            if adjustment.get("is_active", True) and "multiplier" in adjustment.get("code", ""):
-                adjustment_multiplier *= float(adjustment.get("value", 1.0))
-        candidate = CabEstimate(
-            vehicle_type=vehicle.code,
-            name=vehicle.name,
-            estimated_price=round(subtotal * adjustment_multiplier, 2),
-            distance_km=round(distance, 2),
-            base_fare=float(rule.base_fare or 0),
-            per_km_rate=float(rule.price_per_km or 0),
-        )
-        existing = cheapest_by_vehicle.get(vehicle.id)
-        if not existing or candidate.estimated_price < existing.estimated_price:
-            cheapest_by_vehicle[vehicle.id] = candidate
-
-    return sorted(cheapest_by_vehicle.values(), key=lambda item: item.estimated_price)
+def cab_context(db, current_user, assignment_id, requested_port=None):
+    """Use exactly the same call selection for prices, itinerary and booking."""
+    if current_user.role != "crew":
+        raise HTTPException(403, "Only crew can access cab options")
+    profile = db.query(CrewProfile).filter(CrewProfile.user_id == current_user.id).first()
+    if profile is None:
+        raise HTTPException(404, "Crew profile not found")
+    assignment, call = _cab_call(db, profile, assignment_id)
+    port = resolve_port_for_pricing(db, booking_port_for(profile, call, assignment))
+    if not port or not port.is_active or (call.port_id and call.port_id != port.id):
+        raise HTTPException(409, "No active port is available for this vessel call")
+    if requested_port:
+        requested = resolve_port_for_pricing(db, requested_port)
+        if not requested or requested.id != port.id:
+            raise HTTPException(409, "Port changed. Confirm your vessel and port again.")
+    return call, port
 
 
-def filter_estimates_for_ride_type(
-    db: Session,
-    estimates: List[CabEstimate],
-    ride_type_value: Optional[str],
-    port_value: Optional[str],
-) -> List[CabEstimate]:
-    if not ride_type_value:
-        return estimates
-
-    from app.db.models.cab_booking import RideType
-    from app.services.booking_service import find_provider_for_ride
-
+def _cab_call(db, profile, assignment_id):
+    from app.services.historical_context import selected_assignment_for_profile
     try:
-        ride_type = RideType(ride_type_value)
-    except ValueError:
-        return []
+        assignment = selected_assignment_for_profile(db, profile, assignment_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    call = (_assignment_call_or_conflict(assignment) if assignment is not None
+            else _unmanaged_vessel_call(db, profile)[1])
+    if call is None or call.ended_at is not None:
+        raise HTTPException(409, "No active vessel assignment is available for this booking")
+    return assignment, call
 
-    available_estimates: List[CabEstimate] = []
-    for estimate in estimates:
-        resolved_vehicle_type = map_dynamic_vehicle_type(
-            estimate.vehicle_type,
-            estimate.name,
-            1,
-        )
-        try:
-            find_provider_for_ride(
-                db,
-                ride_type,
-                port_value,
-                resolved_vehicle_type,
-                estimate.name,
-            )
-        except HTTPException:
-            continue
-        available_estimates.append(estimate)
-    return available_estimates
+
+def _quote_reference(call_id, classification, rule, vehicle, price, duration):
+    # A change detector only. The server always re-resolves all terms.
+    amounts = [float(v) if v is not None else None
+               for v in (price, rule.price_per_extra_hour, rule.included_km)]
+    terms = [call_id, classification, rule.port_id, rule.id, rule.version,
+             vehicle.id, duration, *amounts]
+    return hashlib.sha256(json.dumps(terms, default=str).encode()).hexdigest()
+
 
 def sync_crew_manifest_helper(profile: CrewProfile, db: Session):
     """Materialise every exact manifest membership for ``profile``.
@@ -1985,6 +1933,9 @@ def _build_cab_options_for_provider(
     distance_km: float,
     duration_minutes: Optional[int] = None,
     estimate_minutes: Optional[float] = None,
+    classification: Optional[str] = None,
+    call_id: Optional[int] = None,
+    lock_rules: bool = False,
 ) -> List[CabVehiclePricing]:
     """
     Return one CabVehiclePricing per vehicle for the given provider type and port.
@@ -2085,6 +2036,7 @@ def _build_cab_options_for_provider(
         .join(PricingVehicleCategory, PricingVehicleCategory.id == PricingRule.vehicle_category_id)
         .filter(
             PricingRule.port_id == port_id,
+            PricingRule.vessel_classification == tariff_class(db, port_id, classification),
             PricingRule.ride_type_id == ride_type_obj.id,
             PricingRule.provider_type == pricing_provider_type,
             PricingRule.is_active.is_(True),
@@ -2092,6 +2044,9 @@ def _build_cab_options_for_provider(
             PricingVehicleCategory.is_active.is_(True),
         )
     )
+    rules_query = rules_query.order_by(PricingRule.id)
+    if lock_rules:
+        rules_query = rules_query.with_for_update(read=True, of=PricingRule)
     if selected_duration:
         rules = rules_query.filter(PricingRule.duration_id == selected_duration.id).all()
         # Backward compatibility: if this duration has no explicit rules,
@@ -2101,60 +2056,18 @@ def _build_cab_options_for_provider(
     else:
         rules = rules_query.filter(PricingRule.duration_id.is_(None)).all()
 
-    def _apply_platform_commission(amount: float, pct: Optional[float]) -> float:
-        if pct is None:
-            return amount
-        try:
-            commission_pct = float(pct)
-        except (TypeError, ValueError):
-            return amount
-        if commission_pct <= 0:
-            return amount
-        return amount * (1.0 + (commission_pct / 100.0))
-
-    # Keep cheapest rule per vehicle category
-    best: dict[int, tuple] = {}
+    best = {}
     for rule, vehicle in rules:
-        applied_minutes = float(estimate_minutes if estimate_minutes is not None else (duration_minutes_value or 0))
-        if (ride_type_obj.pricing_mode or "").lower() == "package":
-            subtotal = float(rule.base_fare or 0)
-            if rule.included_km is not None and rule.price_per_extra_km:
-                extra_km = max(0.0, distance_km - float(rule.included_km or 0))
-                subtotal += extra_km * float(rule.price_per_extra_km or 0)
-            elif rule.price_per_km:
-                # Backward-compatible fallback for ports that still use per-km package rules.
-                subtotal += distance_km * float(rule.price_per_km or 0)
-
-            if selected_duration and rule.price_per_extra_minute:
-                extra_minutes = max(0.0, applied_minutes - float(selected_duration.duration_minutes or 0))
-                subtotal += extra_minutes * float(rule.price_per_extra_minute or 0)
-            elif rule.price_per_minute:
-                # Backward-compatible fallback when package extra-minute config is not set.
-                subtotal += applied_minutes * float(rule.price_per_minute or 0)
-        else:
-            subtotal = (
-                float(rule.base_fare or 0)
-                + (distance_km * float(rule.price_per_km or 0))
-                + (applied_minutes * float(rule.price_per_minute or 0))
-            )
-            if rule.included_km is not None and rule.price_per_extra_km:
-                extra_km = max(0.0, distance_km - float(rule.included_km or 0))
-                subtotal += extra_km * float(rule.price_per_extra_km or 0)
-            if selected_duration and rule.price_per_extra_minute:
-                extra_minutes = max(0.0, applied_minutes - float(selected_duration.duration_minutes or 0))
-                subtotal += extra_minutes * float(rule.price_per_extra_minute or 0)
-        subtotal = max(subtotal, rule.minimum_fare or 0)
-        multiplier = 1.0
-        for adj in rule.adjustments or []:
-            if adj.get("is_active", True) and "multiplier" in adj.get("code", ""):
-                multiplier *= float(adj.get("value", 1.0))
-        final = round(_apply_platform_commission(subtotal * multiplier, rule.platform_commission_pct), 2)
+        minutes = float(estimate_minutes if estimate_minutes is not None else (duration_minutes_value or 0))
+        terms = quote_components(rule, ride_type_obj.pricing_mode, distance_km, minutes,
+                                  selected_duration.duration_minutes if selected_duration else None)
+        final = terms["final_customer_price"]
         existing = best.get(vehicle.id)
         if existing is None or final < existing[0]:
-            best[vehicle.id] = (final, rule, vehicle)
+            best[vehicle.id] = (final, rule, vehicle, terms)
 
     result = []
-    for final_price, rule, vehicle in sorted(best.values(), key=lambda x: x[0]):
+    for final_price, rule, vehicle, terms in sorted(best.values(), key=lambda x: x[0]):
         if selected_duration and vehicle_visibility_by_id:
             if vehicle_visibility_by_id.get(vehicle.id) is False:
                 continue
@@ -2185,6 +2098,8 @@ def _build_cab_options_for_provider(
                 platform_commission_pct=rule.platform_commission_pct,
                 adjustments=rule.adjustments or [],
                 ride_type=booking_ride_type,
+                quote_reference=_quote_reference(call_id, classification, rule, vehicle, final_price, duration_minutes),
+                commercial_terms=terms,
                 pricing_rule_id=rule.id,
                 pricing_rule_version=rule.version,
                 included_minutes=selected_duration.duration_minutes if selected_duration else None,
@@ -2208,6 +2123,8 @@ def _resolve_server_side_fare(
     quote_out: Optional[dict] = None,
     distance_km_hint: float = 0,
     package_duration_minutes: Optional[int] = None,
+    classification: Optional[str] = None,
+    call_id: Optional[int] = None,
 ) -> tuple[Optional[float], float]:
     """`quote_out`, when given, receives the matched rule's frozen quote (F07-01).
 
@@ -2224,7 +2141,7 @@ def _resolve_server_side_fare(
 
     ride_type_obj = (
         db.query(PricingRideType)
-        .filter(PricingRideType.code == trip_type)
+        .filter(PricingRideType.code == trip_type, PricingRideType.is_active.is_(True))
         .first()
     )
     if not ride_type_obj:
@@ -2246,6 +2163,7 @@ def _resolve_server_side_fare(
         booking_ride_type=booking_ride_type,
         distance_km=distance_km,
         duration_minutes=package_minutes,
+        classification=classification, call_id=call_id, lock_rules=True,
         estimate_minutes=package_minutes if package_minutes else estimated_minutes,
     )
     if not options:
@@ -2267,6 +2185,14 @@ def _resolve_server_side_fare(
         quote_out.update(
             trip_type=trip_type,
             quoted_price=float(match.estimated_price),
+            vessel_call_id=call_id,
+            vessel_classification=classification,
+            quote_reference=match.quote_reference,
+            commercial_terms=match.commercial_terms,
+            included_km=match.included_km,
+            price_per_extra_km=match.price_per_extra_km,
+            price_per_extra_stop=match.price_per_extra_stop,
+            commission_pct=match.platform_commission_pct,
             pricing_rule_id=match.pricing_rule_id,
             pricing_rule_version=match.pricing_rule_version,
             base_fare=match.base_fare,
@@ -2300,6 +2226,8 @@ def get_cab_options(
     duration_hours: Optional[float] = None,
     distance_km_override: Optional[float] = None,
     num_passengers: Optional[int] = None,
+    crew_assignment_id: Optional[int] = None,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
@@ -2319,6 +2247,7 @@ def get_cab_options(
 
     Port accepts: port name (e.g. "Mumbai Port"), port code, or numeric port ID.
     """
+    call, resolved_port = cab_context(db, current_user, crew_assignment_id, port)
     if distance_km_override is not None and distance_km_override >= 0:
         distance_km = float(distance_km_override)
         route_minutes = _estimate_minutes_from_distance(distance_km)
@@ -2335,19 +2264,9 @@ def get_cab_options(
     duration_minutes = int(round(duration_hours * 60)) if duration_hours and duration_hours > 0 else None
     effective_estimate_minutes = float(duration_minutes if duration_minutes is not None else route_minutes)
 
-    resolved_port = resolve_port_for_pricing(db, port)
-    if not resolved_port:
-        return CabOptionsResponse(
-            port_id=None,
-            port_name=None,
-            distance_km=round(distance_km, 2),
-            flexible_cabs=[],
-            aggregator_cabs=[],
-        )
-
     ride_type_obj = (
         db.query(PricingRideType)
-        .filter(PricingRideType.code == ride_type_code)
+        .filter(PricingRideType.code == ride_type_code, PricingRideType.is_active.is_(True))
         .first()
     )
     if not ride_type_obj:
@@ -2370,6 +2289,7 @@ def get_cab_options(
         distance_km=distance_km,
         duration_minutes=duration_minutes,
         estimate_minutes=effective_estimate_minutes,
+        classification=call.vessel_classification, call_id=call.id,
     )
     aggregator_cabs = _build_cab_options_for_provider(
         db,
@@ -2380,6 +2300,7 @@ def get_cab_options(
         distance_km=distance_km,
         duration_minutes=duration_minutes,
         estimate_minutes=effective_estimate_minutes,
+        classification=call.vessel_classification, call_id=call.id,
     )
 
     if num_passengers and num_passengers > 0:
@@ -2400,13 +2321,32 @@ def get_ride_availability(
     port: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    crew_assignment_id: Optional[int] = None,
 ):
-    if current_user.role != "crew":
-        raise HTTPException(status_code=403, detail="Only crew can check ride availability")
-    profile = db.query(CrewProfile).filter(CrewProfile.user_id == current_user.id).first()
-    port_value = port or (profile.current_port if profile else None)
     from app.services.booking_service import get_ride_availability as compute_availability
-    return compute_availability(db, port_value)
+    call, active_port = cab_context(db, current_user, crew_assignment_id, port)
+    result = compute_availability(db, active_port.code)
+    providers = _tariff_providers(db, active_port.id, call.vessel_classification)
+    rides = [r for r in result["available_rides"] if _RIDE_TYPE_TO_PRICING[r["ride_type"]] in providers]
+    result.update(available_rides=rides,
+                  flexible_ride_available=result["flexible_ride_available"] and "partner_drivers" in providers,
+                  guaranteed_ride_available=result["guaranteed_ride_available"] and "aggregators" in providers)
+    if not rides:
+        result["message"] = "No rides available for this vessel at this port."
+    return result
+
+
+def _tariff_providers(db, port_id, classification, trip_type=None):
+    query = (db.query(PricingRule.provider_type)
+             .join(PricingRideType, PricingRideType.id == PricingRule.ride_type_id)
+             .join(PricingVehicleCategory, PricingVehicleCategory.id == PricingRule.vehicle_category_id)
+             .filter(PricingRule.port_id == port_id,
+                     PricingRule.vessel_classification == tariff_class(db, port_id, classification),
+                     PricingRule.is_active.is_(True), PricingRule.is_archived.is_(False),
+                     PricingVehicleCategory.is_active.is_(True), PricingRideType.is_active.is_(True)))
+    if trip_type:
+        query = query.filter(PricingRideType.code == trip_type, PricingRideType.is_active.is_(True))
+    return {row[0] for row in query.distinct()}
 
 
 class PickupAvailabilityOut(BaseModel):
@@ -2507,6 +2447,7 @@ def get_pickup_availability(
     trip_type: str = "coordinated_transfer",
     direction: str = DEFAULT_TRANSFER_DIRECTION,
     db: Session = Depends(get_db),
+    crew_assignment_id: Optional[int] = None,
     current_user: User = Depends(get_current_user),
 ):
     if current_user.role != "crew":
@@ -2515,16 +2456,11 @@ def get_pickup_availability(
         raise HTTPException(status_code=400, detail="Invalid trip type")
     if direction not in TRANSFER_DIRECTIONS:
         raise HTTPException(status_code=400, detail="Invalid transfer direction")
-    profile = db.query(CrewProfile).filter(CrewProfile.user_id == current_user.id).first()
-    if not profile:
-        raise HTTPException(status_code=404, detail="Crew profile not found")
-    return _pickup_availability(
-        db,
-        profile.current_port or port,
-        scheduled_time,
-        trip_type,
-        direction,
-    )
+    call, active_port = cab_context(db, current_user, crew_assignment_id)
+    result = _pickup_availability(db, active_port.code, scheduled_time, trip_type, direction)
+    if result["available"] and not _tariff_providers(db, active_port.id, call.vessel_classification, trip_type):
+        result.update(available=False, reason="Pricing unavailable for this trip and vessel.")
+    return result
 
 
 def _require_booking_entitlement(db, assignment, *, refresh=False):
@@ -2581,7 +2517,7 @@ def book_cab(
         else f"legacy-{uuid.uuid4().hex}"
     )
     fingerprint_payload = body.model_dump(
-        mode="json", exclude={"idempotency_key"}
+        mode="json", exclude={"idempotency_key"} if body.quote_reference else {"idempotency_key", "quote_reference"}
     )
     request_fingerprint = hashlib.sha256(
         json.dumps(
@@ -2628,34 +2564,18 @@ def book_cab(
 
     require_no_unfinished_booking(db, profile.id)
 
-    from app.services.historical_context import selected_assignment_for_profile
-
-    try:
-        booking_assignment = selected_assignment_for_profile(
-            db, profile, body.crew_assignment_id
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
-    if booking_assignment is not None:
-        booking_call = _assignment_call_or_conflict(booking_assignment)
-        booking_vessel = booking_call.vessel
-    else:
-        # A vessel no agency runs has no manifest and never will, so there is
-        # no assignment to wait for and refusing the booking would lock these
-        # crew out of cabs permanently. The profile already says as much —
-        # cab_booking_locked is false and no shore pass card is offered — and
-        # this is the rest of that promise.
-        booking_vessel, booking_call = _unmanaged_vessel_call(db, profile)
-        if booking_call is None:
-            raise HTTPException(
-                status_code=409,
-                detail="No active vessel assignment is available for this booking",
-            )
-        # HPID specification §9: the call gets one SELF_SELECTED_UNMANAGED
-        # assignment, reused by every later booking on it, so an unmanaged
-        # trip carries a call-specific reference like any other. Created here
-        # rather than when the vessel is selected, because a read should not
-        # write a row.
+    booking_assignment, booking_call = _cab_call(db, profile, body.crew_assignment_id)
+    # Match the vessel -> call lock order used by corrections and shore leave.
+    from app.db.models.vessel import Vessel
+    vessel_id = booking_call.vessel_id
+    if vessel_id is not None:
+        db.query(Vessel).filter(Vessel.id == vessel_id).populate_existing().with_for_update().first()
+    booking_call = (db.query(VesselCall).filter(VesselCall.id == booking_call.id,
+                    VesselCall.ended_at.is_(None)).populate_existing().with_for_update().first())
+    if booking_call is None or booking_call.vessel_id != vessel_id:
+        raise HTTPException(409, "Vessel call changed. Refresh the available rides.")
+    booking_vessel = booking_call.vessel
+    if booking_assignment is None:
         from app.services.historical_context import self_selected_assignment
 
         booking_assignment = self_selected_assignment(db, profile, booking_call)
@@ -2840,11 +2760,17 @@ def book_cab(
         # F07-01: price the trip the server admitted, never a package as a transfer.
         trip_type=resolved_trip_type,
         quote_out=quote_snapshot,
+        classification=booking_call.vessel_classification, call_id=booking_call.id,
         distance_km_hint=body.distance_km,
         package_duration_minutes=body.package_duration_minutes,
     )
     if resolved_price is None:
         raise HTTPException(status_code=409, detail="No current fare for this vehicle and trip")
+    if (body.quote_reference or booking_call.vessel_classification) and (
+        body.quote_reference != quote_snapshot.get("quote_reference")
+        or not body.quote_reference or body.estimated_price != resolved_price
+    ):
+        raise HTTPException(409, "Fare or vessel changed. Refresh rides and confirm the new fare.")
     final_price = resolved_price
     final_distance = resolved_distance if resolved_distance > 0 else body.distance_km
 
@@ -3045,55 +2971,23 @@ def get_cab_estimates(
     drop_lng: float,
     port: Optional[str] = None,
     ride_type: Optional[str] = None,
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    crew_assignment_id: Optional[int] = None,
 ):
-    distance, route_minutes = _compute_route_metrics(pickup_lat, pickup_lng, drop_lat, drop_lng)
+    """Compatibility response, using the same eligible options as booking."""
+    options = get_cab_options(pickup_lat, pickup_lng, drop_lat, drop_lng, port,
+                              db=db, current_user=current_user, crew_assignment_id=crew_assignment_id)
+    best = {}
+    for option in sorted(options.flexible_cabs + options.aggregator_cabs, key=lambda o: o.estimated_price):
+        if ride_type and option.ride_type != ride_type:
+            continue
+        best.setdefault(option.vehicle_code, CabEstimate(
+            vehicle_type=option.vehicle_code, name=option.vehicle_name,
+            estimated_price=option.estimated_price, distance_km=option.distance_km,
+            base_fare=option.base_fare, per_km_rate=option.price_per_km or 0))
+    return list(best.values())
 
-    dynamic_estimates = get_dynamic_cab_estimates(db, distance, port, estimate_minutes=route_minutes)
-    if dynamic_estimates:
-        return filter_estimates_for_ride_type(db, dynamic_estimates, ride_type, port)
-
-    pricings = page_all(
-        db.query(CabPricing),
-        collection="routes_crew.get_cab_estimates.0",
-        label="Cab estimates",
-    )
-
-    # If table is empty, return default pricing
-    if not pricings:
-        # Seed values for initial run if empty
-        default_pricings = [
-            {"type": "ac", "name": "Cab AC", "base": 50, "rate": 15, "min": 100},
-            {"type": "premium", "name": "Cab Premium AC", "base": 80, "rate": 22, "min": 180},
-            {"type": "xl", "name": "Cab XL AC", "base": 120, "rate": 30, "min": 250},
-        ]
-        res = []
-        for dp in default_pricings:
-            est_price = dp["base"] + (distance * dp["rate"])
-            final_price = max(est_price, dp["min"])
-            res.append(CabEstimate(
-                vehicle_type=dp["type"],
-                name=dp["name"],
-                estimated_price=round(final_price, 2),
-                distance_km=round(distance, 2),
-                base_fare=float(dp["base"]),
-                per_km_rate=float(dp["rate"])
-            ))
-        return filter_estimates_for_ride_type(db, res, ride_type, port)
-
-    estimates = []
-    for p in pricings:
-        est_price = p.base_fare + (distance * p.per_km_rate)
-        final_price = max(est_price, p.minimum_fare)
-        estimates.append(CabEstimate(
-            vehicle_type=p.vehicle_type,
-            name=p.vehicle_type, # Or add a 'name' field to model if needed
-            estimated_price=round(final_price, 2),
-            distance_km=round(distance, 2),
-            base_fare=p.base_fare,
-            per_km_rate=p.per_km_rate
-        ))
-    return filter_estimates_for_ride_type(db, estimates, ride_type, port)
 
 @router.get("/cab/bookings/{booking_id}", response_model=CabBookingDetailsOut)
 def get_booking_details(

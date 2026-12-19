@@ -239,7 +239,7 @@ class ReturningVesselTests(_Base):
 
         _start_return_call(
             self.db, vessel,
-            self.body(name=vessel.name, imo_number=vessel.imo_number),
+            self.body(name=vessel.name, imo_number=vessel.imo_number, vessel_classification="COASTAL"),
             agent_id=self.agent_user.id, agency_name=self.agency_name)
 
         self.db.refresh(vessel)

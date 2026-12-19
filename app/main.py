@@ -64,6 +64,9 @@ from app.core.config import settings
 from app.db.schema_verification import verify_critical_schema
 from app.db.report_artifact_schema import ensure_report_artifact_schema
 from app.db.session import ddl_transaction, engine
+from app.db.supplies_schema import ensure_supplies_schema
+from app.db.vessel_tariff_schema import ensure_vessel_tariffs
+from app.services.supplies_audit import ensure_supplies_audit
 from app.db.base import Base
 from app.services.shore_pass_reminders import run_shore_pass_reminders
 
@@ -203,6 +206,9 @@ def on_startup():
     Base.metadata.create_all(bind=engine)
     with ddl_transaction() as connection:
         ensure_handoff_schema(connection)
+        ensure_supplies_schema(connection)
+        ensure_vessel_tariffs(connection)
+        ensure_supplies_audit(connection)
     ensure_legacy_schema_columns()
     ensure_expense_bill_columns()
     ensure_chat_message_columns()
@@ -1841,3 +1847,9 @@ app.include_router(routes_welfare_profile.router, prefix="/api/v1/welfare/organi
 
 from app.api.v1 import routes_welfare_survey_analytics
 app.include_router(routes_welfare_survey_analytics.router, prefix="/api/v1/welfare/organizations/{organization_id}/survey", tags=["welfare-survey-analytics"])
+
+# Installing the schema does not expose the feature or enable any port.
+if os.getenv("HEYPORTS_LOCAL_SUPPLIES") == "1" or os.getenv("HEYPORTS_SUPPLIES_ENABLED") == "1":
+    from app.api.v1 import routes_supplies, routes_crew_welfare
+    app.include_router(routes_crew_welfare.router, prefix="/api/v1/supplies", tags=["crew-welfare"])
+    app.include_router(routes_supplies.router, prefix="/api/v1/supplies", tags=["supplies"])

@@ -162,7 +162,7 @@ def test_agent_history_is_bounded_and_paginated(db):
     first_end = datetime(2026, 8, 12, 10, tzinfo=timezone.utc)
     second_end = first_end + timedelta(hours=1)
     finish_vessel_call(db, vessel, status="DEPARTED", ended_at=first_end)
-    second_call = active_vessel_call(db, vessel, allow_new_call=True)
+    second_call = active_vessel_call(db, vessel, allow_new_call=True, vessel_classification="COASTAL")
     finish_vessel_call(db, vessel, status="DEPARTED", ended_at=second_end)
     db.flush()
 

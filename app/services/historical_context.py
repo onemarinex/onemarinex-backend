@@ -67,7 +67,11 @@ def active_vessel_call(
     create: bool = True,
     allow_new_call: bool = False,
     scheduled: bool = False,
+    vessel_classification: Optional[str] = None,
+    operational_port_id: Optional[int] = None,
 ) -> Optional[VesselCall]:
+    if (scheduled or allow_new_call) and vessel_classification not in ("COASTAL", "FOREIGN_GOING"):
+        raise HTTPException(422, "Choose a vessel classification for this call.")
     if vessel is None:
         return None
     from app.services.vessel_lifecycle import call_is_current, effective_vessel_status
@@ -90,9 +94,11 @@ def active_vessel_call(
     if scheduled:
         vessel.status = "Scheduled"
     agent = agent_profile_for_vessel(db, vessel)
-    port = port_for_reference(db, agent.assigned_port if agent else None)
+    port = (db.get(Port, operational_port_id) if operational_port_id is not None and not agent
+            else port_for_reference(db, agent.assigned_port if agent else None))
     from app.services.port_time import strict_port_timezone
     call = VesselCall(
+        vessel_classification=vessel_classification,
         vessel_id=vessel.id,
         agency_id=agent.id if agent else None,
         port_id=port.id if port else None,

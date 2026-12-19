@@ -1,5 +1,6 @@
 from sqlalchemy import (
     Boolean,
+    CheckConstraint,
     Column,
     DateTime,
     Float,
@@ -121,6 +122,11 @@ class PricingAdjustmentType(Base):
 
 class PricingRule(Base):
     __tablename__ = "pricing_rules"
+    __table_args__ = (
+        CheckConstraint("vessel_classification IN ('COASTAL', 'FOREIGN_GOING')",
+                        name="ck_pricing_rules_vessel_classification"),
+    )
+    vessel_classification = Column(String(20), nullable=True)
 
     id = Column(Integer, primary_key=True, index=True)
     port_id = Column(Integer, ForeignKey("ports.id"), nullable=False, index=True)
@@ -212,3 +218,18 @@ class PricingAuditLog(Base):
     previous_values = Column(JSON, nullable=True)
     current_values = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class PortClassPricing(Base):
+    """Founder decision 3.4 (17 Dec 2026): class tariffs apply port by port.
+
+    No row, or active false, means every call at the port keeps the legacy tariff.
+    Super Admin activates only after both classes cover every legacy tariff.
+    """
+
+    __tablename__ = "port_class_pricing"
+
+    port_id = Column(Integer, ForeignKey("ports.id"), primary_key=True)
+    active = Column(Boolean, nullable=False)
+    changed_by = Column(Integer, ForeignKey("users.id"), nullable=False)
+    changed_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)

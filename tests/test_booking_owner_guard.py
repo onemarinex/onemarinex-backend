@@ -83,7 +83,7 @@ def test_same_key_replays_but_a_different_key_cannot_create_another_booking():
                               drop_address="City", drop_lat=0, drop_lng=0,
                               vehicle_type="ac", vehicle_name="Cab", estimated_price=100,
                               distance_km=1, ride_type="flexible_ride", idempotency_key="request-key-1")
-    fingerprint = hashlib.sha256(json.dumps(body.model_dump(mode="json", exclude={"idempotency_key"}),
+    fingerprint = hashlib.sha256(json.dumps(body.model_dump(mode="json", exclude={"idempotency_key", "quote_reference"}),
                                             sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     with Session(engine) as db:
         db.add(CrewProfile(id=1, user_id=1, full_name="Crew", rank="Officer", nationality="IN"))

@@ -94,6 +94,7 @@ class CrewProfileOut(BaseModel):
         from_attributes = True
 
 class VesselIn(BaseModel):
+    vessel_classification: Optional[Literal["COASTAL", "FOREIGN_GOING"]] = None
     expected_revision: Optional[datetime] = None
     correction_reason: Optional[str] = None
     evidence_reference: Optional[str] = None
@@ -109,6 +110,11 @@ class VesselIn(BaseModel):
     eta: Optional[datetime] = None
     etd: Optional[datetime] = None
     status: Literal["Active"] = "Active"
+
+
+class ClassifiedVesselCreate(VesselIn):
+    vessel_classification: Literal["COASTAL", "FOREIGN_GOING"]
+
 
 import csv
 import io
@@ -870,6 +876,7 @@ def get_crew_profile(hp_id: str, current_user: User = Depends(get_current_user),
     }
 
 class VesselOut(BaseModel):
+    vessel_classification: Optional[str] = None
     edit_revision: Optional[datetime] = None
     id: int
     name: str
@@ -1088,19 +1095,43 @@ def _start_return_call(db: Session, vessel: Vessel, body, *, agent_id, agency_na
     vessel.status = "Active"
     db.flush()
 
-    active_vessel_call(db, vessel, allow_new_call=True, scheduled=True)
+    active_vessel_call(db, vessel, allow_new_call=True, scheduled=True,
+                       vessel_classification=body.vessel_classification,
+                       operational_port_id=getattr(body, "operational_port_id", None))
     db.commit()
     db.refresh(vessel)
     return vessel
 
 
+def _refuse_agent_class_override(db, vessel, classification):
+    """Founder decision 3.2: an agent never overrides a class Super Admin set or corrected.
+
+    Agents still classify the vessels and calls they onboard themselves.
+    """
+    from app.db.models.vessel_call import VesselCall
+    from app.db.models.pricing_controls import PricingAuditLog
+    latest = (db.query(VesselCall)
+              .filter(VesselCall.vessel_id == vessel.id, VesselCall.vessel_classification.isnot(None))
+              .order_by(VesselCall.id.desc()).first())
+    recorded = latest.vessel_classification if latest else None
+    # Super Admin's classification (onboarding, classify or correct) is logged per call.
+    by_admin = latest is not None and db.query(PricingAuditLog.id).filter(
+        PricingAuditLog.entity_type == "vessel_call_classification",
+        PricingAuditLog.entity_id == latest.id).first() is not None
+    if by_admin and recorded != classification:
+        label = "Coastal" if recorded == "COASTAL" else "Foreign-going"
+        raise HTTPException(409, f"This vessel is classified {label}. Ask Super Admin to change its classification.")
+
+
 @router.post("/", response_model=VesselOut, status_code=status.HTTP_201_CREATED)
-def create_vessel(body: VesselIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def create_vessel(body: ClassifiedVesselCreate, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if current_user.role not in ["agent", "superadmin"]:
         raise HTTPException(status_code=403, detail="Not authorized to create vessels")
     
     if current_user.role == "agent":
         verified_agent_for_voyage(db, current_user.id)
+    if body.vessel_classification not in ("COASTAL", "FOREIGN_GOING"):
+        raise HTTPException(422, "Choose a vessel classification for this call.")
     resolved_agency = body.agency_name
     if not resolved_agency and current_user.role == "agent":
         if hasattr(current_user, "agent_profile") and current_user.agent_profile:
@@ -1114,6 +1145,8 @@ def create_vessel(body: VesselIn, current_user: User = Depends(get_current_user)
     body.imo_number = _canonical_master_imo(body.imo_number)
     returning = _vessel_by_imo(db, body.imo_number)
     if returning is not None:
+        if current_user.role == "agent":
+            _refuse_agent_class_override(db, returning, body.vessel_classification)
         return _start_return_call(
             db, returning, body,
             agent_id=current_user.id, agency_name=resolved_agency,
@@ -1137,7 +1170,7 @@ def create_vessel(body: VesselIn, current_user: User = Depends(get_current_user)
         db.flush()
         from app.services.historical_context import active_vessel_call
 
-        active_vessel_call(db, vessel, scheduled=True)
+        active_vessel_call(db, vessel, scheduled=True, vessel_classification=body.vessel_classification)
         db.commit()
         db.refresh(vessel)
     except Exception as e:
@@ -1184,6 +1217,8 @@ def _correct_vessel_imo(db, vessel, proposed, body, actor):
 def update_vessel(vessel_id: int, body: VesselIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if current_user.role not in {"agent", "superadmin"}:
         raise HTTPException(status_code=403, detail="Only agents or superadmins can edit vessels")
+    if getattr(body, "vessel_classification", None) is not None or "vessel_classification" in getattr(body, "model_fields_set", set()):
+        raise HTTPException(403, "Use the dedicated Super Admin classification action.")
     vessel = db.query(Vessel).filter(Vessel.id == vessel_id).with_for_update().populate_existing().first()
     if not vessel:
         raise HTTPException(status_code=404, detail="Vessel not found")
@@ -1399,6 +1434,7 @@ def get_agent_vessel_call_history(
             "vessel_call_id": call.id,
             "vessel_id": call.vessel_id,
             "vessel_name": call.vessel_name,
+            "vessel_classification": call.vessel_classification,
             "imo_number": call.imo_number,
             "flag": call.flag,
             "port_name": call.port_name,

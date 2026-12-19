@@ -75,6 +75,8 @@ class CallAgencyCorrectionTests(_Rolled):
             CabBooking.vessel_call_id == self.call.id, agency_scope(CabBooking, agency_id))}
 
     def test_correction_moves_access_and_keeps_prior_values_in_the_audit(self):
+        self.call.vessel_classification = "COASTAL"
+        self.db.flush()
         booking_ref, timeline_before = self.booking.booking_id, len(self.sos.timeline)
         self.assertEqual(self.visible_bookings(self.profile.id), {self.booking.id})
 
@@ -84,6 +86,7 @@ class CallAgencyCorrectionTests(_Rolled):
             self.db.refresh(row)
         self.assertEqual((self.call.agency_id, self.call.port_id), (self.other_profile.id, self.port_b.id))
         self.assertEqual(self.call.agency_name, self.other_profile.agency_name)
+        self.assertEqual(self.call.vessel_classification, "COASTAL")
         for row in (self.booking, self.sos, self.incident):
             self.assertEqual((row.agency_id, row.port_id), (self.other_profile.id, self.port_b.id))
         self.assertEqual(self.vessel.agent_id, self.other.id)

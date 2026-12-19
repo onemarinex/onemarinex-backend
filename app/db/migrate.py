@@ -109,7 +109,13 @@ def baseline_if_unstamped() -> bool:
         # tables that are absent, and never alters one that is present.
         Base.metadata.create_all(bind=engine)
         with engine.begin() as connection:
+            from app.db.supplies_schema import ensure_supplies_schema
+            from app.db.vessel_tariff_schema import ensure_vessel_tariffs
             ensure_report_artifact_schema(connection)
+            ensure_supplies_schema(connection)
+            ensure_vessel_tariffs(connection)
+            from app.services.supplies_audit import ensure_supplies_audit
+            ensure_supplies_audit(connection)
         command.stamp(_alembic_config(), "heads")  # "head" refuses while unmerged heads exist
         log.info("database baselined at head without replaying historical revisions")
         return True
