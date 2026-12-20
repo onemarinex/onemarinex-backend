@@ -1,7 +1,9 @@
 from datetime import datetime, timezone
 
 from sqlalchemy import event, inspect, Boolean, Column, DateTime, ForeignKey, Index, Integer, String, text
+from sqlalchemy.ext.hybrid import hybrid_property
 from sqlalchemy.orm import relationship
+from app.services.assignment_source import MANIFEST, SIGN_ON
 from sqlalchemy.sql import func
 
 from app.db.base import Base
@@ -109,6 +111,23 @@ class CrewAssignment(Base):
     signed_off_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+    @hybrid_property
+    def pending_join(self):
+        # A later manifest can adopt the planned row without changing its source.
+        return self.source == SIGN_ON and self.signed_on_at is None and self.vessel_crew_id is None
+
+    @pending_join.expression
+    def pending_join(cls):
+        return (cls.source == SIGN_ON) & cls.signed_on_at.is_(None) & cls.vessel_crew_id.is_(None)
+
+    @property
+    def movement_status(self):
+        if self.signed_off_at is not None:
+            return "SIGNED_OFF"
+        if self.ended_at is not None or self.source not in (MANIFEST, SIGN_ON):
+            return "INACTIVE"
+        return "INCOMING" if self.pending_join else "ONBOARD"
 
     vessel_call = relationship("VesselCall", back_populates="crew_assignments")
     crew_profile = relationship("CrewProfile")

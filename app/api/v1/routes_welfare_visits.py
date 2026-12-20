@@ -7,7 +7,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.api.v1.routes_auth import get_current_user
@@ -166,7 +166,9 @@ def _confirmed_call(db: Session, profile_id: int, facility_id: int, assignment_i
     match = (db.query(CrewAssignment, VesselCall).join(VesselCall, VesselCall.id == CrewAssignment.vessel_call_id)
         .join(WelfareFacilityPortLink, WelfareFacilityPortLink.port_id == VesselCall.port_id)
         .filter(CrewAssignment.id == assignment_id, CrewAssignment.crew_profile_id == profile_id,
-                CrewAssignment.signed_on_at.is_not(None), CrewAssignment.signed_on_at <= datetime.now(timezone.utc),
+                CrewAssignment.source.in_(("MANIFEST", "SIGN_ON")),
+                or_(CrewAssignment.signed_on_at <= datetime.now(timezone.utc),
+                    (CrewAssignment.signed_on_at.is_(None) & CrewAssignment.vessel_crew_id.is_not(None))),
                 CrewAssignment.signed_off_at.is_(None), CrewAssignment.ended_at.is_(None), VesselCall.ended_at.is_(None),
                 func.upper(func.trim(VesselCall.status)).in_(CURRENT_CALL_STATUSES),
                 WelfareFacilityPortLink.facility_id == facility_id).first())

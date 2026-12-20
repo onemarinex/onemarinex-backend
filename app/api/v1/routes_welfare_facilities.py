@@ -1,6 +1,7 @@
 """Super Admin institutional facility registry; no crew discovery or attendance."""
 from __future__ import annotations
 from datetime import date, datetime, timezone
+from ipaddress import ip_address
 from typing import Annotated, Literal, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -19,6 +20,26 @@ from app.db.session import get_db
 router = APIRouter()
 
 
+def public_image_url(value: str) -> str:
+    if not isinstance(value, str) or len(value) > 2048 or any(char.isspace() for char in value):
+        raise ValueError("Use a public HTTPS image URL.")
+    url = HttpUrl(value)
+    host = (url.host or "").strip("[]").rstrip(".")
+    if (url.scheme != "https" or url.username is not None or url.password is not None
+            or not value.lower().startswith("https://") or "\\" in value or len(str(url)) > 2048):
+        raise ValueError("Use a public HTTPS image URL without credentials.")
+    try:
+        address = ip_address(host)
+    except ValueError:
+        # .invalid also covers the reserved catalog-upload pseudo-host; only gallery() may admit those.
+        if "." not in host or host.endswith((".localhost", ".local", ".internal", ".invalid", ".home.arpa")):
+            raise ValueError("Use a public image host.")
+    else:
+        if not address.is_global:
+            raise ValueError("Use a public image host.")
+    return str(url)
+
+
 class PortLinkIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     port_id: int = Field(gt=0)
@@ -31,6 +52,7 @@ class FacilityIn(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, allow_inf_nan=False)
     canonical_name: str = Field(min_length=1, max_length=255)
     aliases: list[Annotated[str, Field(min_length=1, max_length=255)]] = Field(default_factory=list, max_length=30)
+    public_image_urls: list[str] = Field(default_factory=list, max_length=12)
     facility_type: str = Field(min_length=1, max_length=120)
     description: Optional[str] = Field(default=None, max_length=8000)
     address: Optional[str] = Field(default=None, max_length=4000)
@@ -40,6 +62,11 @@ class FacilityIn(BaseModel):
     owner_id: Optional[int] = Field(default=None, gt=0)
     operator_id: Optional[int] = Field(default=None, gt=0)
     port_links: list[PortLinkIn] = Field(default_factory=list, max_length=100)
+
+    @field_validator("public_image_urls")
+    @classmethod
+    def validate_public_images(cls, values):
+        return list(dict.fromkeys(public_image_url(value) for value in values))
 
     @model_validator(mode="after")
     def check_links_and_coordinates(self):
@@ -210,6 +237,7 @@ def load(db: Session, facility_id: int, lock: bool = False):
 def output(db: Session, row: WelfareFacility):
     links = db.query(WelfareFacilityPortLink).filter_by(facility_id=row.id).order_by(WelfareFacilityPortLink.id).all()
     return {"id": row.id, "canonical_name": row.canonical_name, "aliases": row.aliases or [], "facility_type": row.facility_type,
+            "public_image_urls": row.public_image_urls or [],
             "description": row.description, "address": row.address, "latitude": row.latitude, "longitude": row.longitude,
             "operational_state": row.operational_state, "owner_id": row.owner_id, "operator_id": row.operator_id, "publication_state": row.publication_state,
             "verification_state": row.verification_state, "source_reference": row.source_reference,
@@ -224,6 +252,10 @@ def audit(db: Session, row: WelfareFacility, actor: User, action: str, previous=
 
 
 def apply_draft(db: Session, row: WelfareFacility, body: FacilityIn, actor: User):
+    if body.public_image_urls and db.query(WelfareFacilityEvidence.id).filter(or_(
+            WelfareFacilityEvidence.storage_reference.in_(body.public_image_urls),
+            WelfareFacilityEvidence.source_reference.in_(body.public_image_urls))).first():
+        raise HTTPException(422, "Keep public images separate from evidence references.")
     port_ids = {link.port_id for link in body.port_links}
     if port_ids and db.query(Port.id).filter(Port.id.in_(port_ids)).count() != len(port_ids):
         raise HTTPException(422, "Each linked port must exist.")
@@ -234,6 +266,9 @@ def apply_draft(db: Session, row: WelfareFacility, body: FacilityIn, actor: User
             raise HTTPException(422, "Each operator must exist.")
     for field in ("canonical_name", "aliases", "facility_type", "description", "address", "latitude", "longitude", "operational_state", "owner_id", "operator_id"):
         setattr(row, field, getattr(body, field))
+    # Preserve images when an older registry client edits an unrelated field.
+    if "public_image_urls" in body.model_fields_set:
+        row.public_image_urls = body.public_image_urls
     row.updated_by_user_id = actor.id
     row.verification_state = "UNVERIFIED"
     row.verified_at = None
@@ -430,6 +465,8 @@ def add_evidence(facility_id: int, body: EvidenceIn, db: Session = Depends(get_d
     row = load(db, facility_id, lock=True)
     if row.publication_state != "DRAFT":
         raise HTTPException(409, "Evidence can only be added to drafts.")
+    if set(row.public_image_urls or []).intersection({str(body.storage_reference), str(body.source_reference)}):
+        raise HTTPException(422, "Keep evidence references separate from public images.")
     evidence = WelfareFacilityEvidence(facility_id=row.id, kind=body.kind, storage_reference=str(body.storage_reference),
                                        source_reference=str(body.source_reference), uploaded_by_user_id=actor.id)
     db.add(evidence)

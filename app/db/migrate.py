@@ -19,13 +19,13 @@ only as a series of deltas applied *from a baseline*, never as a replay from
 zero. This module establishes that baseline and then applies deltas:
 
 * No ``alembic_version`` row -> create the schema from the models, then stamp
-  head after installing the retained report guard. No historical revisions run.
+  head after installing compatibility guards and verifying model columns.
 * Already stamped -> ``upgrade head`` normally.
 
 Stamping skips whatever the historical revisions did that the models do not
 express. Measured against a create_all-built database that is the
-``port_configs`` table and four ``cab_bookings`` columns (``accepted_at``,
-``planned_return_time``, ``rating``, ``ride_class``) — none of which appear in
+``port_configs`` table and three ``cab_bookings`` columns (``accepted_at``,
+``rating``, ``ride_class``) — none of which appear in
 any model or anywhere in application code.
 """
 
@@ -92,6 +92,24 @@ def _deploy_lock():
             lock_connection.close()
 
 
+def _ensure_current_schema(connection):
+    """Repair deployments that skipped the handoff DDL, including a stale head stamp."""
+    from app.db.handoff_schema import ensure_handoff_schema
+    from app.db.planned_return_schema import ensure_planned_return
+
+    ensure_handoff_schema(connection)
+    ensure_planned_return(connection)
+    # Inspect this transaction so uncommitted repairs are visible. A missing
+    # table is also an error, even when a database already claims to be at head.
+    columns = inspect(connection).get_multi_columns(filter_names=list(Base.metadata.tables))
+    missing = []
+    for table in Base.metadata.sorted_tables:
+        present = {column["name"] for column in columns.get((table.schema, table.name), [])}
+        missing.extend(f"{table.name}.{col.name}" for col in table.columns if col.name not in present)
+    if missing:
+        raise RuntimeError("Incomplete migration, missing model columns: " + ", ".join(missing))
+
+
 def baseline_if_unstamped() -> bool:
     """Stamp an unstamped database at head. Returns True if it stamped.
 
@@ -107,10 +125,19 @@ def baseline_if_unstamped() -> bool:
         log.info("no alembic_version found — baselining this database")
         # Safe on an existing database: create_all only issues CREATE TABLE for
         # tables that are absent, and never alters one that is present.
-        Base.metadata.create_all(bind=engine)
         with engine.begin() as connection:
+            Base.metadata.create_all(bind=connection)
+            from app.db.supplies_schema import ensure_supplies_schema
+            from app.db.vessel_tariff_schema import ensure_vessel_tariffs
             ensure_report_artifact_schema(connection)
-        command.stamp(_alembic_config(), "heads")  # "head" refuses while unmerged heads exist
+            ensure_supplies_schema(connection)
+            ensure_vessel_tariffs(connection)
+            from app.services.supplies_audit import ensure_supplies_audit
+            ensure_supplies_audit(connection)
+            _ensure_current_schema(connection)
+            config = _alembic_config()
+            config.attributes["connection"] = connection
+            command.stamp(config, "heads")
         log.info("database baselined at head without replaying historical revisions")
         return True
 
@@ -123,6 +150,8 @@ def run_migrations() -> None:
         revision = current_revision()
         log.info("database stamped at %s — upgrading to head", revision)
         command.upgrade(_alembic_config(), "heads")
+        with engine.begin() as connection:
+            _ensure_current_schema(connection)
         log.info("migrations applied; now at %s", current_revision())
 
 

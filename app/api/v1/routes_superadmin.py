@@ -1738,6 +1738,7 @@ def create_agent_superadmin(
     }
 
 class SuperAdminVesselCreate(BaseModel):
+    vessel_classification: Optional[Literal["COASTAL", "FOREIGN_GOING"]] = None
     expected_revision: Optional[datetime] = None
     correction_reason: Optional[str] = None
     evidence_reference: Optional[str] = None
@@ -1755,6 +1756,12 @@ class SuperAdminVesselCreate(BaseModel):
     etd: Optional[datetime] = None
     status: Literal["Active"] = "Active"
 
+
+class ClassifiedVesselCreate(SuperAdminVesselCreate):
+    operational_port_id: Optional[int] = Field(default=None, gt=0, strict=True)
+    vessel_classification: Literal["COASTAL", "FOREIGN_GOING"]
+
+
 from app.api.v1.routes_vessels import VesselOut, is_partnered_agency, vessel_out, vessel_rows_with_actuals
 
 @router.get("/vessels", response_model=List[VesselOut])
@@ -1765,6 +1772,7 @@ def list_all_vessels_superadmin(
     search: str = "",
     vessel_type: Optional[str] = None,
     lifecycle: Optional[Literal["Active", "Scheduled", "Departing", "History"]] = None,
+    vessel_classification: Optional[Literal["COASTAL", "FOREIGN_GOING", "UNCLASSIFIED"]] = None,
 ):
     verify_superadmin(current_user)
     from app.services.superadmin_vessel_search import display_status_expression, searchable_agency_expression
@@ -1777,6 +1785,16 @@ def list_all_vessels_superadmin(
         query = query.filter(or_(Vessel.name.ilike(escaped, escape="\\"), Vessel.imo_number.ilike(escaped, escape="\\"), searchable_agency_expression().ilike(escaped, escape="\\")))
     if vessel_type:
         query = query.filter(Vessel.vessel_type == vessel_type)
+    if vessel_classification:
+        from app.db.models.vessel_call import VesselCall
+        # Match operational_call on closed as well as open voyages.
+        latest = (select(VesselCall.vessel_classification)
+                  .where(VesselCall.vessel_id == Vessel.id)
+                  .order_by(VesselCall.ended_at.is_(None).desc(),
+                            func.coalesce(VesselCall.started_at, VesselCall.created_at).desc(),
+                            VesselCall.id.desc()).limit(1).correlate(Vessel).scalar_subquery())
+        query = query.filter(latest.is_(None) if vessel_classification == "UNCLASSIFIED"
+                             else latest == vessel_classification)
     if lifecycle:
         expected = ("Departed", "Archived") if lifecycle == "History" else (lifecycle,)
         query = query.filter(display_status_expression().in_(expected))
@@ -1791,6 +1809,81 @@ def list_all_vessels_superadmin(
         row if row.agency_name else row.model_copy(update={"agency_name": "Other"})
         for row in vessel_rows_with_actuals(db, vessels)
     ]
+
+class ClassificationChange(BaseModel):
+    call_ids: List[int] = Field(min_length=1, max_length=100)
+    vessel_classification: Literal["COASTAL", "FOREIGN_GOING"]
+    expected_classification: Optional[Literal["COASTAL", "FOREIGN_GOING"]]
+    reason: str = Field(min_length=1, max_length=500)
+
+
+@router.post("/vessel-calls/classification")
+def classify_calls(body: ClassificationChange, db: Session = Depends(get_db),
+                   current_user: User = Depends(get_current_user)):
+    """Only an individual correction may replace an existing classification."""
+    from app.db.models.pricing_controls import PricingAuditLog
+    from app.db.models.vessel_call import VesselCall
+    from app.services.vessel_lifecycle import effective_vessel_status
+    verify_superadmin(current_user)
+    ids = sorted(set(body.call_ids))
+    if not body.reason.strip() or len(ids) != len(body.call_ids) or ids[0] <= 0:
+        raise HTTPException(422, "Choose distinct calls and provide a reason.")
+    if body.expected_classification is not None and len(ids) != 1:
+        raise HTTPException(422, "Correct existing classifications one at a time.")
+    if body.expected_classification == body.vessel_classification:
+        raise HTTPException(422, "Select a different classification.")
+
+    # Follow the same master-before-call lock order as arrival and departure.
+    vessel_ids = db.query(VesselCall.vessel_id).filter(VesselCall.id.in_(ids))
+    vessels = {v.id: v for v in db.query(Vessel).filter(Vessel.id.in_(vessel_ids))
+               .order_by(Vessel.id).populate_existing().with_for_update().all()}
+    calls = {c.id: c for c in db.query(VesselCall).filter(VesselCall.id.in_(ids))
+             .order_by(VesselCall.id).populate_existing().with_for_update().all()}
+    results = []
+    for call_id in ids:
+        call = calls.get(call_id)
+        vessel = vessels.get(call.vessel_id) if call else None
+        if (not vessel or call.ended_at is not None or call.status in ("ARCHIVED", "SAILED")
+                or effective_vessel_status(vessel) in ("Archived", "Departed")
+                or call.vessel_classification != body.expected_classification):
+            results.append({"call_id": call_id, "saved": False, "message": "Call changed or no longer open."})
+            continue
+        before = call.vessel_classification
+        call.vessel_classification = body.vessel_classification
+        db.add(PricingAuditLog(
+            entity_type="vessel_call_classification", entity_id=call_id, port_id=call.port_id,
+            action="CORRECT" if before else "CLASSIFY", created_by=str(current_user.id),
+            previous_values={"vessel_id": vessel.id, "vessel_classification": before},
+            current_values={"vessel_id": vessel.id, "vessel_classification": call.vessel_classification,
+                            "reason": body.reason.strip()},
+        ))
+        results.append({"call_id": call_id, "saved": True})
+    db.commit()
+    return {"results": results}
+
+
+@router.get("/vessels/{vessel_id}/classifications")
+def classification_history(vessel_id: int, db: Session = Depends(get_db),
+                           current_user: User = Depends(get_current_user)):
+    from app.db.models.vessel_call import VesselCall
+    from app.db.models.pricing_controls import PricingAuditLog
+    verify_superadmin(current_user)
+    calls = db.query(VesselCall).filter_by(vessel_id=vessel_id).order_by(VesselCall.id.desc()).all()
+    events = db.query(PricingAuditLog).filter(
+        PricingAuditLog.entity_type == "vessel_call_classification",
+        PricingAuditLog.entity_id.in_([c.id for c in calls]),
+    ).order_by(PricingAuditLog.id.desc()).all()
+    history = {}
+    for log in events:
+        history.setdefault(log.entity_id, []).append({
+            "before": log.previous_values["vessel_classification"],
+            "after": log.current_values["vessel_classification"],
+            "reason": log.current_values["reason"], "actor": log.created_by, "at": log.created_at,
+        })
+    return [{"call_id": c.id, "port": c.port_name, "status": c.status,
+             "vessel_classification": c.vessel_classification,
+             "changes": history.get(c.id, [])} for c in calls]
+
 
 class CallActualIn(BaseModel):
     event: Literal["ATA", "ATD"]
@@ -1908,12 +2001,22 @@ def _agent_for_new_vessel(db: Session, body, current_user: User) -> int:
 
 @router.post("/vessels", response_model=VesselOut, status_code=status.HTTP_201_CREATED)
 def create_vessel_superadmin(
-    body: SuperAdminVesselCreate,
+    body: ClassifiedVesselCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     verify_superadmin(current_user)
+    if body.vessel_classification not in ("COASTAL", "FOREIGN_GOING"):
+        raise HTTPException(422, "Choose a vessel classification for this call.")
     assigned_agent_id = _agent_for_new_vessel(db, body, current_user)
+    port_id = getattr(body, "operational_port_id", None)
+    if port_id is not None:
+        if assigned_agent_id != current_user.id:
+            raise HTTPException(422, "A partnered call uses the agency port.")
+        from app.services.port_time import strict_port_timezone
+        port = db.query(Port).filter_by(id=port_id, is_active=True).first()
+        if not port or not strict_port_timezone(db, port_id=port_id):
+            raise HTTPException(422, "Choose an active port with a verified time zone.")
 
     # A ship that comes back is the same ship, whoever adds it. The agent path
     # has reused the canonical vessel since the returning-vessel work; this one
@@ -1926,10 +2029,10 @@ def create_vessel_superadmin(
     body.imo_number = _canonical_master_imo(body.imo_number)
     returning = _vessel_by_imo(db, body.imo_number)
     if returning is not None:
-        return _start_return_call(
+        return _record_admin_classification(db, _start_return_call(
             db, returning, body,
             agent_id=assigned_agent_id, agency_name=body.agency_name,
-        )
+        ), current_user)
 
     vessel = Vessel(
         agent_id=assigned_agent_id,
@@ -1949,7 +2052,7 @@ def create_vessel_superadmin(
         db.flush()
         from app.services.historical_context import active_vessel_call
 
-        active_vessel_call(db, vessel, scheduled=True)
+        active_vessel_call(db, vessel, scheduled=True, vessel_classification=body.vessel_classification, operational_port_id=port_id)
         db.commit()
         db.refresh(vessel)
     except Exception as e:
@@ -1959,6 +2062,25 @@ def create_vessel_superadmin(
     if not vessel.agency_name and vessel.agent and hasattr(vessel.agent, "agent_profile") and vessel.agent.agent_profile:
         vessel.agency_name = vessel.agent.agent_profile.agency_name
 
+    return _record_admin_classification(db, vessel, current_user)
+
+
+def _record_admin_classification(db, vessel, user):
+    """Founder decision 3.2: mark the class as Super Admin's, so an agent cannot later override it."""
+    from app.db.models.vessel_call import VesselCall
+    from app.db.models.pricing_controls import PricingAuditLog
+    call = (db.query(VesselCall).filter(VesselCall.vessel_id == vessel.id,
+                                        VesselCall.vessel_classification.isnot(None))
+            .order_by(VesselCall.id.desc()).first())
+    if call is not None:
+        db.add(PricingAuditLog(
+            entity_type="vessel_call_classification", entity_id=call.id, port_id=call.port_id,
+            action="ONBOARD", created_by=str(user.id),
+            previous_values={"vessel_id": vessel.id, "vessel_classification": None},
+            current_values={"vessel_id": vessel.id, "vessel_classification": call.vessel_classification,
+                            "reason": "Set by Super Admin when the call was created"}))
+        db.commit()
+        db.refresh(vessel)
     return vessel
 
 @router.patch("/vessels/{vessel_id}", response_model=VesselOut)
@@ -1969,6 +2091,8 @@ def update_vessel_superadmin(
     current_user: User = Depends(get_current_user)
 ):
     verify_superadmin(current_user)
+    if getattr(body, "vessel_classification", None) is not None or "vessel_classification" in getattr(body, "model_fields_set", set()):
+        raise HTTPException(403, "Use the dedicated Super Admin classification action.")
     vessel = db.query(Vessel).filter(Vessel.id == vessel_id).with_for_update().populate_existing().first()
     if not vessel:
         raise HTTPException(status_code=404, detail="Vessel not found")
@@ -2133,11 +2257,15 @@ def delete_vessel_superadmin(
 @router.post("/agents/{agent_id}/vessels", response_model=VesselOut, status_code=status.HTTP_201_CREATED)
 def create_vessel_under_agent(
     agent_id: int,
-    body: SuperAdminVesselCreate,
+    body: ClassifiedVesselCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user)
 ):
     verify_superadmin(current_user)
+    if getattr(body, "operational_port_id", None) is not None:
+        raise HTTPException(422, "A partnered call uses the agency port.")
+    if body.vessel_classification not in ("COASTAL", "FOREIGN_GOING"):
+        raise HTTPException(422, "Choose a vessel classification for this call.")
     agent = db.query(User).filter(User.id == agent_id, User.role == "agent").first()
     if not agent:
         raise HTTPException(status_code=404, detail="Agent user not found")
@@ -2152,11 +2280,11 @@ def create_vessel_under_agent(
     body.imo_number = _canonical_master_imo(body.imo_number)
     returning = _vessel_by_imo(db, body.imo_number)
     if returning is not None:
-        return _start_return_call(
+        return _record_admin_classification(db, _start_return_call(
             db, returning, body,
             agent_id=agent.id,
             agency_name=agent.agent_profile.agency_name if agent.agent_profile else None,
-        )
+        ), current_user)
 
     vessel = Vessel(
         agent_id=agent.id,
@@ -2176,14 +2304,14 @@ def create_vessel_under_agent(
         db.flush()
         from app.services.historical_context import active_vessel_call
 
-        active_vessel_call(db, vessel, scheduled=True)
+        active_vessel_call(db, vessel, scheduled=True, vessel_classification=body.vessel_classification)
         db.commit()
         db.refresh(vessel)
     except Exception as e:
         db.rollback()
         raise HTTPException(status_code=400, detail="Vessel IMO possibly already exists")
     
-    return vessel
+    return _record_admin_classification(db, vessel, current_user)
 
 @router.get("/agents/{agent_id}/vessels", response_model=List[VesselOut])
 def list_agent_vessels_superadmin(
@@ -2221,7 +2349,7 @@ def list_agent_vessels_superadmin(
         if mapped_call is not None:
             from app.services.port_time import call_port_timezone
             # TZ-01: the ETA shown is the mapped call's, so its zone must be too.
-            updates.update(eta=mapped_call.eta, etd=mapped_call.etd, agency_name=mapped_call.agency_name,
+            updates.update(vessel_classification=mapped_call.vessel_classification, eta=mapped_call.eta, etd=mapped_call.etd, agency_name=mapped_call.agency_name,
                 port_name=mapped_call.port_name, call_port_timezone=call_port_timezone(db, mapped_call))
             if not current:
                 updates["status"] = "Archived" if str(mapped_call.status).upper() == "ARCHIVED" else "Departed"

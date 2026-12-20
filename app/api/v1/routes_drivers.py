@@ -339,13 +339,15 @@ async def update_driver_profile(
     db.refresh(current_driver)
     return current_driver
 
-def _driver_ride(ride):
+def _driver_ride(ride, driver_id=None):
     result = {field: getattr(ride, field) for field in (
         "id", "booking_id", "pickup_address", "pickup_lat", "pickup_lng",
         "drop_address", "drop_lat", "drop_lng", "vehicle_name", "estimated_price",
         "num_passengers", "agent_number", "port", "status", "scheduled_time",
         "arrived_at", "created_at", "trip_started_at", "trip_completed_at", "final_return_at",
     )}
+    if driver_id is not None and driver_id == (ride.assigned_driver_id or ride.driver_id):
+        result["planned_return_time"] = getattr(ride, "planned_return_time", None)
     result["crew"] = {"full_name": ride.crew.full_name} if ride.crew else None
     return result
 
@@ -370,7 +372,7 @@ async def get_assigned_rides(
         ])
     ).all()
     
-    return [_driver_ride(ride) for ride in rides]
+    return [_driver_ride(ride, driver.id) for ride in rides]
 
 @router.get("/rides")
 async def get_driver_rides(
@@ -392,7 +394,7 @@ async def get_driver_rides(
         ).order_by(CabBooking.created_at.desc(), CabBooking.id.desc()),
         limit=limit,
     )
-    return [_driver_ride(ride) for ride in rides]
+    return [_driver_ride(ride, driver.id) for ride in rides]
 
 @router.post("/rides/{ride_id}/accept")
 async def accept_ride(

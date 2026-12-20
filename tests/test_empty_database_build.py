@@ -241,3 +241,87 @@ def test_guarded_database_at_december_stamp_preserves_existing_scan_keys(databas
         python(url, "-c", STARTUP)
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("stamp", ["empty", "head", "s0t1u2v3w4x5"])
+def test_migrate_repairs_before_boot_and_preserves_port_codes(databases, stamp):
+    """Reproduce the schema-copy drift with and without an Alembic ledger."""
+    url = databases()
+    python(url, "-c", STARTUP)
+    engine = create_engine(url)
+    ports = [(501, "Demo", "DEM", "demo"), (502, "Second", "SEC", "second")]
+    try:
+        with engine.begin() as db:
+            db.execute(text("""
+                INSERT INTO ports (id, name, code, canonical_key, is_active) VALUES
+                    (501, 'Demo', 'DEM', 'demo', true), (502, 'Second', 'SEC', 'second', true);
+                INSERT INTO port_rules (port_name, timezone) VALUES ('DEM', 'Asia/Dubai');
+                INSERT INTO password_resets(token, expires_at) VALUES ('before', now() + interval '1 day');
+                ALTER TABLE password_resets DROP COLUMN failed_attempts, DROP COLUMN max_attempts;
+                ALTER TABLE agency_transfers DROP COLUMN passenger_count;
+                ALTER TABLE aggregator_profiles DROP COLUMN crew_requests_enabled, DROP COLUMN agency_transfers_enabled;
+                ALTER TABLE cab_bookings DROP COLUMN planned_return_time
+            """))
+            if stamp == "empty":
+                db.execute(text("DELETE FROM alembic_version"))
+        if stamp not in ("empty", "head"):
+            assert alembic(url, "stamp", "--purge", stamp).returncode == 0
+        python(url, "-m", "app.db.migrate")
+        assert current(url) == heads()
+        with engine.begin() as db:
+            db.execute(text("SELECT passenger_count FROM agency_transfers LIMIT 0"))
+            db.execute(text("SELECT planned_return_time FROM cab_bookings LIMIT 0"))
+            db.execute(text("SELECT crew_requests_enabled, agency_transfers_enabled FROM aggregator_profiles LIMIT 0"))
+            assert db.execute(text("""SELECT failed_attempts, max_attempts, expires_at <= timezone('UTC', now())
+                                      FROM password_resets WHERE token='before'""")).one() == (0, 5, True)
+            db.execute(text("INSERT INTO password_resets(token, expires_at) VALUES ('after', now() + interval '1 day')"))
+        for args in [("-m", "app.db.migrate"), ("-c", STARTUP), ("-c", STARTUP)]:
+            python(url, *args)
+            with engine.connect() as db:
+                assert db.execute(text("SELECT id, name, code, canonical_key FROM ports ORDER BY id")).all() == ports
+                assert db.scalar(text("SELECT timezone FROM port_rules WHERE port_name='DEM'")) == "Asia/Dubai"
+                assert db.scalar(text("SELECT expires_at > timezone('UTC', now()) FROM password_resets WHERE token='after'"))
+    finally:
+        engine.dispose()
+
+
+def test_invalid_unstamped_schema_rolls_back_before_stamp(databases):
+    url = databases()
+    python(url, "-m", "app.db.migrate")
+    engine = create_engine(url)
+    try:
+        with engine.begin() as db:
+            db.execute(text("DELETE FROM alembic_version"))
+            db.execute(text("ALTER TABLE agency_transfers DROP COLUMN passenger_count"))
+            db.execute(text("ALTER TABLE ports DROP COLUMN name"))
+        outcome = run(url, sys.executable, "-m", "app.db.migrate")
+        assert outcome.returncode != 0
+        assert "ports.name" in outcome.stderr
+        assert current(url) == set()
+        with engine.connect() as db:
+            assert not db.scalar(text("""SELECT EXISTS (SELECT FROM information_schema.columns
+                WHERE table_name='agency_transfers' AND column_name='passenger_count')"""))
+    finally:
+        engine.dispose()
+
+
+def test_port_identity_guard_stops_on_ambiguous_keys_without_merging(monkeypatch):
+    from app import main
+
+    engine = create_engine("sqlite://")
+    monkeypatch.setattr(main, "engine", engine)
+    monkeypatch.setattr(main, "ddl_transaction", engine.begin)
+    try:
+        with engine.begin() as db:
+            db.execute(text("CREATE TABLE ports (id INTEGER, name TEXT, code TEXT, canonical_key TEXT)"))
+            db.execute(text("""INSERT INTO ports VALUES
+                (1, 'North', 'EXT-01', 'north'), (2, 'South', 'EXT-02', 'north')"""))
+        with pytest.raises(RuntimeError, match="Duplicate port identities"):
+            main.ensure_port_identity_schema()
+        with engine.begin() as db:
+            assert db.execute(text("SELECT code, canonical_key FROM ports ORDER BY id")).all() == [
+                ("EXT-01", "north"), ("EXT-02", "north")]
+            db.execute(text("UPDATE ports SET canonical_key='south' WHERE id=2"))
+        main.ensure_port_identity_schema()
+    finally:
+        engine.dispose()

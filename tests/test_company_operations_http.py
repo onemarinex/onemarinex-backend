@@ -367,6 +367,8 @@ class OperationsHTTP(unittest.TestCase):
         self.assertEqual(rows[0]["assignment_id"], self.assignment.id)
         url = f"/api/v1/agency-transfers/assignments/{self.assignment.id}/confirm"
         self.request("POST", url, self.other_agent, {"action": "SIGN_ON"}, 404)
+        self.request("POST", url, self.agent, {"action": "SIGN_OFF"}, 422)
+        self.assertEqual(agg.sign_offs(self.db, company_id=self.company.id).value, 0)
         self.request("POST", url, self.agent, {"action": "SIGN_ON"})
         self.request("POST", url, self.agent, {"action": "SIGN_ON"})
         result = self.request(

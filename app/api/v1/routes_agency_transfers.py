@@ -175,6 +175,39 @@ def providers(
     ]
 
 
+def _onward_ids(db, rows):
+    """Require a real, uncorrected departure on this call, with no later rejoin."""
+    from app.db.models.agency_transfer import CrewMovementEvent
+    from app.services.crew_identity import normalized_passport_expression
+    from app.services.vessel_lifecycle import current_call_predicate
+    from sqlalchemy import and_, or_
+    from sqlalchemy.orm import aliased
+
+    ids = [a.id for a in rows if a.movement_status == "SIGNED_OFF"]
+    if not ids:
+        return set()
+    other = aliased(CrewAssignment)
+    later = db.query(other.id).filter(
+        other.vessel_call_id == CrewAssignment.vessel_call_id,
+        other.id != CrewAssignment.id,
+        or_(other.ended_at.is_(None), other.started_at >= CrewAssignment.signed_off_at),
+        or_(other.crew_profile_id == CrewAssignment.crew_profile_id,
+            other.vessel_crew_id == CrewAssignment.vessel_crew_id,
+            and_(other.nationality == CrewAssignment.nationality,
+                 normalized_passport_expression(other.passport_number) ==
+                 normalized_passport_expression(CrewAssignment.passport_number))),
+    ).correlate(CrewAssignment).exists()
+    return {i for (i,) in db.query(CrewAssignment.id)
+            .join(VesselCall, VesselCall.id == CrewAssignment.vessel_call_id)
+            .join(CrewMovementEvent, CrewMovementEvent.assignment_id == CrewAssignment.id)
+            .filter(CrewAssignment.id.in_(ids), current_call_predicate(),
+                    CrewAssignment.source.in_(("SIGN_ON", "MANIFEST")),
+                    ~CrewAssignment.pending_join, ~later,
+                    CrewAssignment.signed_off_at == CrewAssignment.ended_at,
+                    CrewMovementEvent.action == "SIGN_OFF",
+                    CrewMovementEvent.occurred_at == CrewAssignment.signed_off_at)}
+
+
 @router.get("/assignments")
 def assignments(
     vessel_id: int,
@@ -193,7 +226,9 @@ def assignments(
         .offset(offset)
     )
     rows = capped_response(response, query, limit=limit)
-    return [_movement_out(a, reused=True) for a in rows]
+    onward = _onward_ids(db, rows)
+    return [_movement_out(a, reused=True).model_copy(update={"onward_eligible": a.id in onward})
+            for a in rows]
 
 
 class TransferIn(BaseModel):
@@ -206,7 +241,7 @@ class TransferIn(BaseModel):
     passenger_kind: Literal["CREW", "OTHER"] = "CREW"
     assignment_ids: list[int] = Field(default_factory=list, max_length=100)
     passenger_count: Optional[int] = Field(default=None, ge=1, le=100)
-    movement_type: str = Field(pattern="^(SIGN_ON|SIGN_OFF|TRANSFER)$")
+    movement_type: str = Field(pattern="^(SIGN_ON|SIGN_OFF|TRANSFER|ONWARD)$")
     pickup: str = Field(min_length=2, max_length=500)
     destination: str = Field(min_length=2, max_length=500)
     travel_at: datetime
@@ -273,10 +308,15 @@ def create(
     )
     if len(passengers) != len(ids):
         raise HTTPException(422, "Every passenger must belong to this port call")
-    if any(p.ended_at is not None or p.signed_off_at is not None for p in passengers):
-        raise HTTPException(422, "Ended crew assignments cannot be included in a new transfer")
-    if body.travel_at.tzinfo is None:
-        raise HTTPException(422, "Travel time must include a timezone")
+    if body.movement_type == "ONWARD":
+        if _onward_ids(db, passengers) != set(ids):
+            raise HTTPException(422, "Choose confirmed departures on this current call only")
+        if any(body.travel_at < aware(p.signed_off_at) for p in passengers):
+            raise HTTPException(422, "Onward travel must follow confirmed departure")
+    else:
+        required = "INCOMING" if body.movement_type == "SIGN_ON" else "ONBOARD"
+        if any(p.movement_status != required for p in passengers):
+            raise HTTPException(422, f"Only {required.lower()} crew can be selected for this trip")
     if not body.pickup.strip() or not body.destination.strip():
         raise HTTPException(422, "Pickup and destination required")
     t = AgencyTransfer(
@@ -300,6 +340,7 @@ def transfers(
     limit: int = Query(50, ge=1, le=500),
     db: Session = Depends(get_db),
     actor: User = Depends(get_current_user),
+    vessel_call_id: Optional[int] = None,
 ):
     query = db.query(AgencyTransfer)
     if actor.role == "agent":
@@ -311,6 +352,8 @@ def transfers(
         query = query.filter_by(provider_id=provider(db, actor).id)
     else:
         raise HTTPException(403, "Transfer access required")
+    if vessel_call_id is not None:
+        query = query.filter(AgencyTransfer.vessel_call_id == vessel_call_id)
     return [
         serialize(t)
         for t in capped_response(
@@ -537,6 +580,8 @@ def prepare_passenger(
         )
     except crew_movement.MovementError as e:
         raise HTTPException(422, str(e))
+    if a.movement_status != "INCOMING":
+        raise HTTPException(409, "This passenger already has an assignment outside the incoming list")
     db.commit()
     return _movement_out(a, reused=False)
 
@@ -561,13 +606,17 @@ def confirm_movement(
             VesselCall.agency_id == agency.id,
             VesselCall.ended_at.is_(None),
         )
-        .with_for_update(of=CrewAssignment)
+        .populate_existing()
         .first()
     )
     if a is None:
         raise HTTPException(404, "Active assignment not found")
-    require_agent_call_port(db, actor, a.vessel_call)
-    if a.ended_at is not None:
+    try:
+        call = crew_movement.lock_membership(db, a)
+    except crew_movement.MovementError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    require_agent_call_port(db, actor, call)
+    if a.ended_at is not None or a.signed_off_at is not None:
         raise HTTPException(409, "Assignment is already closed")
     if body.action == "SIGN_ON":
         from app.services.crew_identity import validate_passport_number, normalize_nationality, CrewIdentityConflict
@@ -577,10 +626,16 @@ def confirm_movement(
                 raise ValueError("Nationality is required")
         except (CrewIdentityConflict, ValueError) as exc:
             raise HTTPException(422, str(exc)) from exc
+        if a.source != "SIGN_ON" or (a.signed_on_at is None and not a.pending_join):
+            raise HTTPException(422, "Only incoming crew can confirm sign-on")
         if a.signed_on_at is None:
             a.signed_on_at = now()
             crew_movement._audit_movement(db, a, actor, "SIGN_ON", a.signed_on_at)
+            crew_movement.refresh_count(db, call.vessel)
     else:
-        crew_movement.sign_off(db, assignment=a, actor=actor)
+        try:
+            crew_movement.sign_off(db, assignment=a, actor=actor)
+        except crew_movement.MovementError as exc:
+            raise HTTPException(422, str(exc)) from exc
     db.commit()
     return _movement_out(a, reused=True)

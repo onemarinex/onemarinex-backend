@@ -52,8 +52,8 @@ PORT_REFERENCE_COLUMNS = (
 def reconcile_port_identities(connection) -> dict[str, int]:
     """Canonicalise ports and every legacy string reference in one transaction.
 
-    This is intentionally connection-oriented so both Alembic and the startup
-    compatibility guard execute the exact same data repair. Existing rule
+    This is an explicit historical migration, never an automatic startup
+    action. It may rewrite externally referenced codes and merge aliases. Existing rule
     content is preserved; missing active-port rows are created empty so an
     operator can edit them without fabricating policy or contact information.
     """

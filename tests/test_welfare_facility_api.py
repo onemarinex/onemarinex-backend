@@ -154,3 +154,98 @@ def test_facility_aliases_are_retained_and_duplicates_rejected(api):
     assert client.get(f"/facilities/{result.json()['id']}").json()['aliases'] == body['aliases']
     assert client.post('/facilities', json={**body, 'aliases': ['harbour centre']}).status_code == 422
     assert client.post('/facilities', json={**body, 'aliases': ['Name', 'name']}).status_code == 422
+
+
+def test_public_image_gallery_is_distinct_from_evidence_and_preserved_on_legacy_edit(api):
+    client, _, _ = api
+    image = "https://supplies.example/welfare.svg"
+    second = "https://supplies.example/second.jpg"
+    body = {"canonical_name": "Seafarers centre", "facility_type": "CENTRE"}
+    created = client.post("/facilities", json={**body, "public_image_urls": [image, second, image]})
+    assert created.status_code == 201
+    assert created.json()["public_image_urls"] == [image, second]
+    path = "/facilities/" + str(created.json()["id"])
+    assert client.get(path + "/evidence").json() == []
+    evidence = {"kind": "MEDIA", "storage_reference": image, "source_reference": "https://example.org/record"}
+    assert client.post(path + "/evidence", json=evidence).status_code == 422
+    private = "https://example.org/internal.jpg"
+    assert client.post(path + "/evidence", json={**evidence, "storage_reference": private}).status_code == 201
+    assert client.put(path, json={**body, "public_image_urls": [private]}).status_code == 422
+    assert client.put(path, json=body).json()["public_image_urls"] == [image, second]
+    result = client.put(path, json={**body, "public_image_urls": []})
+    assert result.json()["public_image_urls"] == []
+    assert client.get(path).json()["public_image_urls"] == []
+
+
+@pytest.mark.parametrize("url", ["http://example.com/image.jpg", "https://127.0.0.1/a",
+                                 "https://user:pass@example.com/a", "https://localhost/a",
+                                 "data:image/png;base64,abc", "https://example.org/" + "a" * 2048])
+def test_registry_rejects_non_public_image_urls(api, url):
+    client, _, _ = api
+    body = {"canonical_name": "Centre", "facility_type": "CENTRE", "public_image_urls": [url]}
+    assert client.post("/facilities", json=body).status_code == 422
+
+
+def test_crew_directory_only_projects_public_fields_at_its_assigned_port(api, monkeypatch):
+    from app.api.v1 import routes_crew_welfare as directory
+    from app.services import historical_context
+    from app.api.v1 import routes_supplies
+    from datetime import datetime, timezone
+
+    client, app, db = api
+    app.include_router(directory.router, prefix="/supplies")
+    user = SimpleNamespace(id=1, role="crew", crew_profile=SimpleNamespace(id=1))
+    app.dependency_overrides[get_current_user] = lambda: user
+    port = db.get(Port, 1)
+    assignment = SimpleNamespace(id=5, vessel_call=SimpleNamespace(port_id=port.id))
+    monkeypatch.setattr(historical_context, "eligible_assignments_for_profile", lambda *_: [assignment])
+    monkeypatch.setattr(routes_supplies, "require_crew_port", lambda db, port_id: port)
+    monkeypatch.setattr(directory, "welfare_enabled", lambda db, pid: False)
+    assert client.get("/supplies/welfare").status_code == 403
+    monkeypatch.setattr(directory, "welfare_enabled", lambda db, pid: pid == 1)
+    assert client.get("/supplies/welfare?crew_assignment_id=6").status_code == 409
+    user.role = "superadmin"
+    assert client.get("/supplies/welfare").status_code == 403
+    user.role = "crew"
+    now = datetime.now(timezone.utc)
+    db.add(Port(id=2, name="Other", is_active=True))
+    db.add(WelfareFacilityOperator(id=10, name="Internal operator", contact_details={"phone": "secret"}))
+    db.flush()
+    for idx, name in enumerate(["Published", "Other port", "Draft", "Suspended",
+                                "Unverified", "Archived", "Partner verified"], start=1):
+        db.add(WelfareFacility(
+            id=idx, canonical_name=name, facility_type="CENTRE", created_by_user_id=1,
+            updated_by_user_id=1, operator_id=10,
+            publication_state={"Draft": "DRAFT", "Suspended": "SUSPENDED"}.get(name, "PUBLISHED"),
+            verification_state={"Unverified": "UNVERIFIED", "Partner verified": "SWFS_VERIFIED"}.get(
+                name, "HEYPORTS_VERIFIED"),
+            archived_at=now if name == "Archived" else None, verified_at=now, verified_by_user_id=1,
+            source_reference="https://example.org/secret", public_image_urls=[
+                "https://example.org/public.jpg", "http://example.org/legacy", {"secret": "private"}],
+        ))
+        db.flush()
+        db.add(WelfareFacilityPortLink(facility_id=idx, port_id=2 if idx == 2 else 1, terminal="Gate A"))
+    db.add_all([
+        WelfareFacilityPortLink(facility_id=1, port_id=2, terminal="secret terminal"),
+        WelfareFacilityEvidence(facility_id=1, kind="MEDIA", storage_reference="https://example.org/secret",
+                                uploaded_by_user_id=1),
+        WelfareFacilityService(facility_id=1, service_type="WIFI", display_name="Wi-Fi", tariff="secret",
+                               pricing_model="FREE", hours={"timezone": "Asia/Kolkata", "weekly": {}}),
+        WelfareFacilityService(facility_id=1, service_type="LOUNGE", display_name="Lounge",
+                               hours={"internal_notes": "secret"}),
+        WelfareFacilityService(facility_id=2, service_type="WIFI", display_name="secret"),
+    ])
+    db.commit()
+    response = client.get("/supplies/welfare?port_id=2&crew_assignment_id=5")
+    assert response.status_code == 200
+    assert "no-store" in response.headers["cache-control"]
+    assert response.json()["portId"] == 1
+    assert "secret" not in response.text and "operator" not in response.text
+    assert "tariff" not in response.text and "source_reference" not in response.text
+    facilities = response.json()["facilities"]
+    assert {f["name"] for f in facilities} == {"Published", "Partner verified"}
+    published = next(f for f in facilities if f["name"] == "Published")
+    assert published["public_image_urls"] == ["https://example.org/public.jpg"]
+    assert [l["terminal"] for l in published["port_links"]] == ["Gate A"]
+    assert published["services"][0]["hours"]["timezone"] == "Asia/Kolkata"
+    assert published["services"][1]["hours"] is None

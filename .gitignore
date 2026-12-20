@@ -20,6 +20,9 @@ env/
 scripts/
 !scripts/
 scripts/*
+!scripts/predeploy.sh
+!scripts/import_supplies.py
+!scripts/run_supplies_local.py
 !scripts/audit_hpid_consistency.py
 !scripts/audit_operational_data.py
 !scripts/repair_hpid_links.py

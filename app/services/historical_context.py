@@ -67,7 +67,11 @@ def active_vessel_call(
     create: bool = True,
     allow_new_call: bool = False,
     scheduled: bool = False,
+    vessel_classification: Optional[str] = None,
+    operational_port_id: Optional[int] = None,
 ) -> Optional[VesselCall]:
+    if (scheduled or allow_new_call) and vessel_classification not in ("COASTAL", "FOREIGN_GOING"):
+        raise HTTPException(422, "Choose a vessel classification for this call.")
     if vessel is None:
         return None
     from app.services.vessel_lifecycle import call_is_current, effective_vessel_status
@@ -90,9 +94,11 @@ def active_vessel_call(
     if scheduled:
         vessel.status = "Scheduled"
     agent = agent_profile_for_vessel(db, vessel)
-    port = port_for_reference(db, agent.assigned_port if agent else None)
+    port = (db.get(Port, operational_port_id) if operational_port_id is not None and not agent
+            else port_for_reference(db, agent.assigned_port if agent else None))
     from app.services.port_time import strict_port_timezone
     call = VesselCall(
+        vessel_classification=vessel_classification,
         vessel_id=vessel.id,
         agency_id=agent.id if agent else None,
         port_id=port.id if port else None,
@@ -334,6 +340,15 @@ def assignment_for_manifest(
     if assignment is not None or not create:
         return assignment
 
+    # Profile linking can revisit the original manifest after a confirmed
+    # departure. Only an explicit rejoin may start another membership.
+    if db.query(CrewAssignment.id).filter(
+        CrewAssignment.vessel_call_id == call.id,
+        CrewAssignment.vessel_crew_id == manifest.id,
+        CrewAssignment.signed_off_at.is_not(None),
+    ).first():
+        return None
+
     # H20: the same person may already be on this call from a sign-on that
     # preceded the manifest. That row has no vessel_crew_id, so the query
     # above cannot see it, and creating a second would give one person two
@@ -347,6 +362,8 @@ def assignment_for_manifest(
         # passport) index then refuses a second row and the caller reviews it.
         adopted = None
     if adopted is not None:
+        if adopted.pending_join:
+            adopted.chat_binding_at = _utcnow()
         adopted.vessel_crew_id = manifest.id
         if adopted.crew_profile_id is None:
             resolved = profile or crew_profile_for_manifest(db, manifest)
@@ -491,6 +508,8 @@ def active_assignment_for_profile(
         return None
     query = db.query(CrewAssignment).filter(
         CrewAssignment.crew_profile_id == profile.id,
+        ~CrewAssignment.pending_join,
+        CrewAssignment.signed_off_at.is_(None),
         CrewAssignment.ended_at.is_(None),
     )
     if vessel_call_id is not None:
@@ -516,6 +535,7 @@ def eligible_assignments_for_profile(
             CrewAssignment.crew_profile_id == profile.id,
             CrewAssignment.ended_at.is_(None),
             CrewAssignment.signed_off_at.is_(None),
+            ~CrewAssignment.pending_join,
             current_call_predicate(),
             Vessel.agent_id.isnot(None),
         )

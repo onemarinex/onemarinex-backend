@@ -4,6 +4,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.openapi.models import OAuthFlows as OAuthFlowsModel
 from fastapi.openapi.utils import get_openapi
 from app.db.handoff_schema import ensure_handoff_schema
+from app.db.planned_return_schema import ensure_planned_return
 from app.db.fleet_schema import ensure_fleet_schema, fleet_guards_ready
 import logging
 import logging.handlers
@@ -64,6 +65,9 @@ from app.core.config import settings
 from app.db.schema_verification import verify_critical_schema
 from app.db.report_artifact_schema import ensure_report_artifact_schema
 from app.db.session import ddl_transaction, engine
+from app.db.supplies_schema import ensure_supplies_schema
+from app.db.vessel_tariff_schema import ensure_vessel_tariffs
+from app.services.supplies_audit import ensure_supplies_audit
 from app.db.base import Base
 from app.services.shore_pass_reminders import run_shore_pass_reminders
 
@@ -203,6 +207,10 @@ def on_startup():
     Base.metadata.create_all(bind=engine)
     with ddl_transaction() as connection:
         ensure_handoff_schema(connection)
+        ensure_planned_return(connection)
+        ensure_supplies_schema(connection)
+        ensure_vessel_tariffs(connection)
+        ensure_supplies_audit(connection)
     ensure_legacy_schema_columns()
     ensure_expense_bill_columns()
     ensure_chat_message_columns()
@@ -969,7 +977,7 @@ def ensure_port_identity_schema():
     ``scripts/consolidate_ports.py``. The startup guard adds/backfills the
     column, but deliberately does not guess which duplicate should survive.
     """
-    from app.services.port_identity import canonical_port_key, reconcile_port_identities
+    from app.services.port_identity import canonical_port_key
 
     log = logging.getLogger("app.startup")
     try:
@@ -980,27 +988,31 @@ def ensure_port_identity_schema():
         with ddl_transaction() as connection:
             if "canonical_key" not in columns:
                 connection.execute(
-                    text("ALTER TABLE ports ADD COLUMN canonical_key VARCHAR(255)")
+                    text("ALTER TABLE ports ADD COLUMN IF NOT EXISTS canonical_key VARCHAR(255)"
+                         if engine.dialect.name == "postgresql" else
+                         "ALTER TABLE ports ADD COLUMN canonical_key VARCHAR(255)")
                 )
-            repair = reconcile_port_identities(connection)
-            rows = connection.execute(text("SELECT id, name, code FROM ports")).mappings()
+            # A persisted code can be an external identifier. Automatic
+            # startup may fill a missing lookup key, never rename ports or
+            # rewrite their dependent records. Alias merges need review.
+            rows = connection.execute(text("SELECT id, name, code, canonical_key FROM ports")).mappings()
             grouped = {}
+            missing = []
             for row in rows:
-                key = canonical_port_key(row["code"] or row["name"])
-                grouped.setdefault(key, []).append(int(row["id"]))
-                connection.execute(
-                    text("UPDATE ports SET canonical_key=:key WHERE id=:id"),
-                    {"key": key, "id": row["id"]},
-                )
-
+                key = row["canonical_key"] or canonical_port_key(row["code"] or row["name"])
+                if not key:
+                    raise RuntimeError(f"Port {row['id']} has no usable identity")
+                grouped.setdefault(key, []).append(row["id"])
+                if not row["canonical_key"]:
+                    missing.append({"key": key, "id": row["id"]})
             duplicates = {key: ids for key, ids in grouped.items() if len(ids) > 1}
             if duplicates:
-                log.error(
-                    "canonical port identity not enforced; review and merge duplicate "
-                    "port ids with scripts/consolidate_ports.py: %s",
-                    duplicates,
+                raise RuntimeError(f"Duplicate port identities require reviewed consolidation: {duplicates}")
+            if missing:
+                connection.execute(
+                    text("UPDATE ports SET canonical_key=:key WHERE id=:id AND "
+                         "(canonical_key IS NULL OR canonical_key='')"), missing
                 )
-                return
 
             connection.execute(
                 text(
@@ -1012,11 +1024,13 @@ def ensure_port_identity_schema():
                 connection.execute(
                     text("ALTER TABLE ports ALTER COLUMN canonical_key SET NOT NULL")
                 )
-        log.info("canonical port identity verified: %s", repair)
+        log.info("canonical port identity verified: %s keys filled", len(missing))
     except Exception:
         log.exception(
             "ensure_port_identity_schema failed — duplicate port identities may remain"
         )
+        # Column verification cannot detect ambiguous mappings or a missing unique index.
+        raise
 
 def ensure_auth_attempt_columns():
     """Add the password-attempt counters to `users` and `drivers`.
@@ -1841,3 +1855,15 @@ app.include_router(routes_welfare_profile.router, prefix="/api/v1/welfare/organi
 
 from app.api.v1 import routes_welfare_survey_analytics
 app.include_router(routes_welfare_survey_analytics.router, prefix="/api/v1/welfare/organizations/{organization_id}/survey", tags=["welfare-survey-analytics"])
+
+# Installing the schema does not expose the feature or enable any port.
+_supplies_admin_only = os.getenv("HEYPORTS_SUPPLIES_ADMIN_ONLY") == "1"
+if _supplies_admin_only or os.getenv("HEYPORTS_LOCAL_SUPPLIES") == "1" or os.getenv("HEYPORTS_SUPPLIES_ENABLED") == "1":
+    from app.api.v1 import routes_supplies
+    if not _supplies_admin_only:
+        from app.api.v1 import routes_crew_welfare
+        app.include_router(routes_crew_welfare.router, prefix="/api/v1/supplies", tags=["crew-welfare"])
+    app.include_router(
+        routes_supplies.router, prefix="/api/v1/supplies", tags=["supplies"],
+        dependencies=[Depends(routes_supplies.require_admin)] if _supplies_admin_only else [],
+    )

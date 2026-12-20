@@ -118,6 +118,7 @@ class CabBooking(Base):
     crew_member_ids = Column(JSON, nullable=True)
 
     scheduled_time = Column(UTCDateTime, nullable=True)
+    planned_return_time = Column(String(5), nullable=True)  # HH:MM on the port clock
 
     provider_id = Column(Integer, ForeignKey("aggregator_profiles.id"), nullable=True)
     provider_response_status = Column(String(32), nullable=True)

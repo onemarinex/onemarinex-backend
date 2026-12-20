@@ -23,6 +23,7 @@ from app.db.models.vendors import Vendors
 from app.db.models.pricing_controls import PricingDuration, PricingRideType, PricingRule
 from app.db.models.vendor_tag import VendorTag
 from app.db.session import get_db
+from app.api.v1.routes_auth import get_current_user
 from app.api.v1.routes_ports import require_crew_port
 from app.services.port_time import port_clock_snapshot, strict_port_timezone
 from app.services.vendor_ranking import apply_vendor_commission_ranking
@@ -121,6 +122,7 @@ def vendor_open_during(
     return False
 
 
+from app.services.cab_tariff import tariff_class
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
@@ -335,7 +337,7 @@ def vendor_to_stop(vendor: Vendors) -> ItineraryStop:
     )
 
 
-def get_distance_speed(db: Session, port_id: Optional[int], hours: float) -> Tuple[Optional[float], float]:
+def get_distance_speed(db: Session, port_id: Optional[int], hours: float, classification: Optional[str] = None) -> Tuple[Optional[float], float]:
     """Get distance cap and speed from pricing rules."""
     if not port_id:
         return None, DEFAULT_TRAVEL_SPEED_KMPH
@@ -363,6 +365,7 @@ def get_distance_speed(db: Session, port_id: Optional[int], hours: float) -> Tup
         db.query(PricingRule)
         .filter(
             PricingRule.port_id == port_id,
+            PricingRule.vessel_classification == tariff_class(db, port_id, classification),
             PricingRule.ride_type_id == ride_type.id,
             PricingRule.duration_id == selected.id,
             PricingRule.is_active.is_(True),
@@ -906,7 +909,17 @@ def itinerary_catalog(
 
 
 @router.post("/suggest", response_model=ItinerarySuggestOut)
-def suggest_itinerary(body: ItinerarySuggestIn, db: Session = Depends(get_db)):
+def crew_itinerary(body: ItinerarySuggestIn, crew_assignment_id: Optional[int] = None,
+                   db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    from app.api.v1.routes_crew import cab_context
+    call, port = cab_context(db, current_user, crew_assignment_id, body.port)
+    if body.port_id is not None and body.port_id != port.id:
+        raise HTTPException(409, "Select the port for your current vessel.")
+    return suggest_itinerary(body.model_copy(update={"port_id": port.id, "port": None}),
+                             db, call.vessel_classification)
+
+
+def suggest_itinerary(body: ItinerarySuggestIn, db: Session, classification: Optional[str] = None):
     """Suggest itineraries based on user's tags and time."""
     
     # ── 1. Normalize requested tags ──
@@ -920,7 +933,7 @@ def suggest_itinerary(body: ItinerarySuggestIn, db: Session = Depends(get_db)):
     port = require_crew_port(db, port_id=body.port_id, port_value=body.port)
     
     # ── 3. Get distance cap and speed ──
-    km_cap, speed_kmph = get_distance_speed(db, port.id, body.hours)
+    km_cap, speed_kmph = get_distance_speed(db, port.id, body.hours, classification)
     
     # ── 4. Get all vendors for this port ──
     vendors = apply_vendor_commission_ranking(

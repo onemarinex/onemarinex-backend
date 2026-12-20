@@ -59,6 +59,7 @@ def shore_leave_decision(db, assignment, *, call=None, now=None, lock_pass=False
         return ShoreLeaveDecision(False, "NO_ACTIVE_CALL", "No active port call is available. Select your current vessel or contact your agent.")
     if assignment is not None and (
         assignment.ended_at is not None or assignment.signed_off_at is not None
+        or assignment.pending_join
         or (_aware_utc(assignment.started_at) and _aware_utc(assignment.started_at) > current)
     ):
         return ShoreLeaveDecision(False, "NOT_ELIGIBLE", "This vessel assignment is no longer active.")
