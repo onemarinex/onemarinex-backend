@@ -13,7 +13,7 @@ This is the backend API for the HeyPorts platform, built using **FastAPI**, **SQ
 
 ## 🛠️ Prerequisites
 
-- **Python**: 3.9+
+- **Python**: 3.11+ (see `runtime.txt` for the deployment version)
 - **Database**: PostgreSQL (recommended) or SQLite (for dev).
 - **Virtual Environment**: Recommended to avoid dependency conflicts.
 
@@ -34,6 +34,10 @@ This is the backend API for the HeyPorts platform, built using **FastAPI**, **SQ
     ```bash
     pip install -r requirements.txt
     ```
+
+    For a local test environment, use `python -m pip install -e '.[test]'`.
+    It reads the same runtime pins and adds pytest and the PDF test reader.
+    Use isolated test databases for the PostgreSQL suites.
 
 ## ⚙️ Configuration
 

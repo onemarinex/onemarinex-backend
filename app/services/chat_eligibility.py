@@ -91,12 +91,13 @@ def chat_access(db, user, port_id, *, now=None) -> ChatAccess:
             VesselCall.port_id == port_id,
             Port.is_active.is_(True),
             CrewAssignment.source.in_(AGENT_ATTESTED),
+            ~CrewAssignment.pending_join,
         )
         .all()
     )
     intervals, active = [], False
     for assignment, call, profile in rows:
-        starts = _present(assignment.chat_binding_at, assignment.started_at, assignment.created_at, call.started_at, profile.created_at)
+        starts = _present(assignment.signed_on_at, assignment.chat_binding_at, assignment.started_at, assignment.created_at, call.started_at, profile.created_at)
         if not starts:
             continue
         start = max(starts)

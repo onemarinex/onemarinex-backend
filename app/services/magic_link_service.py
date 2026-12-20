@@ -393,6 +393,7 @@ def serialize_magic_link_public_payload(magic_link: DriverMagicLink) -> Dict[str
         "otp_verified": magic_link.otp_verified_at is not None,
         # TZ-01: the booking port's own zone (additive; withheld before OTP with the rest).
         "port_timezone": _booking_port_timezone(booking),
+        "planned_return_time": getattr(booking, "planned_return_time", None),
         "fare": {
             "estimated_price": float(booking.estimated_price) if booking.estimated_price else None,
             # PD-05 Final Fare to Collect, set once at the first port return.

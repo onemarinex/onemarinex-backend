@@ -26,6 +26,7 @@ def test_transfer_to_other_port_and_back_keeps_previously_authorized_history(wor
         db.flush()
         db.add(CrewAssignment(id=7, vessel_call_id=4, crew_profile_id=1, crew_name="Crew 1",
                               source="SIGN_ON", created_at=NOW - timedelta(hours=3),
+                              signed_on_at=NOW - timedelta(hours=3),
                               started_at=NOW - timedelta(hours=3), chat_binding_at=NOW - timedelta(hours=3)))
         db.add(ChatMessage(port_id=301, user_id=2, message="while_away", created_at=NOW - timedelta(hours=2)))
         db.commit()
@@ -37,6 +38,7 @@ def test_transfer_to_other_port_and_back_keeps_previously_authorized_history(wor
         db.get(CrewAssignment, 7).ended_at = NOW - timedelta(hours=1)
         db.add(CrewAssignment(id=8, vessel_call_id=3, crew_profile_id=1, crew_name="Crew 1",
                               source="SIGN_ON", created_at=NOW - timedelta(hours=1),
+                              signed_on_at=NOW - timedelta(hours=1),
                               started_at=NOW - timedelta(hours=1), chat_binding_at=NOW - timedelta(hours=1)))
         db.commit()
     rows = [row["message"] for row in _history(client, tokens[1], 301).json()]

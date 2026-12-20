@@ -149,6 +149,7 @@ def test_assignment_queues_one_durable_crew_notice(db, world, monkeypatch):
 # --- F09-10 ---------------------------------------------------------------
 
 def _payload_link(db, world, otp_verified):
+    world.booking.planned_return_time = "18:20"
     _assign(db, world, world.drivers[0])
     link = _link(db, world)
     if otp_verified:
@@ -168,6 +169,7 @@ def test_post_otp_payload_is_full_and_never_echoes_the_token(db, world):
     link = _payload_link(db, world, True)
     payload = mls.serialize_magic_link_bearer_payload(link)
     assert {"crew", "driver", "drop", "fare"} <= set(payload)
+    assert payload["planned_return_time"] == "18:20"
     assert payload["driver"]["phone"] == world.drivers[0].phone
     assert link.token not in repr(payload)
 

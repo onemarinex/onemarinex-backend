@@ -35,7 +35,8 @@ def create_intents(db, sos, booking, user, profile):
     if sos.vessel_call_id:
         fellow_ids = [row[0] for row in db.query(CrewAssignment.crew_profile_id).filter(
             CrewAssignment.vessel_call_id == sos.vessel_call_id,
-            CrewAssignment.ended_at.is_(None), CrewAssignment.crew_profile_id.isnot(None),
+            CrewAssignment.ended_at.is_(None), CrewAssignment.signed_off_at.is_(None),
+            ~CrewAssignment.pending_join, CrewAssignment.crew_profile_id.isnot(None),
             CrewAssignment.crew_profile_id != profile.id,
         ).all()]
         fellows = db.query(CrewProfile).join(User, User.id == CrewProfile.user_id).filter(CrewProfile.id.in_(fellow_ids)).all() if fellow_ids else []

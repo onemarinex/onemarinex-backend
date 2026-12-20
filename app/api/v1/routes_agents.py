@@ -125,53 +125,21 @@ LIVE_TRIP_STATUSES = [
 ]
 
 
-def _manifest_profile_ids(db: Session, vessel_ids: list[int], hp_ids: list[str]) -> list[int]:
-    """Profiles on these vessels' manifests: by legacy alias, or by exact assignment link.
-
-    F05-07: new accounts carry no legacy alias, so the assignment link (made
-    only on an exact passport+nationality match) is the other way in.
-    """
-    ids = set()
-    if hp_ids:
-        ids.update(cp.id for cp in db.query(CrewProfile.id).filter(CrewProfile.hpid.in_(hp_ids)).all())
-    if vessel_ids:
-        ids.update(
-            row.crew_profile_id
-            for row in db.query(CrewAssignment.crew_profile_id)
-            .join(VesselCrew, VesselCrew.id == CrewAssignment.vessel_crew_id)
-            .filter(VesselCrew.vessel_id.in_(vessel_ids), CrewAssignment.crew_profile_id.isnot(None))
-            .all()
-        )
-    return sorted(ids)
-
-
 def _agent_scope(db: Session, agent_user_id: int) -> tuple[list[int], list[int]]:
-    """Vessels this agent owns, and the crew profiles sailing on them.
-
-    Everything on the agent dashboard must be limited to the agent's own ships.
-    Crew are matched by HPID, which is the only link between a vessel's manifest
-    (``vessel_crew``) and a registered crew account (``crew_profiles``).
-    """
+    """Restrict current dashboard membership to the agent's operational roster."""
+    from app.services.crew_roster import roster_profile_ids
     user = db.get(User, agent_user_id)
-    vessel_ids = []
+    vessels = []
     if user is None:
         return [], []
     for vessel in db.query(Vessel).filter(Vessel.agent_id == agent_user_id):
         try:
             require_agent_vessel_port(db, user, vessel)
-            vessel_ids.append(vessel.id)
+            vessels.append(vessel)
         except HTTPException as exc:
             if exc.status_code != 403:
                 raise
-    if not vessel_ids:
-        return [], []
-
-    hp_ids = [
-        c.hp_id
-        for c in db.query(VesselCrew.hp_id).filter(VesselCrew.vessel_id.in_(vessel_ids)).all()
-        if c.hp_id
-    ]
-    return vessel_ids, _manifest_profile_ids(db, vessel_ids, hp_ids)
+    return [v.id for v in vessels], roster_profile_ids(db, vessels)
 
 
 # --- Routes ---
@@ -444,10 +412,8 @@ def get_dashboard_data(
             VesselCall.vessel_id == v.id,
             VesselCall.ended_at.is_(None),
         ).scalar()
-        # Get crew HPIDs for this vessel
-        crew_hpids = [c.hp_id for c in db.query(VesselCrew).filter(VesselCrew.vessel_id == v.id).all() if c.hp_id]
-
-        vessel_crew_ids = _manifest_profile_ids(db, [v.id], crew_hpids)
+        from app.services.crew_roster import roster_profile_ids
+        vessel_crew_ids = roster_profile_ids(db, [v])
 
         # 1. Ongoing Trips
         ongoing_trips = 0
@@ -720,17 +686,7 @@ def reject_shore_pass(request_id: int, body: ShorePassActionIn, db: Session = De
 
 def _get_agent_crew_profile_ids(db: Session, agent_user_id: int) -> list[int]:
     """Return crew_profile IDs for all crew mapped to the agent's vessels."""
-    vessel_ids = [v.id for v in db.query(Vessel).filter(Vessel.agent_id == agent_user_id).all()]
-    if not vessel_ids:
-        return []
-    crew_hpids = [
-        c.hp_id for c in db.query(VesselCrew).filter(
-            VesselCrew.vessel_id.in_(vessel_ids),
-            VesselCrew.hp_id.isnot(None),
-        ).all()
-        if c.hp_id
-    ]
-    return _manifest_profile_ids(db, vessel_ids, crew_hpids)
+    return _agent_scope(db, agent_user_id)[1]
 
 
 def _get_agent_crew_hpids(db: Session, agent_user_id: int) -> list[str]:
@@ -1681,6 +1637,9 @@ class MovementOut(BaseModel):
     reference: Optional[str] = None
     crew_name: str
     source: str
+    rank: Optional[str] = None
+    movement_status: str
+    onward_eligible: bool = False
     signed_on_at: Optional[datetime] = None
     signed_off_at: Optional[datetime] = None
     ended_at: Optional[datetime] = None
@@ -1716,6 +1675,8 @@ def _movement_out(assignment, *, reused: bool) -> "MovementOut":
         reference=assignment.public_ref,
         crew_name=assignment.crew_name,
         source=assignment.source,
+        rank=assignment.rank,
+        movement_status=assignment.movement_status,
         signed_on_at=assignment.signed_on_at,
         signed_off_at=assignment.signed_off_at,
         ended_at=assignment.ended_at,
@@ -1736,6 +1697,7 @@ def sign_crew_on(
 
     vessel = _agent_vessel(db, current_user, body.vessel_id)
     try:
+        db.query(Vessel.id).filter_by(id=vessel.id).with_for_update().one()
         call = active_vessel_call(db, vessel, create=False)
         if call is not None:
             db.query(VesselCall).filter_by(id=call.id).with_for_update().populate_existing().one()

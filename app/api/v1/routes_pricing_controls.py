@@ -1,6 +1,8 @@
 from app.services.collection_pages import page_all
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
+
+from app.services.cab_tariff import quote_components
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
@@ -9,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.api.v1.routes_auth import get_current_user
 from app.db.models.port import Port
 from app.db.models.pricing_controls import (
+    PortClassPricing,
     PricingAdjustmentType,
     PricingAuditLog,
     PricingDuration,
@@ -122,7 +125,12 @@ class AdjustmentValueIn(BaseModel):
     is_active: bool = True
 
 
+VesselClass = Literal["COASTAL", "FOREIGN_GOING"]
+
+
 class PricingRuleIn(BaseModel):
+    vessel_classification: Optional[VesselClass]
+    expected_version: Optional[int] = None
     port_id: int
     ride_type_code: str
     provider_type: str
@@ -172,6 +180,7 @@ class VehicleVisibilityBulkIn(BaseModel):
 
 
 class PricingPreviewIn(BaseModel):
+    vessel_classification: Optional[VesselClass]
     port_id: int
     ride_type_code: str
     provider_type: str
@@ -372,7 +381,7 @@ def ensure_default_catalog(db: Session, port_id: int) -> None:
 
 
 def get_rule_or_404(db: Session, rule_id: int) -> PricingRule:
-    rule = db.get(PricingRule, rule_id)
+    rule = db.get(PricingRule, rule_id, with_for_update=True)
     if not rule:
         raise HTTPException(status_code=404, detail="Pricing rule not found")
     return rule
@@ -392,55 +401,28 @@ def build_rule_snapshot(db: Session, rule: PricingRule) -> Dict[str, Any]:
     }
 
 
-def compute_preview(rule: PricingRule, ride_type: PricingRideType, payload: PricingPreviewIn) -> Dict[str, Any]:
-    adjustment_multiplier = 1.0
-    applied_adjustments: List[Dict[str, Any]] = []
-    for adjustment in rule.adjustments or []:
-        code = adjustment.get("code")
-        if not adjustment.get("is_active", True):
-            continue
-        value = payload.adjustment_values.get(code, adjustment.get("value", 1.0))
-        applied_adjustments.append({"code": code, "value": value})
-        if code and "multiplier" in code:
-            adjustment_multiplier *= value
+def validate_dimensions(db, payload, ride):
+    vehicle = db.get(PricingVehicleCategory, payload.vehicle_category_id)
+    if not vehicle or vehicle.port_id != payload.port_id:
+        raise HTTPException(422, "Select a vehicle at this port.")
+    if payload.duration_id is not None:
+        duration = db.get(PricingDuration, payload.duration_id)
+        if not duration or (duration.port_id, duration.ride_type_id) != (payload.port_id, ride.id):
+            raise HTTPException(422, "Select a duration for this port and ride.")
+        return duration.duration_minutes
+    return None
 
-    if ride_type.pricing_mode == "package":
-        included_km = rule.included_km or 0
-        extra_km = max(payload.distance_km - included_km, 0)
-        extra_km_charge = extra_km * (rule.price_per_extra_km or 0)
-        extra_minute_charge = payload.extra_minutes * (rule.price_per_extra_minute or 0)
-        extra_stop_charge = payload.extra_stop_count * (rule.price_per_extra_stop or 0)
-        subtotal = rule.base_fare + extra_km_charge + extra_minute_charge + extra_stop_charge
-        subtotal *= adjustment_multiplier
-        commission_amount = subtotal * ((rule.platform_commission_pct or 0) / 100)
-        return {
-            "base_fare": round(rule.base_fare, 2),
-            "included_km": included_km,
-            "extra_km_charge": round(extra_km_charge, 2),
-            "extra_minute_charge": round(extra_minute_charge, 2),
-            "extra_stop_charge": round(extra_stop_charge, 2),
-            "commission_amount": round(commission_amount, 2),
-            "final_customer_price": round(subtotal + commission_amount, 2),
-            "adjustment_multiplier": round(adjustment_multiplier, 4),
-            "applied_adjustments": applied_adjustments,
-        }
 
-    waiting_charge = max(payload.waiting_minutes - (rule.free_waiting_minutes or 0), 0) * (rule.extra_waiting_charge or 0)
-    subtotal = rule.base_fare + (payload.distance_km * (rule.price_per_km or 0)) + (payload.trip_minutes * (rule.price_per_minute or 0)) + waiting_charge
-    subtotal = max(subtotal, rule.minimum_fare or 0)
-    subtotal *= adjustment_multiplier
-    commission_amount = subtotal * ((rule.platform_commission_pct or 0) / 100)
-    return {
-        "base_fare": round(rule.base_fare, 2),
-        "minimum_fare": round(rule.minimum_fare or 0, 2),
-        "distance_charge": round(payload.distance_km * (rule.price_per_km or 0), 2),
-        "time_charge": round(payload.trip_minutes * (rule.price_per_minute or 0), 2),
-        "waiting_charge": round(waiting_charge, 2),
-        "commission_amount": round(commission_amount, 2),
-        "final_customer_price": round(subtotal + commission_amount, 2),
-        "adjustment_multiplier": round(adjustment_multiplier, 4),
-        "applied_adjustments": applied_adjustments,
-    }
+def compute_preview(rule, ride_type, payload, duration_minutes=None):
+    # Preserve the live booking calculation. Waiting and stop charges are
+    # configured terms, not new billable events in the initial crew quote.
+    minutes = payload.trip_minutes or duration_minutes or 0
+    if duration_minutes and payload.extra_minutes:
+        minutes = duration_minutes + payload.extra_minutes
+    result = quote_components(rule, ride_type.pricing_mode, payload.distance_km, minutes, duration_minutes)
+    result["waiting_charge"] = 0
+    result["extra_stop_charge"] = 0
+    return result
 
 
 def upsert_duration_visibility(db: Session, port_id: int, ride_type_id: int, items: List[DurationVisibilityItem]) -> None:
@@ -991,6 +973,7 @@ def delete_adjustment_type(
 @router.get("/pricing-controls/rules")
 def list_pricing_rules(
     port_id: int,
+    vessel_classification: Optional[Literal["COASTAL", "FOREIGN_GOING", "LEGACY"]] = None,
     ride_type_code: Optional[str] = None,
     provider_type: Optional[str] = None,
     db: Session = Depends(get_db),
@@ -998,6 +981,9 @@ def list_pricing_rules(
 ):
     verify_superadmin(current_user)
     query = db.query(PricingRule).filter(PricingRule.port_id == port_id)
+    if vessel_classification:
+        key = None if vessel_classification == "LEGACY" else vessel_classification
+        query = query.filter(PricingRule.vessel_classification == key)
     if ride_type_code:
         ride_type = get_ride_type_or_404(db, ride_type_code)
         query = query.filter(PricingRule.ride_type_id == ride_type.id)
@@ -1021,7 +1007,11 @@ def create_pricing_rule(
 ):
     verify_superadmin(current_user)
     ride_type = get_ride_type_or_404(db, payload.ride_type_code)
+    validate_dimensions(db, payload, ride_type)
+    if not payload.vessel_classification:
+        raise HTTPException(422, "New tariffs require a vessel classification.")
     rule = PricingRule(
+        vessel_classification=payload.vessel_classification,
         port_id=payload.port_id,
         ride_type_id=ride_type.id,
         provider_type=payload.provider_type,
@@ -1074,6 +1064,11 @@ def update_pricing_rule(
     verify_superadmin(current_user)
     ride_type = get_ride_type_or_404(db, payload.ride_type_code)
     rule = get_rule_or_404(db, rule_id)
+    if rule.vessel_classification != payload.vessel_classification or rule.port_id != payload.port_id:
+        raise HTTPException(409, "The tariff class and port cannot be changed.")
+    if payload.expected_version is not None and payload.expected_version != rule.version:
+        raise HTTPException(409, "Rule changed. Refresh before editing.")
+    validate_dimensions(db, payload, ride_type)
     previous = serialize_model(rule)
     rule.port_id = payload.port_id
     rule.ride_type_id = ride_type.id
@@ -1108,6 +1103,7 @@ def update_pricing_rule(
         current_values=serialize_model(rule),
         port_id=payload.port_id,
     )
+    keep_class_coverage(db, rule.port_id)
     db.commit()
     db.refresh(rule)
     return build_rule_snapshot(db, rule)
@@ -1122,6 +1118,7 @@ def duplicate_pricing_rule(
     verify_superadmin(current_user)
     rule = get_rule_or_404(db, rule_id)
     duplicate = PricingRule(
+        vessel_classification=rule.vessel_classification,
         port_id=rule.port_id,
         ride_type_id=rule.ride_type_id,
         provider_type=rule.provider_type,
@@ -1189,6 +1186,7 @@ def archive_pricing_rule(
         current_values=serialize_model(rule),
         port_id=rule.port_id,
     )
+    keep_class_coverage(db, rule.port_id)
     db.commit()
     return {"ok": True}
 
@@ -1261,23 +1259,25 @@ def preview_pricing(
 ):
     verify_superadmin(current_user)
     ride_type = get_ride_type_or_404(db, payload.ride_type_code)
-    rule = (
-        db.query(PricingRule)
-        .filter(
-            PricingRule.port_id == payload.port_id,
-            PricingRule.ride_type_id == ride_type.id,
-            PricingRule.provider_type == payload.provider_type,
-            PricingRule.vehicle_category_id == payload.vehicle_category_id,
-            PricingRule.duration_id == payload.duration_id,
-            PricingRule.is_active.is_(True),
-            PricingRule.is_archived.is_(False),
-        )
-        .order_by(PricingRule.updated_at.desc())
-        .first()
+    duration = validate_dimensions(db, payload, ride_type)
+    query = db.query(PricingRule).filter(
+        PricingRule.port_id == payload.port_id,
+        PricingRule.vessel_classification == payload.vessel_classification,
+        PricingRule.ride_type_id == ride_type.id,
+        PricingRule.provider_type == payload.provider_type,
+        PricingRule.is_active.is_(True),
+        PricingRule.is_archived.is_(False),
     )
-    if not rule:
-        raise HTTPException(status_code=404, detail="No active pricing rule found")
-    preview = compute_preview(rule, ride_type, payload)
+    candidates = query.filter(PricingRule.duration_id == payload.duration_id).all()
+    if not candidates and payload.duration_id is not None:
+        candidates = query.filter(PricingRule.duration_id.is_(None)).all()
+    candidates = [r for r in candidates if r.vehicle_category_id == payload.vehicle_category_id]
+    if not candidates:
+        raise HTTPException(404, "No active pricing rule found for this class and selection.")
+    rule, preview = min(
+        ((r, compute_preview(r, ride_type, payload, duration)) for r in candidates),
+        key=lambda pair: (pair[1]["final_customer_price"], pair[0].id),
+    )
     return {
         "rule": build_rule_snapshot(db, rule),
         "preview": preview,
@@ -1325,12 +1325,21 @@ def restore_from_history(
     if not model or not log.previous_values:
         raise HTTPException(status_code=400, detail="Restore not supported for this audit entry")
 
-    entity = db.get(model, log.entity_id)
+    entity = db.get(model, log.entity_id, with_for_update=True)
     if not entity:
         raise HTTPException(status_code=404, detail="Target entity not found")
 
     previous = serialize_model(entity)
+    if model is PricingRule:
+        if log.previous_values.get("vessel_classification", entity.vessel_classification) != entity.vessel_classification:
+            raise HTTPException(409, "Cannot restore a different tariff class.")
+        if "base_fare" not in log.previous_values or log.previous_values.get("port_id") != entity.port_id:
+            raise HTTPException(409, "No complete tariff snapshot for this port.")
+        entity.version += 1
+        entity.updated_by = current_user.email
     for key, value in log.previous_values.items():
+        if model is PricingRule and key in {"vessel_classification", "version", "updated_by"}:
+            continue
         if key in {"id", "created_at", "updated_at"}:
             continue
         if hasattr(entity, key):
@@ -1357,6 +1366,8 @@ def bulk_copy_pricing_configuration(
     current_user: User = Depends(get_current_user),
 ):
     verify_superadmin(current_user)
+    if payload.source_port_id == payload.target_port_id:
+        raise HTTPException(422, "Select a different target port.")
     get_port_or_404(db, payload.source_port_id)
     get_port_or_404(db, payload.target_port_id)
     ensure_default_catalog(db, payload.source_port_id)
@@ -1477,27 +1488,44 @@ def bulk_copy_pricing_configuration(
             existing.description = source.description
             existing.is_active = source.is_active
 
+    copied = {}
     if "pricing_rules" in payload.modules:
-        rules = db.query(PricingRule).filter(PricingRule.port_id == payload.source_port_id).all()
+        # A rules-only copy can reuse existing dimensions in the target port.
+        vehicles = {v.code: v.id for v in db.query(PricingVehicleCategory).filter_by(port_id=payload.target_port_id)}
+        durations = {(d.ride_type_id, d.duration_minutes): d.id
+                     for d in db.query(PricingDuration).filter_by(port_id=payload.target_port_id)}
+        category_map.update({v.id: vehicles[v.code] for v in source_categories if v.code in vehicles})
+        for d in source_durations:
+            if (d.ride_type_id, d.duration_minutes) in durations:
+                duration_map[d.id] = durations[d.ride_type_id, d.duration_minutes]
+        rules = db.query(PricingRule).filter_by(port_id=payload.source_port_id, is_archived=False).order_by(PricingRule.id).all()
+        matched = set()
         for source in rules:
             vehicle_category_id = category_map.get(source.vehicle_category_id)
             duration_id = duration_map.get(source.duration_id) if source.duration_id else None
-            if not vehicle_category_id:
-                continue
+            if not vehicle_category_id or (source.duration_id and not duration_id):
+                raise HTTPException(409, "Include vehicle categories and durations missing from the target.")
             existing = (
                 db.query(PricingRule)
                 .filter(
                     PricingRule.port_id == payload.target_port_id,
+                    PricingRule.vessel_classification == source.vessel_classification,
+                    PricingRule.is_active == source.is_active,
                     PricingRule.ride_type_id == source.ride_type_id,
                     PricingRule.provider_type == source.provider_type,
                     PricingRule.vehicle_category_id == vehicle_category_id,
                     PricingRule.duration_id == duration_id,
                     PricingRule.is_archived.is_(False),
                 )
-                .first()
+                .order_by(PricingRule.id).with_for_update().all()
             )
-            if not existing:
+            existing = next((r for r in existing if r.id not in matched), None)
+            previous = serialize_model(existing) if existing else None
+            if existing:
+                existing.version += 1
+            else:
                 existing = PricingRule(
+                    vessel_classification=source.vessel_classification,
                     port_id=payload.target_port_id,
                     ride_type_id=source.ride_type_id,
                     provider_type=source.provider_type,
@@ -1524,6 +1552,14 @@ def bulk_copy_pricing_configuration(
             existing.is_active = source.is_active
             existing.is_archived = source.is_archived
             existing.updated_by = current_user.email
+
+            db.flush()
+            matched.add(existing.id)
+            key = source.vessel_classification or "LEGACY"
+            copied[key] = copied.get(key, 0) + 1
+            log_audit(db, entity_type="pricing_rule", entity_id=existing.id, action="copy",
+                      current_user=current_user, previous_values=previous,
+                      current_values=serialize_model(existing), port_id=payload.target_port_id)
 
     if "visibility" in payload.modules:
         db.query(PricingDurationVisibility).filter(PricingDurationVisibility.port_id == payload.target_port_id).delete()
@@ -1564,8 +1600,134 @@ def bulk_copy_pricing_configuration(
         action="copy",
         current_user=current_user,
         previous_values={"source_port_id": payload.source_port_id},
-        current_values={"modules": payload.modules},
+        current_values={"modules": payload.modules, "rules_by_class": copied},
         port_id=payload.target_port_id,
     )
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "rules_by_class": copied}
+
+
+# ── Founder decision 3 (17 Dec 2026): port-by-port class pricing ──────────────
+CLASSES = ("COASTAL", "FOREIGN_GOING")
+RULE_PRICES = ("base_fare", "minimum_fare", "price_per_km", "price_per_minute", "free_waiting_minutes",
+               "extra_waiting_charge", "cancellation_fee", "included_km", "price_per_extra_km",
+               "price_per_extra_minute", "price_per_extra_hour", "price_per_extra_stop",
+               "platform_commission_pct", "adjustments", "pricing_metadata")
+
+
+def _live_rules(db: Session, port_id: int, lock: bool = False):
+    query = (db.query(PricingRule).filter(PricingRule.port_id == port_id, PricingRule.is_active.is_(True),
+                                          PricingRule.is_archived.is_(False)).order_by(PricingRule.id))
+    return query.with_for_update().all() if lock else query.all()
+
+
+def _rule_key(rule):
+    return (rule.ride_type_id, rule.provider_type, rule.vehicle_category_id, rule.duration_id)
+
+
+def class_coverage(db: Session, port_id: int, lock: bool = False) -> Dict[str, Any]:
+    """Every live tariff identity (ride, provider, vehicle, duration) must exist in both classes."""
+    keys = {name: set() for name in ("LEGACY", *CLASSES)}
+    for rule in _live_rules(db, port_id, lock):
+        keys[rule.vessel_classification or "LEGACY"].add(_rule_key(rule))
+    required = set().union(*keys.values())
+    names = {
+        "ride": {r.id: r.code for r in db.query(PricingRideType)},
+        "vehicle": {v.id: v.name for v in db.query(PricingVehicleCategory).filter_by(port_id=port_id)},
+        "duration": {d.id: d.name for d in db.query(PricingDuration).filter_by(port_id=port_id)},
+    }
+
+    def label(key):
+        ride, provider, vehicle, duration = key
+        return dict(ride_type=names["ride"].get(ride), provider_type=provider,
+                    vehicle=names["vehicle"].get(vehicle), duration=names["duration"].get(duration))
+
+    missing = {name: [label(k) for k in sorted(required - keys[name], key=str)] for name in CLASSES}
+    return dict(legacy=len(keys["LEGACY"]), coastal=len(keys["COASTAL"]), foreign_going=len(keys["FOREIGN_GOING"]),
+                missing=missing, complete=bool(required) and not any(missing.values()))
+
+
+def keep_class_coverage(db: Session, port_id: int) -> None:
+    """At an activated port, refuse a tariff edit that would leave a class without a fare."""
+    switch = db.get(PortClassPricing, port_id)
+    if switch and switch.active and not class_coverage(db, port_id)["complete"]:
+        raise HTTPException(409, "This port uses class pricing. Keep a live tariff for both classes, "
+                                 "or deactivate class pricing for the port first.")
+
+
+def _rollout_state(db: Session, port_id: int) -> Dict[str, Any]:
+    switch = db.get(PortClassPricing, port_id)
+    return dict(port_id=port_id, active=bool(switch and switch.active),
+                changed_at=serialize_value(switch.changed_at) if switch else None,
+                **class_coverage(db, port_id))
+
+
+@router.get("/pricing-controls/class-rollout/{port_id}")
+def class_rollout_status(port_id: int, db: Session = Depends(get_db),
+                         current_user: User = Depends(get_current_user)):
+    verify_superadmin(current_user)
+    get_port_or_404(db, port_id)
+    return _rollout_state(db, port_id)
+
+
+@router.post("/pricing-controls/class-rollout/{port_id}/seed")
+def seed_class_tariffs(port_id: int, db: Session = Depends(get_db),
+                       current_user: User = Depends(get_current_user)):
+    """Copy each live legacy tariff into Coastal and Foreign-going where that class has none.
+
+    Creates new rules only; never edits or removes an existing rule, so it is safe to repeat.
+    Takes effect for crew only after the port is activated.
+    """
+    verify_superadmin(current_user)
+    get_port_or_404(db, port_id)
+    rules = _live_rules(db, port_id, lock=True)
+    have = {(r.vessel_classification, _rule_key(r)) for r in rules}
+    created = {name: 0 for name in CLASSES}
+    for source in (r for r in rules if r.vessel_classification is None):
+        for name in CLASSES:
+            if (name, _rule_key(source)) in have:
+                continue
+            copy = PricingRule(vessel_classification=name, port_id=port_id, ride_type_id=source.ride_type_id,
+                               provider_type=source.provider_type, vehicle_category_id=source.vehicle_category_id,
+                               duration_id=source.duration_id, is_active=True, is_archived=False,
+                               created_by=current_user.email, updated_by=current_user.email,
+                               **{k: getattr(source, k) for k in RULE_PRICES})
+            db.add(copy)
+            db.flush()
+            have.add((name, _rule_key(source)))
+            created[name] += 1
+            log_audit(db, entity_type="pricing_rule", entity_id=copy.id, action="class_seed",
+                      current_user=current_user, previous_values={"source_rule_id": source.id},
+                      current_values=serialize_model(copy), port_id=port_id)
+    db.commit()
+    return dict(created=created, **_rollout_state(db, port_id))
+
+
+class ClassRolloutIn(BaseModel):
+    active: bool
+
+
+@router.post("/pricing-controls/class-rollout/{port_id}")
+def set_class_rollout(port_id: int, payload: ClassRolloutIn, db: Session = Depends(get_db),
+                      current_user: User = Depends(get_current_user)):
+    """Activate only with complete coverage in both classes. Deactivating (rollback) is always allowed."""
+    verify_superadmin(current_user)
+    get_port_or_404(db, port_id)
+    switch = db.query(PortClassPricing).filter_by(port_id=port_id).with_for_update().first()
+    if payload.active:
+        coverage = class_coverage(db, port_id, lock=True)  # blocks rule edits until this commits
+        if not coverage["complete"]:
+            raise HTTPException(409, "Both classes need a live tariff for every ride, provider, vehicle "
+                                     "and duration before activation.")
+    previous = bool(switch and switch.active)
+    if switch is None:
+        switch = PortClassPricing(port_id=port_id, active=payload.active, changed_by=current_user.id)
+        db.add(switch)
+    else:
+        switch.active, switch.changed_by = payload.active, current_user.id
+    db.flush()
+    log_audit(db, entity_type="class_rollout", entity_id=port_id, action="activate" if payload.active else "deactivate",
+              current_user=current_user, previous_values={"active": previous},
+              current_values={"active": payload.active}, port_id=port_id)
+    db.commit()
+    return _rollout_state(db, port_id)

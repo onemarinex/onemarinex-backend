@@ -172,7 +172,7 @@ class FutureOpenCallBlocksReturnWithoutWrites(_Rolled):
         body = VesselIn(name="Renamed", imo_number=vessel.imo_number, vessel_type="Bulk",
                         eta=NOW + timedelta(days=5), etd=NOW + timedelta(days=6))
         with self.assertRaises(HTTPException) as refused:
-            create_vessel(body, self.agent, self.db)
+            create_vessel(body.model_copy(update={"vessel_classification": "COASTAL"}), self.agent, self.db)
         self.assertEqual(refused.exception.status_code, 409)
         self.db.expire_all()
         self.assertEqual(self.db.query(VesselCrew).filter_by(vessel_id=vessel.id).count(), 1)
@@ -317,7 +317,7 @@ class ConcurrentMasterCreation(unittest.TestCase):
                                 eta=NOW + timedelta(days=1), etd=NOW + timedelta(days=3))
                 barrier.wait()
                 try:
-                    results.append(create_vessel(body, actor, db).id)
+                    results.append(create_vessel(body.model_copy(update={"vessel_classification": "COASTAL"}), actor, db).id)
                 except HTTPException as exc:
                     results.append(exc.status_code)
 

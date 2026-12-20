@@ -144,6 +144,18 @@ class SignOnOffTests(unittest.TestCase):
         # The manifest is the agent's word on eligibility; the sign-on had none.
         self.assertTrue(adopted.shore_pass_eligible)
 
+    def test_manifest_adoption_promotes_a_plan_without_inventing_a_movement(self):
+        row = self._sign_on(confirmed=False)
+        self.assertEqual(row.movement_status, "INCOMING")
+        adopted = assignment_for_manifest(self.db, self.vessel, self._manifest())
+        self.assertEqual(adopted.id, row.id)
+        self.assertEqual(adopted.movement_status, "ONBOARD")
+        self.assertIsNone(self._sign_on().signed_on_at)
+        crew_movement.sign_off(self.db, assignment=adopted, actor=self.agent)
+        self.assertEqual(adopted.movement_status, "SIGNED_OFF")
+        self.assertIsNone(assignment_for_manifest(self.db, self.vessel, adopted.vessel_crew))
+        self.assertEqual(self.db.query(CrewAssignment).filter_by(vessel_call_id=row.vessel_call_id).count(), 1)
+
     def test_h20_holds_in_the_other_order_too(self):
         """Manifest first, then a sign-on for the same person."""
         manifest = self._manifest()

@@ -250,7 +250,7 @@ class ReturningVesselTests(_Base):
         from app.api.v1.routes_vessels import VesselIn, create_vessel
         return create_vessel(
             body=VesselIn(
-                name=name or _uniq("MV"), imo_number=imo,
+                name=name or _uniq("MV"), imo_number=imo, vessel_classification="COASTAL",
                 vessel_type="Bulk Carrier", berth_assignment="B2", flag="Panama",
                 agency_name=self.profile.agency_name,
                 eta=NOW + timedelta(days=1),
@@ -359,7 +359,7 @@ class ReturningVesselTests(_Base):
         )
         return create_vessel_superadmin(
             body=SuperAdminVesselCreate(
-                name=name or _uniq("MV"), imo_number=imo,
+                name=name or _uniq("MV"), imo_number=imo, vessel_classification="COASTAL",
                 vessel_type="Bulk Carrier", berth_assignment="B2", flag="Panama",
                 agency_name=self.profile.agency_name,
                 eta=NOW + timedelta(days=1), etd=NOW + timedelta(days=4),
@@ -482,3 +482,48 @@ class ReturningVesselTests(_Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AgentClassAuthorityTests(ReturningVesselTests):
+    """Founder decision 3.2: agents classify at onboarding but never override a recorded class."""
+
+    def _add_as(self, imo, classification):
+        from app.api.v1.routes_vessels import VesselIn, create_vessel
+        return create_vessel(
+            body=VesselIn(
+                name=_uniq("MV"), imo_number=imo, vessel_classification=classification,
+                vessel_type="Bulk Carrier", agency_name=self.profile.agency_name,
+                eta=NOW + timedelta(days=1), etd=NOW + timedelta(days=4),
+            ),
+            current_user=self.agent, db=self.db,
+        )
+
+    def _admin_classified(self, call):
+        from app.db.models.pricing_controls import PricingAuditLog
+        call.vessel_classification = "FOREIGN_GOING"
+        self.db.add(PricingAuditLog(entity_type="vessel_call_classification", entity_id=call.id,
+                                    action="CORRECT", created_by="1", previous_values={},
+                                    current_values={"vessel_classification": "FOREIGN_GOING", "reason": "x"}))
+        self.db.flush()
+
+    def test_agent_return_cannot_override_a_super_admin_class(self):
+        from fastapi import HTTPException
+        first = self.vessel(status="Departed", agent=False)
+        self._admin_classified(self.call_for(first, ended=True))
+        with self.assertRaises(HTTPException) as refused:
+            self._add_as(first.imo_number, "COASTAL")
+        self.assertEqual(refused.exception.status_code, 409)
+        self.assertIn("Super Admin", refused.exception.detail)
+        self.assertEqual(len(self.open_calls(first)), 0)
+
+    def test_agent_return_with_the_super_admin_class_opens_the_call(self):
+        first = self.vessel(status="Departed", agent=False)
+        self._admin_classified(self.call_for(first, ended=True))
+        self._add_as(first.imo_number, "FOREIGN_GOING")
+        self.assertEqual([c.vessel_classification for c in self.open_calls(first)], ["FOREIGN_GOING"])
+
+    def test_agent_classifies_an_unclassified_returning_vessel(self):
+        first = self.vessel(status="Departed", agent=False)
+        self.call_for(first, ended=True)
+        self._add_as(first.imo_number, "COASTAL")
+        self.assertEqual([c.vessel_classification for c in self.open_calls(first)], ["COASTAL"])

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
@@ -55,6 +55,22 @@ def api(monkeypatch):
         with TestClient(app) as client:
             yield client, db, actor, monkeypatch
     engine.dispose()
+
+
+@pytest.mark.parametrize("source", ["MANIFEST", "SIGN_ON"])
+def test_linked_manifest_confirms_membership_only_until_departure(api, source):
+    _, db, _, _ = api
+    db.add(VesselCall(id=1, vessel_name="Ship", port_id=1))
+    assignment = CrewAssignment(id=1, vessel_call_id=1, crew_profile_id=1,
+                                crew_name="Crew", source=source, vessel_crew_id=10)
+    db.add(assignment)
+    db.flush()
+    assert routes._confirmed_call(db, 1, 1, 1) == 1
+    assignment.signed_off_at = assignment.ended_at = datetime.now(timezone.utc)
+    db.flush()
+    with pytest.raises(HTTPException) as denied:
+        routes._confirmed_call(db, 1, 1, 1)
+    assert denied.value.status_code == 422
 
 
 def test_release_gate_is_disabled_by_default(api):

@@ -20,7 +20,7 @@ from app.db.models.booking_timeline import BookingTimeline, TimelineEventType
 from app.api.v1.routes_auth import get_current_user
 from app.db.models.user import User
 from pydantic import BaseModel, EmailStr
-from app.services.booking_service import get_eligible_providers_for_ride
+from app.services.booking_service import get_eligible_providers_for_ride, frozen_provider_terms
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -51,6 +51,9 @@ class BookingDashboardOut(BaseModel):
     ride_type: Optional[str] = None
     ride_type_label: Optional[str] = None
     estimated_price: float
+    vessel_classification: Optional[str] = None
+    provider_tariff: Optional[float] = None
+    commission_amount: Optional[float] = None
     final_fare: Optional[float] = None
     status: str
     status_label: Optional[str] = None
@@ -183,6 +186,8 @@ def get_pricing_plans(
         duration = duration_by_id.get(rule.duration_id) if rule.duration_id else None
         return {
             "id": rule.id,
+            "vessel_classification": rule.vessel_classification,
+            "price_per_extra_hour": rule.price_per_extra_hour,
             "ride_type_code": ride_type.code if ride_type else None,
             "ride_type_name": ride_type.name if ride_type else None,
             "vehicle_category_id": rule.vehicle_category_id,
@@ -284,6 +289,7 @@ def get_aggregator_dashboard(
             cast(CabBooking.vehicle_type, String).label("vehicle_type"),
             cast(CabBooking.ride_type, String).label("ride_type"),
             CabBooking.estimated_price,
+            CabBooking.quote_snapshot,
             CabBooking.final_fare,
             cast(CabBooking.status, String).label("status"),
             CabBooking.created_at,
@@ -386,6 +392,7 @@ def get_aggregator_dashboard(
             ride_type=ride_type_value,
             ride_type_label=ride_type_labels.get(ride_type_value),
             estimated_price=float(row.estimated_price),
+            **frozen_provider_terms(row.quote_snapshot),
             final_fare=float(row.final_fare) if row.final_fare is not None else None,
             status=status_value,
             status_label=status_labels.get(status_value, row.status),

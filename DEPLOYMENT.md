@@ -1,5 +1,47 @@
 # Deployment: how schema changes reach production
 
+## PR #98 release order
+
+**Hold both drafts.** Main deploys automatically. The December 20 read-only
+check found no pre-deploy job and a ledger 58 revisions behind the candidate.
+A healthy process can still have a stale ledger. This plan changes no app settings.
+
+1. Follow [the rollout checks](#before-any-rollout) on a complete, sanitized
+   restore. Rehearse recovery and compare port identities, linked rules, calls,
+   memberships and order counts. Obtain founder acceptance, an agent walkthrough
+   on a representative open call and explicit approval for production changes.
+2. Release the backend first. Coordinate the automatic deployment so a single
+   [pre-deploy job](#adding-a-pre-deploy-job-digitalocean-app-platform)
+   runs `sh scripts/predeploy.sh` from the approved release revision with the
+   web service's database binding and required secrets. Verify the revision
+   before starting the job. Adding a job to the previous build can trigger the
+   wrong migrator. Stop if the job or any reconciliation check fails.
+3. Verify the deployed SHA, job logs, single ledger head `b9d1e3f5a7c9`,
+   replica health, `/health` and the same record comparisons. Check a mixed
+   roster for `movement_status`, `rank`, `onward_eligible`, agency isolation
+   and browser access to `X-Result-Truncated`. The previous API can leave
+   the new UI's crew lists empty.
+4. Only then release the frontend and verify its SHA, build logs and crew
+   workflows. Keep `HEYPORTS_SUPPLIES_ENABLED` and `VITE_SUPPLIES_ENABLED`
+   off and `HEYPORTS_LOCAL_SUPPLIES` unset. For catalog preparation only,
+   set `HEYPORTS_SUPPLIES_ADMIN_ONLY=1` on the API and build the frontend
+   with `VITE_SUPPLIES_ADMIN_ONLY=1`. This mode takes priority over the
+   general switches and excludes crew welfare routes. Verify an admin catalog
+   read, crew denial and authenticated media access. Clear both admin-only
+   settings before a separately approved customer launch. Approve pricing
+   separately by port.
+
+The release job checks the initial and final ledger around
+`python -m app.db.migrate`. It accepts a repeat at the candidate head.
+Update the ledger guard in `scripts/predeploy.sh` before the next schema
+release. A mismatch intentionally fails the deployment.
+
+On failure, stop the rollout and inspect the ledger and data for committed
+changes even if the previous service still runs. Revert the frontend first if
+already live. Use the old backend only after confirming schema compatibility.
+Never run its migrator against a newer head. Follow [rollback](#rollback) with
+separate authorization for any database recovery.
+
 ## The short version
 
 Two mechanisms, deliberately overlapping:
@@ -27,7 +69,9 @@ expires outstanding legacy codes once. A later restart preserves new codes.
 
 Verify the startup schema check and the deployed commit together. A healthy
 response can come from the previous release after an automatic rollback.
-Startup guards leave `alembic_version` unchanged. Before replaying older
+Startup does not advance an existing revision. An unstamped database can be
+baselined at startup, so check the ledger before running either command on an
+existing installation. Before replaying older
 revisions, rehearse on a restored copy and verify the backup. Never stamp
 head based on the startup check alone.
 
@@ -42,6 +86,153 @@ base — the earliest revision alters `rfqs` / `rfq_quotes`, tables from a retir
 product, and dies with `UndefinedTable` against an empty database. `app.db.migrate`
 handles the baseline-then-delta path and takes a Postgres advisory lock so two
 instances starting together serialise instead of racing on DDL.
+
+The baseline creates missing tables, installs compatibility guards, and compares
+all ORM tables and columns in the same transaction as the stamp. If a model
+column is still missing, the baseline rolls back. A stamped upgrade rechecks
+handoff and planned-return fields and verifies all model columns before
+reporting success. Historical Alembic changes can commit separately, so inspect
+the ledger after any upgrade failure. Model checks do not establish data parity
+or prove every historical transformation ran.
+
+Startup preserves existing port codes and canonical keys. It fills missing
+lookup keys only. Review legacy duplicates and alias references separately.
+The older `g8i9j0k1l2m3` and `h9j0k1l2m3n4` migrations explicitly reconcile
+port aliases. If either is pending, inspect the proposed changes on the
+restored copy before approval.
+
+## Local release head for vessel tariffs, Supplies and planned returns
+
+The release chain ends at `c3e5a7b9d1f2` → `d4f6b8c0e2a4` → `e5a7c9d1f3b5` →
+`f7b9d1e3a5c7` (Supplies admin audit; adds nullable `supplies_orders.resolution`) →
+`a8c0e2f4b6d9` (new `port_class_pricing` table) → `b9d1e3f5a7c9` (nullable
+`cab_bookings.planned_return_time`, local HH:MM). A compatible legacy
+planned-return column is retained. Downgrading preserves that column and its
+values for older installations. None of these last three changes rewrites a row.
+
+### Port-by-port class pricing (founder decision 17 Dec 2026)
+
+After deploy no port is activated, so every call, classified or not, keeps today's
+(unclassified) tariff and no booking loses a fare. For each port, in Super Admin →
+Port Management → Vessel-class pricing:
+
+1. **Copy current prices into both classes.** Creates a Coastal and a Foreign-going copy
+   of each live legacy tariff with every parameter, only where that class has none. It
+   never edits or removes a rule and is safe to repeat.
+2. Adjust either class as required, then preview crew and aggregator prices for every
+   vehicle and ride type.
+3. **Activate class pricing.** Refused until both classes have a live tariff for every
+   ride, provider, vehicle and duration at the port. While active, archiving or editing a
+   tariff that would leave a gap is refused.
+4. **Deactivate** returns the port to today's prices at once (rollback). Confirmed
+   bookings keep their frozen price either way.
+
+Every seed, activation and deactivation is written to the pricing audit log.
+The new revision adds nullable checked `vessel_classification` to
+`vessel_calls` and `pricing_rules`. Existing records retain NULL and existing
+bookings keep their stored amounts. The same revision adds secondary product
+images, media and submission receipts. Startup and the empty-database CLI
+baseline run `ensure_vessel_tariffs` after the base Supplies schema.
+
+Before deploying, follow the restored-copy procedure below. Compare call,
+tariff, quote, order and media records and verify that both class columns are
+nullable with no default. Confirm that unsupported class values are rejected.
+Check a second restart. Keep incoming bookings paused during cutover.
+Deploy matching backend and web revisions together. Retire every old worker
+before adding class-specific rules because older resolvers ignore class.
+Configure and preview both tariffs per provider, vehicle, ride and applicable
+duration before classifying existing calls. Confirm both agency contexts,
+legacy behavior, quote reconfirmation, history and provider visibility before
+reopening bookings. Keep payments deferred.
+
+For rollback, pause writes and keep the schema and data. Never serve classified
+rules through the old resolver. Use a compatible release or keep bookings
+paused until an approved recovery is complete. Only if the new fields are
+unused, after stopping all writers and taking a verified backup, rehearse
+`python -m alembic downgrade d4f6b8c0e2a4` on a restored copy. It takes exclusive
+locks and refuses any non-null class, secondary image, media or receipt.
+On refusal, leave the revision and records intact. Never clear production
+data to force a downgrade. Verify historical call, tariff, booking and primary
+image records after recovery. Production actions require explicit approval.
+
+## Supplies and public welfare images
+
+Revision `d4f6b8c0e2a4` follows `c3e5a7b9d1f2`. It adds five PostgreSQL tables for
+catalog items, port settings, private requests, orders and fulfillment events.
+It adds `welfare_facilities.public_image_urls` as a non-null JSONB array.
+Existing facilities start with an empty list. Private evidence stays private.
+The two switches are independent. Missing `enabled` and `welfare` keys in
+`supplies_settings.config` default to false. Previously saved settings are
+preserved, so check them before exposing the routes.
+
+The migration, first baseline and startup use the frozen DDL in
+`app/db/supplies_schema.py`. Startup can create missing objects on a stamped
+database without advancing the stamp. Make subsequent changes in a new
+revision and a new guard. A successful boot alone cannot establish whether
+the earlier data migrations ran.
+
+### Before any rollout
+
+See the [local upgrade and recovery evidence](docs/RELEASE-MIGRATION-REHEARSAL.md).
+Startup now stops if canonical port identities conflict. Resolve duplicate
+keys on a restored copy before deploying. Automatic alias merging is disabled.
+
+1. Confirm the database identity, take a restorable backup and rehearse on a
+   separate restored copy with outbound jobs disabled. Record the current
+   revision and port-level counts for each existing Supplies table. Record
+   counts for welfare records, evidence and existing public images.
+2. From the release checkout run `python -m alembic heads` and
+   `python -m alembic current`. On a populated database, stop for a missing,
+   unknown or unexpected revision. The previously observed `s0t1u2v3w4x5`
+   stamp is 58 revisions behind this head, including 53 pre-Supplies revisions.
+   Confirm the actual ledger independently of the schema-only rehearsal.
+   Inspect that entire path, existing objects and data on the restored copy.
+   Reconcile drift separately before rollout. Do not stamp head to bypass
+   replay. The local synthetic rehearsal cannot establish production parity.
+3. On the isolated copy run `python -m app.db.migrate` with the release
+   environment. Check the revision again. Compare counts and inspect the
+   unique port and SKU key, open delivery code index, request uniqueness,
+   price snapshots, retained photos and public image array constraint.
+   Restart the application twice and confirm counts and settings are stable.
+4. Verify the API with test accounts. Keep a stable server signing key across
+   restarts so open order codes continue to work. Check the active port,
+   ownership boundaries, hidden products, unpaid deliveries, quote acceptance
+   and exclusion of private evidence. Exercise the workbook preview before
+   applying sample rows only on the copy.
+5. For an approved release, run the rehearsed deployment migration before
+   switching application traffic. Leave `HEYPORTS_LOCAL_SUPPLIES` unset outside
+   the disposable runner. Verify saved switches before enabling the route
+   flag `HEYPORTS_SUPPLIES_ENABLED=1`. Build the regular web client with
+   `VITE_SUPPLIES_ENABLED=1` and the target API origin. The local Vite config
+   points to loopback and is unsuitable for deployment. Verify the active release and logs before
+   enabling each port. Preserve order access for any outstanding deliveries.
+
+### Rollback
+
+Prefer an application rollback with the additive schema intact. Stop new
+orders and imports first. Account for outstanding deliveries and pending
+payments before taking the order screens offline. Revert the frontend and
+backend together and verify the previous release and health endpoint.
+Keep the backup, ledger and signing key. Do not delete orders, event records,
+settings or URLs to force a downgrade.
+
+An empty installation at exactly `d4f6b8c0e2a4` can revert the schema after
+stopping all new-version workers and writers. They otherwise recreate the
+objects at startup. With the migration available in the release checkout,
+run `python -m alembic downgrade c3e5a7b9d1f2` during a maintenance window.
+The downgrade takes exclusive locks and refuses to remove any populated
+Supplies table or nonempty public image list. On refusal leave the schema in
+place. On success verify the previous stamp and unchanged welfare records.
+
+### Local migration tests
+
+Use a disposable loopback PostgreSQL server with database creation privileges
+and `EMPTY_DB_BUILD_ADMIN_URL` pointing at its control database. Tests create
+temporary databases and drop only those databases at teardown.
+
+```bash
+python -m pytest -q tests/test_supplies_migration_postgres.py tests/test_empty_database_build.py tests/test_vessel_tariff_migration_postgres.py
+```
 
 ## Release 0: repair the duplicate migration graph
 
@@ -292,8 +483,8 @@ SELECT version_num FROM alembic_version;
 
 | Result | What it means | What to do |
 |---|---|---|
-| table missing / empty | never stamped | **Stamp at the revision matching your current schema first**, then upgrade. Running `app.db.migrate` while unstamped will `create_all()` + stamp head and apply **no deltas**, leaving new columns missing on a database marked up to date. |
-| the current head | already up to date | nothing |
+| table missing / empty | never stamped | On a populated database, stop for independent revision and data reconciliation. An automatic baseline verifies model columns but skips historical deltas. Never guess a revision. |
+| the current head | revision recorded | verify model columns and startup checks on the rehearsal copy |
 | an older revision | deltas pending | upgrade, but expect migrations whose work a guard already did. All revisions from `w1c2d3e4f5g6` onward are idempotent; older ones may not be. |
 
 To stamp without running DDL:

@@ -34,7 +34,7 @@ def context():
 
 
 def body():
-    return VesselIn(name="Fixture", imo_number="9876505", vessel_type="Cargo")
+    return VesselIn(vessel_classification="COASTAL", name="Fixture", imo_number="9876505", vessel_type="Cargo")
 
 
 def test_later_inserted_history_does_not_replace_open_call(context):

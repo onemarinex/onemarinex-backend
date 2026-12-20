@@ -37,6 +37,7 @@ from sqlalchemy.orm import Session
 from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.vessel import Vessel
 from app.services import assignment_source
+from app.services.crew_roster import refresh_count
 from app.services.assignment_ref import issue_assignment_ref
 from app.services.crew_identity import (
     normalize_passport_number,
@@ -50,6 +51,22 @@ from app.services.historical_context import active_vessel_call
 
 class MovementError(Exception):
     pass
+
+
+def lock_membership(db, assignment):
+    """Serialize changes in vessel, call, assignment order before updating counts."""
+    from app.db.models.vessel_call import VesselCall
+    from app.services.vessel_lifecycle import call_is_current
+
+    call = assignment.vessel_call
+    if call is None or call.vessel_id is None:
+        raise MovementError("A current vessel call is required")
+    db.query(Vessel.id).filter_by(id=call.vessel_id).with_for_update().one()
+    call = db.query(VesselCall).filter_by(id=call.id).with_for_update().populate_existing().one()
+    db.refresh(assignment, with_for_update=True)
+    if assignment.vessel_call_id != call.id or not call_is_current(call):
+        raise MovementError("A current vessel call is required")
+    return call
 
 
 def _utcnow() -> datetime:
@@ -116,6 +133,7 @@ def sign_on(
     except (CrewIdentityConflict, ValueError) as exc:
         raise MovementError(str(exc)) from exc
 
+    db.query(Vessel.id).filter_by(id=vessel.id).with_for_update().one()
     call = active_vessel_call(db, vessel, create=True)
     if call is None:
         raise MovementError(
@@ -130,6 +148,8 @@ def sign_on(
         db, vessel_call_id=call.id, passport_number=passport_number, nationality=nationality
     )
     if existing is not None:
+        if existing.signed_off_at is not None:
+            raise MovementError("A recorded departure with no closure requires review")
         supplied = normalize_nationality(nationality)
         recorded = normalize_nationality(existing.nationality)
         if supplied and recorded and supplied != recorded:
@@ -137,9 +157,10 @@ def sign_on(
                 "Nationality conflicts with the existing call assignment; request identity review"
             )
         # Already here. Record the movement without touching the identifier.
-        if confirmed and existing.signed_on_at is None:
+        if confirmed and existing.movement_status == "INCOMING":
             existing.signed_on_at = _utcnow()
             _audit_movement(db, existing, actor, "SIGN_ON", existing.signed_on_at)
+            refresh_count(db, vessel)
         db.flush()
         return existing
 
@@ -175,6 +196,7 @@ def sign_on(
         return found
     if confirmed:
         _audit_movement(db, assignment, actor, "SIGN_ON", assignment.signed_on_at)
+        refresh_count(db, vessel)
     return assignment
 
 
@@ -211,27 +233,27 @@ def sign_off(db: Session, *, assignment: CrewAssignment, actor=None) -> CrewAssi
         raise MovementError("There is no assignment to sign off")
     if assignment.ended_at is not None:
         raise MovementError("This crew member is already signed off")
-    db.refresh(assignment, with_for_update=True)
+    call = lock_membership(db, assignment)
     if assignment.ended_at is not None:
         raise MovementError("This crew member is already signed off")
+    if assignment.movement_status != "ONBOARD":
+        raise MovementError("Only onboard crew can sign off")
     now = _utcnow()
     assignment.signed_off_at = now
     assignment.ended_at = now
     _audit_movement(db, assignment, actor, "SIGN_OFF", now)
-    db.flush()
+    refresh_count(db, call.vessel)
     return assignment
 
 
 def correct_mistaken_sign_off(db, *, assignment, expected_signed_off_at, reason, evidence_reference, actor):
     """Restore one mistaken closure while retaining its immutable movement evidence."""
-    from app.db.models.vessel_call import VesselCall
     from app.db.models.agency_transfer import CrewMovementEvent
     from app.db.models.shipping_company import CompanyAuditEvent
     from app.services.vessel_lifecycle import call_is_current
     from sqlalchemy import and_, or_
 
-    call = db.query(VesselCall).filter_by(id=assignment.vessel_call_id).with_for_update().one()
-    db.refresh(assignment, with_for_update=True)
+    call = lock_membership(db, assignment)
     def instant(value):
         return value.replace(tzinfo=timezone.utc) if value and value.tzinfo is None else value
     closed = instant(assignment.signed_off_at)
@@ -264,5 +286,5 @@ def correct_mistaken_sign_off(db, *, assignment, expected_signed_off_at, reason,
         action="MISTAKEN_SIGN_OFF_CORRECTED", before_state=before,
         after_state={"signed_off_at": None, "ended_at": None, "public_ref": assignment.public_ref},
         reason=reason.strip(), evidence_reference=evidence_reference.strip()))
-    db.flush()
+    refresh_count(db, call.vessel)
     return assignment

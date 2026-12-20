@@ -62,6 +62,7 @@ def _call(db, cid, vid, port_id, started, *, ended=None):
 def _assign(db, aid, cid, profile_id, at, *, source="MANIFEST", ended=None, started=None):
     db.add(CrewAssignment(id=aid, vessel_call_id=cid, crew_profile_id=profile_id,
                           crew_name=f"Crew {profile_id}", source=source, created_at=at,
+                          signed_on_at=at if source == "SIGN_ON" else None,
                           started_at=started or at, chat_binding_at=at, ended_at=ended))
 
 
@@ -449,6 +450,9 @@ def test_late_profile_binding_starts_access_when_the_profile_is_linked(world):
     with Session(engine) as db:
         assignment = db.get(CrewAssignment, 3)
         assignment.source = "SIGN_ON"
+        db.commit()
+        assert not chat_access(db, db.get(User, 1), 302).active
+        assignment.signed_on_at = datetime.now(timezone.utc)
         db.commit()
         granted = chat_access(db, db.get(User, 1), 302)
         assert granted.active

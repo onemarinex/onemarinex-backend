@@ -292,7 +292,12 @@ class PickupAvailabilityTests(unittest.TestCase):
             routes_crew,
             "_pickup_availability",
             return_value={"available": True},
-        ) as availability:
+        ) as availability, patch.object(
+            routes_crew, "cab_context", return_value=(
+                SimpleNamespace(vessel_classification=None),
+                SimpleNamespace(id=1, code="trusted_profile_port"),
+            )
+        ) as context:
             routes_crew.get_pickup_availability(
                 port="client_tampered_port",
                 scheduled_time=None,
@@ -301,6 +306,7 @@ class PickupAvailabilityTests(unittest.TestCase):
                 current_user=current_user,
             )
 
+        context.assert_called_once_with(db, current_user, None)
         self.assertEqual(availability.call_args.args[1], "trusted_profile_port")
 
 
