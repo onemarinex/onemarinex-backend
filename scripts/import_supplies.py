@@ -39,7 +39,7 @@ def parse(cells):
 
 def parse_values(raw, uploads=True):
     values = [str(v).strip() if v is not None else "" for v in raw]
-    if len(values) not in (len(HEADERS) - 1, len(HEADERS)) or not all(values):
+    if len(values) not in (len(HEADERS) - 1, len(HEADERS)) or not all(v for i, v in enumerate(values) if i != 6):
         raise ValueError("complete all fields")
     port, sku, category, name, pack, base, image, stock, visibility = values[:9]
     # A workbook without the Minimum quantity column leaves existing minimums alone.
@@ -62,9 +62,12 @@ def parse_values(raw, uploads=True):
         import sys
         sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         from app.services.supplies_images import catalog_image
+    if not image and stock != 'Out of stock':
+        raise ValueError("add an Image URL or mark the product Out of stock")
     try:
         # Workbooks cannot name uploads: their keys are unverifiable here and may be private.
-        catalog_image(image, uploads)
+        if image:
+            catalog_image(image, uploads)
     except ValueError:
         raise ValueError("enter a public HTTPS image URL (no credentials, private hosts or uploaded-image links)")
     if stock not in ('In stock', 'Out of stock') or visibility not in ('Active', 'Hidden', 'Discontinued'):

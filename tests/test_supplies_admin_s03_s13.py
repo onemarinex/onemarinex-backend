@@ -294,3 +294,127 @@ def test_s12_audit_migration_refuses_to_drop_records(request):
     assert alembic(url, "upgrade", "head").returncode == 0
     with engine.connect() as conn:
         assert conn.scalar(text("SELECT to_regclass('supplies_admin_events') IS NOT NULL"))
+
+
+def test_frankfurter_override_fallback_and_checkout_revisions(env, monkeypatch):
+    from datetime import datetime, timezone
+    import httpx
+    from app.services import supplies_fx as fx
+
+    path = f"/s/{env.pid}/actions/settings"
+    def view():
+        return port_state(env.a, env.pid)
+
+    def save(**changes):
+        return env.a.post(path, json=settings_body(view(), **changes))
+
+    def expire():
+        with env.engine.begin() as c:
+            c.execute(text("""UPDATE supplies_settings SET config=config #- '{_fx,checkedAt}'
+                              WHERE port_id=:id"""), {"id": env.pid})
+
+    today = datetime.now(timezone.utc).date().isoformat()
+    calls = []
+    def quote(day):
+        calls.append(day)
+        return 92.2356, today
+
+    monkeypatch.setattr(fx, "fetch_rate", quote)
+    assert save(rate=85, multiplier=1.2, fee=2).status_code == 200
+    fx.refresh_rates(env.engine)
+    assert not calls
+    assert save(autoRate=True, rate=91).status_code == 422
+    assert save(autoRate=True).status_code == 200
+    before = view()
+    fx.refresh_rates(env.engine)
+    fx.refresh_rates(env.engine)
+    assert len(calls) == 1
+    updated = view()
+    assert updated["fxStatus"]["asOf"] == today
+    assert updated["rate"] == 92.2356
+    assert updated["multiplier"] == 1.2 and updated["fee"] == 2
+    assert updated["settingsRevision"] != before["settingsRevision"]
+    assert env.a.post(path, json=settings_body(before, rate=87)).status_code == 409
+    assert save(rate=83).status_code == 422
+    assert save(_fx={}).status_code == 422
+    assert save(welfare=True).status_code == 200
+    assert view()["fxStatus"] == updated["fxStatus"]
+
+    def timeout(day):
+        raise httpx.ReadTimeout("offline")
+
+    monkeypatch.setattr(fx, "fetch_rate", timeout)
+    expire()
+    prior = view()
+    fx.refresh_rates(env.engine)
+    failed = view()
+    assert failed["fxStatus"]["failed"] and failed["rate"] == 92.2356
+    assert failed["fxStatus"]["updatedAt"] == updated["fxStatus"]["updatedAt"]
+    assert routes.revision(prior) == routes.revision(failed)
+
+    def override_during_request(day):
+        assert save(autoRate=False, rate=88).status_code == 200
+        return quote(day)
+
+    expire()
+    monkeypatch.setattr(fx, "fetch_rate", override_during_request)
+    fx.refresh_rates(env.engine)
+    assert view()["rate"] == 88 and view()["fxStatus"] is None
+
+
+def test_charge_currency_contact_and_starting_values(env):
+    path = f"/s/{env.pid}/actions/settings"
+
+    def save(**changes):
+        return env.a.post(path, json=settings_body(port_state(env.a, env.pid), **changes))
+
+    def stored():
+        with env.engine.connect() as c:
+            return c.scalar(text("SELECT config FROM supplies_settings WHERE port_id=:id"), {"id": env.pid})
+
+    with env.engine.begin() as c:
+        c.execute(text("DELETE FROM supplies_settings WHERE port_id=:id"), {"id": env.pid})
+    new = port_state(env.a, env.pid)
+    assert (new["chargeCurrency"], new["fee"], new["emergency"], new["multiplier"]) == ("INR", 200, 500, 1)
+    assert save().status_code == 200
+    # Same keys as the previous release, so an API rollback can still read them.
+    assert stored()["currency"] == "INR" and not {"chargeCurrency", "contactName", "contactPhone"} & stored().keys()
+
+    body = settings_body(port_state(env.a, env.pid), chargeCurrency="USD")
+    del body["fee"]
+    assert env.a.post(path, json=body).status_code == 422
+    assert save(chargeCurrency="USD", fee=2.35, emergency=5.88).status_code == 200
+    # A page from the previous release does not know the charge currency and must not reset it.
+    assert save(chargeCurrency="INR", fee=200, emergency=500).status_code == 200
+    assert save(multiplier=1.5).status_code == 200
+    view = port_state(env.a, env.pid)
+    assert (view["chargeCurrency"], view["fee"], view["emergency"], view["currency"]) == ("INR", 200, 500, "USD")
+
+    assert save(contactPhone="call me").status_code == 422
+    assert save(contactName="Port Desk", contactPhone="+911234567890").status_code == 200
+    view = port_state(env.a, env.pid)
+    assert (view["contactName"], view["contactPhone"]) == ("Port Desk", "+911234567890")
+    with env.engine.connect() as c:
+        log = c.scalar(text("SELECT string_agg(summary::text, '') FROM supplies_admin_events WHERE port_id=:id"),
+                       {"id": env.pid})
+    assert '"contactPhone": "changed"' in log and "1234567890" not in log and "Port Desk" not in log
+
+
+def test_out_of_stock_product_may_have_no_image(env):
+    from scripts import import_supplies as catalog
+    row = [env.pid, "NO-IMG", "Snacks", "Plain crisps", "80 g", 85, None, "Out of stock", "Active", 1]
+    record = catalog.parse_values(row, uploads=False)
+    assert record[6] == "" and record[7] is False
+    for changes in ({7: "In stock"}, {5: None}, {6: "http://127.0.0.1/x.png"}):
+        with pytest.raises(ValueError):
+            catalog.parse_values([changes.get(i, v) for i, v in enumerate(row)], uploads=False)
+    with env.engine.begin() as c:
+        c.execute(catalog.UPSERT, dict(zip(catalog.FIELDS, record)))
+
+    def save(**changes):
+        shown = next(p for p in port_state(env.a, env.pid)["products"] if p["sku"] == "NO-IMG")
+        return env.a.post(f"/s/{env.pid}/actions/product", json=dict(shown, isNew=False, **changes))
+
+    assert save(stock=True).status_code == 422
+    assert save(visibility="Hidden").status_code == 200  # still editable without an image
+    assert save(stock=True, gallery=[IMAGE]).status_code == 200

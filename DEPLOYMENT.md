@@ -547,3 +547,35 @@ and the start command comes from the platform dashboard instead. Renaming it
 would silently change how the app starts if the dashboard command differs —
 check that the dashboard says
 `uvicorn app.main:app --host 0.0.0.0 --port $PORT` before renaming.
+
+### Supplies USD/INR reference rates
+
+Deploy the API before the frontend. No database migration or API key is required.
+Existing ports stay on their saved rate. In Super Admin, select a port and open
+Supplies → Settings. Turn on automatic USD/INR and save. Refresh after one minute.
+The scheduler checks for due ports every minute and batches them into one
+Frankfurter request per run. Each port is due hourly. The only outbound parameters
+are the public USD and INR currency codes. Allow HTTPS to api.frankfurter.dev.
+
+Confirm the reference date, last check and preview price. Reject future quotes,
+quotes over five days old or older than the previous accepted date. If the feed
+fails, the current rate stays in use until a successful check or manual edit.
+Placed orders retain their original prices. Open carts must review changed prices.
+
+To stop updates, clear the checkbox, verify the manual rate and save at each
+enabled port. Do this before reverting the API to a version without automatic
+rates because the older settings validator rejects the new JSON fields.
+
+### Supplies delivery charge currency and fulfilment contact
+
+No migration. Super Admin chooses INR or USD for the delivery charges in Supplies →
+Settings. INR charges are converted to USD at the port's current rate, so the crew
+total is always in USD. Placed orders keep their original amounts. Ports with no
+saved settings start at 200 standard and 500 emergency in INR. Ports with saved
+settings, including Visakhapatnam and Chennai, keep their saved charges until
+Super Admin changes them.
+
+The charge currency is stored under the existing `currency` key, which the previous
+API already converts correctly. The fulfilment contact uses new keys that the
+previous API rejects. Clear both contact fields and save each port that has them
+before reverting the API.
