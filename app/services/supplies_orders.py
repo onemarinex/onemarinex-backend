@@ -283,6 +283,10 @@ def _order(db, port, actor, customer, body):
     nonce, verifier = _new_verifier(db, order_id)
     snapshot = dict(id=order_id, portId=port["id"], customer=customer, urgent=urgent, delivery=delivery,
                     items=lines, currency=currency, subtotal=subtotal, fee=fee, surcharge=surcharge, total=total)
+    if port.get("charges"):
+        # The INR amounts these USD charges came from, for the receipt.
+        entered = port["charges"]
+        snapshot["charges"] = dict(entered, emergency=entered["emergency"] if urgent else 0)
     if port.get("voyage"):
         snapshot["voyage"] = port["voyage"]
         if request_id:

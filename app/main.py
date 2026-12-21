@@ -269,6 +269,10 @@ def on_startup():
     scheduler.add_job(run_pending, "interval", seconds=5, id="sos_deliveries", replace_existing=True, max_instances=1)
     from app.services.booking_notices import run_pending as run_booking_notices
     scheduler.add_job(run_booking_notices, "interval", minutes=1, id="booking_notices", replace_existing=True, max_instances=1)
+    if _supplies_admin_only or os.getenv("HEYPORTS_SUPPLIES_ENABLED") == "1":
+        from app.services.supplies_fx import refresh_rates
+        scheduler.add_job(refresh_rates, "interval", minutes=1, args=[engine], id="supplies_fx",
+                          replace_existing=True, max_instances=1, coalesce=True)
     scheduler.start()
 
 

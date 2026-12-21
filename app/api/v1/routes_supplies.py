@@ -33,14 +33,20 @@ class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     enabled: bool = False
     welfare: bool = False
-    currency: Literal["INR", "USD"] = "INR"
+    # Fixed delivery charges are entered in this currency. Crew always pay in USD.
+    chargeCurrency: Literal["INR", "USD"] = "INR"
+    autoRate: bool = False
     rate: float = Field(default=85, ge=0.01, le=100000)
     roundUp: bool = False
     multiplier: float = Field(default=1, ge=0.01, le=100)
-    fee: float = Field(default=0, ge=0, le=1000000)
+    # Owner decision (21 Dec 2026): starting charges for a port with no saved settings.
+    fee: float = Field(default=200, ge=0, le=1000000)
     percent: bool = False
-    emergency: float = Field(default=0, ge=0, le=1000000)
+    emergency: float = Field(default=500, ge=0, le=1000000)
     whatsapp: str = Field(default="", pattern=r"^(?:\+?[0-9]{8,15})?$")
+    # Who fulfils orders at this port. Super Admin only; never sent to crew.
+    contactName: str = Field(default="", max_length=120)
+    contactPhone: str = Field(default="", pattern=r"^(?:\+?[0-9]{8,15})?$")
 
 
 def install(conn):
@@ -87,14 +93,25 @@ def selected(db, user, pid, crew_assignment_id=None):
     return port
 
 
+def port_settings(config):
+    """Settings as Super Admin entered them. Stored `currency` is the charge currency."""
+    config = dict(config or {})
+    config.pop("_fx", None)
+    if "currency" in config:
+        config["chargeCurrency"] = config.pop("currency")
+    return Settings(**config).model_dump()
+
+
 def usd_settings(config):
-    values = Settings(**(config or {})).model_dump()
-    if values["currency"] == "INR":
+    """Checkout view: every amount in USD, without the internal contact."""
+    values = port_settings(config)
+    del values["contactName"], values["contactPhone"]
+    if values.pop("chargeCurrency") == "INR":
         for key in ("emergency", "fee"):
             if key == "fee" and values["percent"]:
                 continue
             values[key] = float(orders._cents(Decimal(str(values[key])) / Decimal(str(values["rate"]))))
-        values["currency"] = "USD"
+    values["currency"] = "USD"
     return values
 
 
@@ -148,12 +165,17 @@ def products_for(db, pid, *, skus=None, active=False, search="", category="", pa
     return products, dict(page=current, total=count, size=CATALOG_PAGE)
 
 
-def load(db, port, *, skus=None):
+def load(db, port, *, skus=None, admin=False):
     config = db.scalar(text("SELECT config FROM supplies_settings WHERE port_id=:pid"), {"pid": port.id})
     tz = strict_port_timezone(db, port_id=port.id)
-    values = usd_settings(config)
+    entered = port_settings(config)
+    values = dict(entered, currency="USD") if admin else usd_settings(config)
+    if not admin and entered["chargeCurrency"] == "INR":
+        # Show crew the amounts Super Admin entered beside the USD they pay.
+        values["charges"] = dict(currency="INR", emergency=entered["emergency"],
+                                 fee=None if entered["percent"] else entered["fee"])
     products = products_for(db, port.id, skus=skus)
-    return dict(values, id=port.id, name=port.name, timezone=tz, products=products,
+    return dict(values, fxStatus=(config or {}).get("_fx"), id=port.id, name=port.name, timezone=tz, products=products,
                 delivery=orders.delivery_window(tz) if tz else "")
 
 
@@ -182,6 +204,9 @@ ORDER_PAGE = 50
 
 
 def revision(data):
+    # A successful check at the same rate must not invalidate a reviewed cart.
+    if isinstance(data, dict) and "fxStatus" in data:
+        data = {k: v for k, v in data.items() if k != "fxStatus"}
     return hashlib.sha256(json.dumps(data, default=str, sort_keys=True).encode()).hexdigest()
 
 
@@ -193,7 +218,7 @@ def crew_product(product, data):
 
 
 def catalog_page_data(db, port, admin, page, search, category, cart):
-    data = load(db, port, skus=[])
+    data = load(db, port, skus=[], admin=admin)
     if not admin:
         # Bind checkout to settings + delivery, then validate each ordered SKU independently.
         # A change on an unrelated page cannot invalidate a reviewed cart.
@@ -241,7 +266,7 @@ def state(response: Response, crew_assignment_id: Optional[int] = None,
                                      productCount=counts.get(port.id, 0)))
             continue
         data = (catalog_page_data(db, port, admin, catalog_page, search, category, cart)
-                if paged else load(db, port))
+                if paged else load(db, port, admin=admin))
         if not admin:
             if not paged:
                 data["revision"] = revision(data)
@@ -253,7 +278,7 @@ def state(response: Response, crew_assignment_id: Optional[int] = None,
             if paged:
                 for row in data["products"]:
                     row["revision"] = revision(row)
-            for key in ("multiplier", "rate", "roundUp"):
+            for key in ("multiplier", "rate", "roundUp", "autoRate", "fxStatus"):
                 del data[key]
         else:
             if counts:
@@ -302,7 +327,9 @@ def save_product(db, port, body):
     pid = port.id
     if not isinstance(body.get("stock"), bool) or not isinstance(body.get("isNew"), bool):
         raise HTTPException(422, "Specify stock and whether this is a new item.")
-    images = supplies_images.gallery(db, body.get("gallery", [body.get("image")]))
+    chosen = body.get("gallery", [body.get("image")])
+    # Only an out-of-stock product may be listed without an image.
+    images = [""] if not body["stock"] and chosen in ([], [""]) else supplies_images.gallery(db, chosen)
     values = [pid, body.get("sku"), body.get("category"), body.get("name"), body.get("pack"),
               body.get("base"), images[0], "In stock" if body["stock"] else "Out of stock",
               body.get("visibility")]
@@ -332,7 +359,7 @@ def save_product(db, port, body):
                      (record[2], record[3], record[4], record[5], record[7], record[8], record[9])))
     changed = {k: [audit.clip(before.get(k)), audit.clip(v)] for k, v in after.items()
                if before.get(k) != v}
-    if before.get("image") != images[0] or ("gallery" in body and before.get("gallery") != images):
+    if before.get("image") != images[0] or ("gallery" in body and before.get("gallery") != [v for v in images if v]):
         changed["images"] = "changed"
     return dict(sku=record[1], new=body["isNew"], changed=changed)
 
@@ -343,25 +370,41 @@ def configure(db, user, port, action, body):
     if action == "settings":
         try:
             # Preserve independent switches when an older client updates only one.
-            saved = usd_settings(db.scalar(text("SELECT config FROM supplies_settings WHERE port_id=:pid"),
-                                           {"pid": pid}))
+            config = db.scalar(text("SELECT config FROM supplies_settings WHERE port_id=:pid"),
+                               {"pid": pid}) or {}
+            saved = port_settings(config)
             body = dict(body)
             if body.pop("revision", None) != settings_revision(saved):
                 raise HTTPException(409, "Settings " + CHANGED)
-            if body.get("currency", "USD") != "USD":
+            if body.pop("currency", "USD") != "USD":
                 raise HTTPException(422, "Supplies checkout is in USD.")
+            # Never let ₹200 silently become $200.
+            if (body.get("chargeCurrency", saved["chargeCurrency"]) != saved["chargeCurrency"]
+                    and not {"fee", "emergency"} <= body.keys()):
+                raise HTTPException(422, "Enter both delivery charges in the new currency.")
             values = Settings.model_validate({**saved, **body}).model_dump()
         except ValidationError as exc:
             raise HTTPException(422, exc.errors()[0]["msg"])
+        if values["autoRate"]:
+            if values["rate"] != saved["rate"]:
+                raise HTTPException(422, "Switch to manual pricing before editing the exchange rate.")
+            if saved["autoRate"] and "_fx" in config:
+                values["_fx"] = config["_fx"]
         if values["enabled"] and not strict_port_timezone(db, port_id=pid):
             raise HTTPException(409, "Configure the port time zone first.")
         if any(Decimal(str(values[k])).as_tuple().exponent < -2 for k in ("fee","emergency")):
             raise HTTPException(422, "Enter fees with at most two decimal places.")
+        # Manual settings retain the pre-Frankfurter JSON shape for rollback.
+        persisted = dict(values)
+        persisted["currency"] = persisted.pop("chargeCurrency")
+        for key in ("autoRate", "contactName", "contactPhone"):
+            if not values[key]:
+                persisted.pop(key)
         db.execute(text("""INSERT INTO supplies_settings(port_id, config) VALUES (:pid,CAST(:data AS jsonb))
-            ON CONFLICT(port_id) DO UPDATE SET config=EXCLUDED.config"""), {"pid": pid, "data": json.dumps(values)})
-        # The WhatsApp contact is recorded as changed, never by value.
-        return {"changed": {k: "changed" if k == "whatsapp" else [saved[k], values[k]]
-                            for k in values if saved[k] != values[k]}}
+            ON CONFLICT(port_id) DO UPDATE SET config=EXCLUDED.config"""), {"pid": pid, "data": json.dumps(persisted)})
+        # Contacts are recorded as changed, never by value.
+        return {"changed": {k: "changed" if k in ("whatsapp", "contactName", "contactPhone") else [saved[k], values[k]]
+                            for k in saved if saved[k] != values[k]}}
     if action == "product":
         return save_product(db, port, body)
     source = body.get("source")
@@ -406,7 +449,7 @@ def mutate(pid: int, action: str, body: dict, crew_assignment_id: Optional[int] 
         audited(db, user.id, pid, action, lambda: configure(db, user, port, action, body))
     else:
         paged = str(body.get("revision", "")).startswith("page:")
-        data = load(db, port, skus=[] if paged or action != "order" else None)
+        data = load(db, port, skus=[] if paged or action != "order" else None, admin=admin)
         if not admin and not data["enabled"]:
             raise HTTPException(403, "Supplies is disabled at this port.")
         receipt = action in ("order", "request")

@@ -326,3 +326,49 @@ def test_server_paging_search_scope_and_cross_page_checkout(env):
     assert read(search="FOREIGN")["products"] == []
     assert read(catalog_page=2)["catalog"]["total"] == 123
     assert read(search="none")["productCount"] == 123
+
+
+def test_auto_rate_preserves_old_orders_and_requires_cart_review(env, monkeypatch):
+    from app.services import supplies_fx
+
+    sql(env, """UPDATE supplies_settings SET config=config || '{"autoRate": true}' WHERE port_id=101""")
+    original = checkout(env)
+    first = place(env, original)
+    pending = checkout(env)
+    monkeypatch.setattr(supplies_fx, "fetch_rate", lambda today: (100, today.isoformat()))
+    supplies_fx.refresh_rates(env.engine)
+    assert place(env, original) == first
+    place(env, pending, 409)
+    fresh = checkout(env)
+    assert fresh["total"] == 1.85
+    place(env, fresh)
+    assert sql(env, """SELECT (pricing->>'rate')::float, (snapshot->>'total')::float
+                       FROM supplies_orders ORDER BY created_at""") == [(85, 2), (100, 1.85)]
+    port = env.client.get("/supplies").json()["ports"][0]
+    assert not {"rate", "fxStatus", "autoRate"}.intersection(port)
+
+
+@pytest.mark.parametrize("currency,standard,emergency", [
+    ("INR", (2.35, 0, 3.35), (2.35, 5.88, 9.23)),
+    ("USD", (200, 0, 201), (200, 500, 701)),
+])
+def test_owner_starting_charges_in_either_currency(env, currency, standard, emergency):
+    """200 standard, plus 500 for emergency, on a $1.00 item at 85 INR per USD."""
+    sql(env, """UPDATE supplies_settings SET config=CAST(:c AS jsonb) WHERE port_id=101""", c=json.dumps(
+        dict(enabled=True, currency=currency, rate=85, fee=200, emergency=500,
+             contactName="Port Desk", contactPhone="+911234567890")))
+    response = env.client.get("/supplies")
+    assert "Port Desk" not in response.text and "1234567890" not in response.text
+    port = response.json()["ports"][0]
+    entered = dict(currency="INR", fee=200, emergency=500) if currency == "INR" else None
+    assert port["currency"] == "USD" and port.get("charges") == entered
+    place(env, checkout(env))
+    body = checkout(env)
+    place(env, dict(body, urgent=True, delivery=orders.ASAP,
+                    total=float(Decimal(str(body["total"])) + Decimal(str(port["emergency"])))))
+    placed = [row[0] for row in sql(env, "SELECT snapshot FROM supplies_orders ORDER BY created_at")]
+    assert [(o["fee"], o["surcharge"], o["total"]) for o in placed] == [standard, emergency]
+    assert [o.get("charges") for o in placed] == [entered and dict(entered, emergency=0), entered]
+    # A later currency change never rewrites a placed order.
+    sql(env, """UPDATE supplies_settings SET config=config || '{"currency": "USD", "fee": 9}'""")
+    assert [o["fee"] for o in env.client.get("/supplies").json()["orders"]] == [standard[0]] * 2
