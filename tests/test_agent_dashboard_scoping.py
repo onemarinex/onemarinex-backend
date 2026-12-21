@@ -159,6 +159,29 @@ class AgentDashboardScopingTests(unittest.TestCase):
         self.assertEqual(card.ongoing_trips_count, stats.active_trips)
         self.assertEqual(card.crew_ashore_count, stats.crew_in_shore)
 
+    def test_active_vessels_match_vessel_management(self):
+        # The stored status stays "Active" after a ship sails, and the list used to stop at five.
+        from app.api.v1.routes_vessels import get_vessels
+        from app.db.models.vessel_call import VesselCall
+        agent, first = self.make_agent(live_trips=0, crew_ashore=0)
+        home = self.db.query(VesselCall).filter_by(vessel_id=first.id).one()
+        for days in (-1, 5, 5, 5, 5, 5, 5):
+            etd = datetime.utcnow() + timedelta(days=days)
+            ship = Vessel(agent_id=agent.id, name=_uniq("MV"), imo_number=_uniq("IMO"),
+                          vessel_type="Tanker", status="Active", etd=etd)
+            self.db.add(ship)
+            self.db.flush()
+            self.db.add(VesselCall(vessel_id=ship.id, vessel_name=ship.name, agency_id=home.agency_id,
+                                   port_id=home.port_id, port_name=home.port_name, status="IN_PORT",
+                                   started_at=datetime.utcnow() - timedelta(days=2), etd=etd))
+        self.db.flush()
+
+        dashboard = self.dashboard(agent)
+        managed = {v.id for v in get_vessels(current_user=agent, db=self.db)
+                   if v.status in ("Active", "Departing")}
+        self.assertEqual({v.id for v in dashboard.active_vessels}, managed)
+        self.assertEqual((len(managed), dashboard.stats.total_vessels), (7, 7))
+
     def test_active_trips_is_not_just_the_crew_ashore_count(self):
         # The original bug: active_trips = crew_in_shore, so the dashboard showed
         # the same number twice. Different values here prove they are independent.
@@ -207,7 +230,10 @@ class AgentDashboardScopingTests(unittest.TestCase):
 
     def test_departed_vessels_are_not_counted_as_active(self):
         agent, vessel = self.make_agent(live_trips=0, crew_ashore=0)
-        vessel.status = "Departed"
+        from app.db.models.vessel_call import VesselCall
+        call = self.db.query(VesselCall).filter_by(vessel_id=vessel.id).one()
+        # As recording a departure does: the call and the vessel change together.
+        call.status, call.ended_at, vessel.status = "SAILED", datetime.utcnow(), "Departed"
         self.db.flush()
 
         self.assertEqual(self.dashboard(agent).stats.total_vessels, 0)

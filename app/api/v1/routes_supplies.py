@@ -16,6 +16,7 @@ from app.api.v1.routes_crew import booking_port_for
 from app.api.v1.routes_ports import require_crew_port
 from app.db.models.port import Port
 from app.db.session import get_db
+from app.services import historical_context
 from app.services.historical_context import selected_assignment_for_profile
 from app.services.port_time import strict_port_timezone
 from app.services import supplies_audit as audit, supplies_orders as orders, supplies_images
@@ -67,20 +68,32 @@ def welfare_enabled(db, pid):
     return port_flags(db, pid)["welfare"]
 
 
+def crew_assignment(db, profile, crew_assignment_id=None):
+    """The current vessel assignment, or None for crew who have none.
+
+    A saved selection that has ended is ignored, unless another assignment is current.
+    """
+    try:
+        return selected_assignment_for_profile(db, profile, crew_assignment_id)
+    except ValueError as exc:
+        if historical_context.eligible_assignments_for_profile(db, profile):
+            raise HTTPException(409, str(exc))
+        return None
+
+
 def scope(db, user, crew_assignment_id=None):
     if user.role == "superadmin":
         return db.query(Port).filter(Port.is_active.is_(True)).order_by(Port.id).all()
     if user.role != "crew" or user.crew_profile is None:
         raise HTTPException(403, "Crew or Super Admin access required.")
     profile = user.crew_profile
-    try:
-        assignment = selected_assignment_for_profile(db, profile, crew_assignment_id)
-    except ValueError as exc:
-        raise HTTPException(409, str(exc))
-    if assignment is None or assignment.vessel_call is None:
-        raise HTTPException(409, "An active vessel assignment is required for Supplies.")
+    assignment = crew_assignment(db, profile, crew_assignment_id)
+    if assignment is None:
+        # Owner decision (21 Dec 2026): Supplies and Welfare need no vessel assignment. Use the port Home shows.
+        last = historical_context.last_assignment_for_profile(db, profile)
+        return [require_crew_port(db, port_value=historical_context.port_without_current_call(profile, last))]
     call = assignment.vessel_call
-    if call and call.port_id:
+    if call.port_id:
         return [require_crew_port(db, port_id=call.port_id)]
     return [require_crew_port(db, port_value=booking_port_for(profile, call, assignment))]
 
@@ -459,11 +472,11 @@ def mutate(pid: int, action: str, body: dict, crew_assignment_id: Optional[int] 
                 operation = str(UUID(str(body.get("operation"))))
             except ValueError:
                 raise HTTPException(422, "Update your Supplies session and try again.")
-            assignment = selected_assignment_for_profile(db, user.crew_profile, crew_assignment_id)
-            call = assignment.vessel_call
-            if call.port_id and call.port_id != pid:
+            assignment = crew_assignment(db, user.crew_profile, crew_assignment_id)
+            call = assignment and assignment.vessel_call
+            if call and call.port_id and call.port_id != pid:
                 raise HTTPException(409, "Port changed. Refresh and review your order.")
-            fingerprint = revision([pid, call.id, action, body])
+            fingerprint = revision([pid, call and call.id, action, body])
             prior = db.execute(text("""SELECT fingerprint, result FROM supplies_receipts
                                       WHERE user_id=:uid AND operation=:op"""),
                                dict(uid=user.id, op=operation)).first()
@@ -483,8 +496,11 @@ def mutate(pid: int, action: str, body: dict, crew_assignment_id: Optional[int] 
                     raise HTTPException(409, "Products changed. Review your cart again.")
             elif action == "order" and body.get("revision") != revision(data):
                 raise HTTPException(409, "Prices or delivery changed. Review your cart again.")
-            data["voyage"] = dict(call=call.id, vessel=call.vessel_name, imo=call.imo_number,
-                                   port=port.name, agency=call.agency_name or "Other")
+            if call:
+                data["voyage"] = dict(call=call.id, vessel=call.vessel_name, imo=call.imo_number,
+                                       port=port.name, agency=call.agency_name or "Other")
+            else:
+                data["statedVessel"] = user.crew_profile.vessel or ""
         # The operator must have seen the currency and settings this quote is saved under.
         if action == "quote" and (body.get("currency") != data["currency"]
                                   or body.get("settingsRevision") != settings_revision(data)):
