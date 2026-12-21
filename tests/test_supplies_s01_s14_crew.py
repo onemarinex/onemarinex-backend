@@ -372,3 +372,34 @@ def test_owner_starting_charges_in_either_currency(env, currency, standard, emer
     # A later currency change never rewrites a placed order.
     sql(env, """UPDATE supplies_settings SET config=config || '{"currency": "USD", "fee": 9}'""")
     assert [o["fee"] for o in env.client.get("/supplies").json()["orders"]] == [standard[0]] * 2
+
+
+# Owner decision 21 Dec 2026: no vessel assignment needed ------------------------------
+
+def test_unassigned_crew_can_request_accept_a_quote_and_order(env, monkeypatch):
+    # The request is made on a vessel; the call then ends before the quote is accepted.
+    asked = env.client.post("/supplies/101/actions/request", json=dict(
+        name="USB-C cable", qty=1, details="1 m", instructions="Ring the gate", operation=str(uuid4()))).json()
+    unassigned = SimpleNamespace(id=1, role="crew", name="Owner", crew_profile=SimpleNamespace(vessel="MV Test"))
+    env.actor["user"] = unassigned
+    monkeypatch.setattr(routes, "selected_assignment_for_profile", lambda db, profile, cid=None: None)
+
+    body = checkout(env)
+    placed = place(env, body)
+    assert place(env, body) == placed  # retry protection works without a call
+    later = env.client.post("/supplies/101/actions/request", json=dict(
+        name="Adapter", qty=1, details="", instructions="Leave at gate", operation=str(uuid4()))).json()
+
+    sql(env, "UPDATE supplies_requests SET details = details || CAST(:data AS jsonb) WHERE id=:id",
+        id=asked["id"], data=json.dumps(dict(status="Quoted", quote=4, currency="USD")))
+    port = env.client.get("/supplies").json()["ports"][0]
+    accepted = place(env, dict(requestId=asked["id"], revision=port["revision"], total=4 + port["fee"],
+                               currency="USD", urgent=False, delivery=port["delivery"], operation=str(uuid4())))
+
+    env.actor["user"] = ADMIN
+    seen = env.client.get("/supplies").json()
+    rows = {o["id"]: o for o in seen["orders"]}
+    assert rows[placed["id"]]["statedVessel"] == "MV Test" and "voyage" not in rows[placed["id"]]
+    assert rows[accepted["id"]]["instructions"] == "Ring the gate"
+    request = next(r for r in seen["requests"] if r["id"] == later["id"])
+    assert request["statedVessel"] == "MV Test" and request["instructions"] == "Leave at gate"

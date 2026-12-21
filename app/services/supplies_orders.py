@@ -261,7 +261,8 @@ def _order(db, port, actor, customer, body):
         request = _get_request(db, port["id"], actor, request_id)
         if body.get("items") or request["status"] != "Quoted" or request["currency"] != currency:
             raise HTTPException(409, "This quote is not available for checkout.")
-        if request.get("voyage") and request["voyage"]["call"] != port.get("voyage", {}).get("call"):
+        # Crew whose call has ended may still accept a quote made during it.
+        if request.get("voyage") and port.get("voyage") and request["voyage"]["call"] != port["voyage"]["call"]:
             raise HTTPException(409, "This request belongs to a different vessel call.")
         # A quote covers the requested quantity as a whole. Never add markup again.
         lines = [{"name": request["name"], "qty": request["qty"], "price": _amount(request["quote"])}]
@@ -289,10 +290,12 @@ def _order(db, port, actor, customer, body):
         snapshot["charges"] = dict(entered, emergency=entered["emergency"] if urgent else 0)
     if port.get("voyage"):
         snapshot["voyage"] = port["voyage"]
-        if request_id:
-            snapshot["requestId"] = request_id
-            snapshot["requirements"] = request.get("details", "")
-            snapshot["instructions"] = request.get("instructions", "")
+    elif "statedVessel" in port:
+        snapshot["statedVessel"] = port["statedVessel"]
+    if request_id:
+        snapshot["requestId"] = request_id
+        snapshot["requirements"] = request.get("details", "")
+        snapshot["instructions"] = request.get("instructions", "")
     pricing = {k: port[k] for k in ("rate", "roundUp", "multiplier", "fee", "percent", "emergency", "timezone")}
     db.execute(text("""INSERT INTO supplies_orders
                       (id,port_id,user_id,request_id,snapshot,pricing,otp_nonce,otp_verifier)
@@ -389,16 +392,18 @@ def act(db, port: dict, user_id: int, customer: str, admin: bool, action: str, b
                        qty=_quantity(body.get("qty")), details=_string(body.get("details", ""), 2000, False),
                        status="Pending")
         if port.get("voyage"):
-            from app.services.supplies_images import store, public_image_url
             details["voyage"] = port["voyage"]
-            details["instructions"] = _string(body.get("instructions", ""), 2000, False)
-            if body.get("referenceUrl"):
-                try:
-                    details["referenceUrl"] = public_image_url(body["referenceUrl"])
-                except ValueError:
-                    raise HTTPException(422, "Provide a valid public HTTPS product reference.")
-            if body.get("referenceImage"):
-                details["referenceImage"] = store(db, body["referenceImage"], True)
+        elif "statedVessel" in port:
+            details["statedVessel"] = port["statedVessel"]
+        from app.services.supplies_images import store, public_image_url
+        details["instructions"] = _string(body.get("instructions", ""), 2000, False)
+        if body.get("referenceUrl"):
+            try:
+                details["referenceUrl"] = public_image_url(body["referenceUrl"])
+            except ValueError:
+                raise HTTPException(422, "Provide a valid public HTTPS product reference.")
+        if body.get("referenceImage"):
+            details["referenceImage"] = store(db, body["referenceImage"], True)
         db.execute(text("""INSERT INTO supplies_requests(id,port_id,user_id,details)
                            VALUES (:key,:port,:owner,CAST(:data AS jsonb))"""),
                    {"key": key, "port": port_id, "owner": user_id, "data": json.dumps(details)})

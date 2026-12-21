@@ -4,7 +4,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import cast, String, func, or_, text
 from sqlalchemy.exc import IntegrityError
 from typing import List, Optional
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import logging
 import re
@@ -1059,7 +1059,10 @@ def update_crew_profile(
         update_data["rank"] = normalize_rank(update_data["rank"])
     for field, value in update_data.items():
         setattr(profile, field, value)
-        
+    if update_data.get("current_port"):
+        # Picking the same port again is still a fresh answer to "where are you?".
+        profile.updated_at = datetime.now(timezone.utc)
+
     _audit_profile_identity(db, profile, current_user, before_identity, reason="Crew self-service profile correction")
     # F05-07: a profile edit never issues or changes an HPID.
 
@@ -1081,7 +1084,7 @@ def get_crew_profile(
     if not profile:
         raise HTTPException(status_code=404, detail="Crew profile not found")
         
-    from app.services.historical_context import selected_assignment_for_profile
+    from app.services.historical_context import port_without_current_call, selected_assignment_for_profile
 
     try:
         assignment = selected_assignment_for_profile(
@@ -1103,14 +1106,8 @@ def get_crew_profile(
     from app.services.shore_leave_eligibility import shore_leave_decision
     from app.services.vessel_lifecycle import call_is_current, effective_vessel_status
     if assignment is None:
-        from app.db.models.crew_assignment import CrewAssignment
-        from app.db.models.vessel_call import VesselCall
-        previous = db.query(CrewAssignment).join(VesselCall).filter(
-            CrewAssignment.crew_profile_id == profile.id,
-        )
-        if profile.selected_vessel_id:
-            previous = previous.filter(VesselCall.vessel_id == profile.selected_vessel_id)
-        assignment = previous.order_by(CrewAssignment.started_at.desc(), CrewAssignment.id.desc()).first()
+        from app.services.historical_context import last_assignment_for_profile
+        assignment = last_assignment_for_profile(db, profile)
     if assignment is None:
         # No assignment, so the card turns on the vessel they chose. An agency
         # runs it and has not added them yet — PENDING, and waiting on someone
@@ -1162,7 +1159,7 @@ def get_crew_profile(
     return output.model_copy(update={
         "hpid": assignment.public_ref,
         "sos_email": assignment.emergency_email,
-        "current_port": call.port_name,
+        "current_port": call.port_name if current else port_without_current_call(profile, assignment),
         "vessel": call.vessel_name,
         "vessel_imo": call.imo_number,
         "vessel_type": vessel.vessel_type if vessel else None,

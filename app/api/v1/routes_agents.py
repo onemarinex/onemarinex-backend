@@ -295,17 +295,19 @@ def get_dashboard_data(
     # 1. Stats
     vessel_ids, crew_profile_ids = _agent_scope(db, current_user.id)
     vessels_query = db.query(Vessel).filter(Vessel.agent_id == current_user.id, Vessel.id.in_(vessel_ids))
-    total_vessels = vessels_query.filter(
-        Vessel.status.in_(["Active", "Departing"])
-    ).count()
+    # In port now, decided exactly as Vessel Management does. The stored status
+    # is never updated when a departure time passes.
+    from app.api.v1.routes_vessels import vessel_out
+    vessel_status = {v.id: vessel_out(v).status for v in vessels_query}
+    active_vessels_list = [
+        v for v in vessels_query.order_by(Vessel.id) if vessel_status[v.id] in ("Active", "Departing")
+    ]
+    total_vessels = len(active_vessels_list)
 
     # Vessels this week (simple approach: created in last 7 days)
     from datetime import timedelta
     seven_days_ago = datetime.utcnow() - timedelta(days=7)
     vessels_this_week = vessels_query.filter(Vessel.created_at >= seven_days_ago).count()
-
-    # Active Vessels (Active + Departing — still in port)
-    active_vessels_list = vessels_query.filter(Vessel.status.in_(["Active", "Departing"])).limit(5).all()
 
     # Every tile below is limited to this agent's own ships. Anything unscoped
     # reports the whole platform's activity, which is what made Crew Ashore and
@@ -478,7 +480,7 @@ def get_dashboard_data(
                 id=v.id,
                 name=v.name,
                 imo_number=v.imo_number,
-                status=v.status,
+                status=vessel_status[v.id],
                 ongoing_trips_count=ongoing_trips,
                 crew_ashore_count=crew_ashore,
                 crew_ashore_unknown_seats=ashore.unknown_seats,

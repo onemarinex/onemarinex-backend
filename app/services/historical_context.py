@@ -575,6 +575,33 @@ def selected_assignment_for_profile(
     return None
 
 
+def last_assignment_for_profile(db: Session, profile: CrewProfile) -> Optional[CrewAssignment]:
+    """The newest assignment, current or ended, on the vessel this person last chose."""
+    previous = db.query(CrewAssignment).join(VesselCall).filter(
+        CrewAssignment.crew_profile_id == profile.id,
+    )
+    if profile.selected_vessel_id:
+        previous = previous.filter(VesselCall.vessel_id == profile.selected_vessel_id)
+    return previous.order_by(CrewAssignment.started_at.desc(), CrewAssignment.id.desc()).first()
+
+
+def port_without_current_call(profile: CrewProfile, last: Optional[CrewAssignment]) -> Optional[str]:
+    """Where crew with no current vessel call are: the port they picked since the last one, or its port."""
+    from app.services.vessel_lifecycle import _aware_utc
+
+    own = (profile.current_port or "").strip() or None
+    call = last and last.vessel_call
+    if not call or not call.port_name:
+        return own
+    ended = [t for t in (last.ended_at, last.signed_off_at, call.ended_at) if t] or [
+        t for t in (call.etd, call.vessel and call.vessel.etd) if t]
+    # shortcut: any profile edit moves updated_at; add a port-chosen timestamp if that proves too loose.
+    picked = _aware_utc(profile.updated_at)
+    if own and picked and ended and picked > min(map(_aware_utc, ended)):
+        return own
+    return call.port_name
+
+
 def unique_current_manifest_for_profile(
     db: Session, profile: Optional[CrewProfile]
 ) -> Optional[VesselCrew]:
