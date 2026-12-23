@@ -59,10 +59,11 @@ def shore_leave_decision(db, assignment, *, call=None, now=None, lock_pass=False
         return ShoreLeaveDecision(False, "NO_ACTIVE_CALL", "No active port call is available. Select your current vessel or contact your agent.")
     if assignment is not None and (
         assignment.ended_at is not None or assignment.signed_off_at is not None
-        or assignment.pending_join
         or (_aware_utc(assignment.started_at) and _aware_utc(assignment.started_at) > current)
     ):
         return ShoreLeaveDecision(False, "NOT_ELIGIBLE", "This vessel assignment is no longer active.")
+    # Founder rule (22 Dec 2026): planned incoming crew follow the agent's eligibility
+    # before sign-on is confirmed. Booking never confirms boarding.
     if assignment is not None and not is_agent_attested(assignment.source):
         # An unmanaged source cannot bypass a call actually run by an agency.
         agency = (call.agency_name or call.vessel.agency_name or "").strip().lower()

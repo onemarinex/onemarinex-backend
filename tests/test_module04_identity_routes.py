@@ -104,6 +104,7 @@ class _RouteBase(unittest.TestCase):
         response = self.client.post("/api/v1/agents/crew/sign-on", json={
             "vessel_id": self.vessel.id, "crew_name": "Joining Crew",
             "passport_number": passport, "nationality": nationality, "rank": "oiler",
+            "confirmed": True,
         })
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()

@@ -1,10 +1,12 @@
 from app.services.agent_ports import agent_call_port_filter, require_agent_vessel_port, verified_agent_for_voyage
+from app.services.call_actuals import CallActualIn, DepartureIn, record_actual
 from app.services.collection_pages import page_all
 from datetime import datetime, timedelta, timezone
 from typing import List, Literal, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from pydantic import BaseModel
 from sqlalchemy import and_, func, or_
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app.db.session import get_db
 from app.db.models.vessel import Vessel
@@ -52,6 +54,8 @@ class CrewMemberIn(BaseModel):
     status: Optional[str] = "Pending"
     shore_pass_eligible: Optional[bool] = False
     shore_pass_valid_upto: Optional[datetime] = None
+    # The agent's explicit decision to add back someone who signed off from this call.
+    rejoin: bool = False
 
 class CrewMemberOut(BaseModel):
     # Assignment-only joins have no editable manifest row.
@@ -67,7 +71,9 @@ class CrewMemberOut(BaseModel):
     status: str
     shore_pass_eligible: bool
     shore_pass_valid_upto: Optional[datetime] = None
-    
+    # Set by Add crew when this person was already on the active list.
+    already_active: bool = False
+
     class Config:
         from_attributes = True
 
@@ -343,42 +349,40 @@ def _existing_manifest_for_add(
     return passport_match or hpid_match
 
 
-def _sync_assignment_eligibility(db: Session, vessel: Vessel, crew: VesselCrew) -> bool:
-    """Carry a manifest eligibility change onto the active crew assignment.
-
-    Eligibility is stored twice: on the manifest row the vessel screen edits,
-    and on the crew assignment that operational reports and the booking check
-    read. Manifest upload and manual crew creation already write both. The
-    eligibility toggle and the general crew edit wrote only the manifest, so an
-    agent could mark eight crew eligible, see eight on the vessel page, and have
-    the report still see whoever the last upload had flagged.
-
-    Returns whether an assignment was found and updated. A vessel between calls
-    has none, and that is not an error — the next call's assignment is built
-    from the manifest, which now holds the corrected value.
-    """
+def _open_assignment_of(db: Session, vessel: Vessel, crew: VesselCrew) -> Optional[CrewAssignment]:
+    """The active membership behind a manifest row; a vessel between calls has none."""
     from app.services.historical_context import active_vessel_call
 
     call = active_vessel_call(db, vessel)
     if call is None:
-        return False
-
+        return None
     clauses = [CrewAssignment.vessel_crew_id == crew.id]
     if crew.hp_id and crew.hp_id.strip():
         # Older assignments predate vessel_crew_id being carried across.
         clauses.append(
             func.upper(func.trim(CrewAssignment.hpid)) == crew.hp_id.strip().upper()
         )
-
-    assignment = (
+    return (
         db.query(CrewAssignment)
         .filter(
             CrewAssignment.vessel_call_id == call.id,
             CrewAssignment.ended_at.is_(None),
             or_(*clauses),
         )
+        .order_by((CrewAssignment.vessel_crew_id == crew.id).desc())
         .first()
     )
+
+
+def _sync_assignment_eligibility(db: Session, vessel: Vessel, crew: VesselCrew) -> bool:
+    """Carry a manifest eligibility change onto the active crew assignment.
+
+    Eligibility is stored twice: on the manifest row the vessel screen edits,
+    and on the crew assignment that operational reports and the booking check
+    read, so every edit must write both. Returns whether an assignment existed;
+    without one, the next call's assignment is built from the manifest.
+    """
+    assignment = _open_assignment_of(db, vessel, crew)
     if assignment is None:
         return False
     assignment.shore_pass_eligible = bool(crew.shore_pass_eligible)
@@ -391,6 +395,7 @@ def _assignment_for_added_crew(
     crew: VesselCrew,
     *,
     profile: Optional[CrewProfile],
+    rejoin: bool = False,
 ) -> CrewAssignment:
     """Return/create the one active membership for this person and call."""
 
@@ -468,12 +473,14 @@ def _assignment_for_added_crew(
             "another manifest entry"
         )
 
-    assignment = assignment_for_manifest(db, vessel, crew, profile=profile)
-    if assignment is None:  # Defensive; the active call was resolved above.
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Unable to create an active crew assignment for this vessel",
-        )
+    assignment = assignment_for_manifest(db, vessel, crew, profile=profile, rejoin=rejoin)
+    if assignment is None:
+        # The active call was resolved above, so only a confirmed sign-off is left.
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail={
+            "code": "SIGNED_OFF_ON_CALL",
+            "message": f"{crew.name} signed off from this port call. "
+                       "Choose Add back to start a new assignment; the earlier sign-off stays in history.",
+        })
     if held and assignment.id != held[0].id:  # Defensive: adopt exactly that row.
         raise _add_crew_conflict(
             "This crew identity is already assigned to the vessel call through "
@@ -1483,6 +1490,7 @@ def get_crew_manifest(vessel_id: int, current_user: User = Depends(get_current_u
         result.append(CrewMemberOut.model_validate(member).model_copy(update={
             "reference": assignment.public_ref if assignment else None,
             "assignment_id": assignment.id if assignment else None,
+            **({"status": "Mapped" if assignment.crew_profile_id else "Pending"} if assignment else {}),
         }))
     for row in current.joins:
         result.append(CrewMemberOut(
@@ -1576,6 +1584,22 @@ def add_crew_member(vessel_id: int, body: CrewMemberIn, current_user: User = Dep
         generated_hpid=generated_hpid,
         proposed_identity=proposed_identity,
     )
+    from types import SimpleNamespace
+    from app.services import crew_movement
+    from app.services.historical_context import active_vessel_call, signed_off_assignment, unexpired_eligibility
+
+    already_active, previous = False, None
+    call = active_vessel_call(db, vessel)
+    if call is not None:
+        active = crew_movement.assignment_on_call_for_passport(
+            db, vessel_call_id=call.id, passport_number=passport_number, nationality=nationality)
+        already_active = active is not None and active.movement_status == "ONBOARD" and (
+            crew is None or active.vessel_crew_id == crew.id)
+        if active is None and body.rejoin:
+            previous = signed_off_assignment(db, call.id, SimpleNamespace(
+                id=crew.id if crew else None, passport_number=passport_number, nationality=nationality))
+    # Read before the manifest row, which the old membership shares, is changed.
+    inherited = unexpired_eligibility(db, previous)
     if crew is not None:
         if not _same_manifest_identity(
             crew,
@@ -1604,7 +1628,7 @@ def add_crew_member(vessel_id: int, body: CrewMemberIn, current_user: User = Dep
         # Mapping is server-owned and may legitimately change from Pending to
         # Mapped after the crew member creates an account.
         crew.status = "Mapped" if profile else "Pending"
-        if body.shore_pass_eligible is not None:
+        if body.shore_pass_eligible is not None and "shore_pass_eligible" in body.model_fields_set:
             crew.shore_pass_eligible = body.shore_pass_eligible
         if body.shore_pass_valid_upto is not None:
             crew.shore_pass_valid_upto = body.shore_pass_valid_upto
@@ -1631,7 +1655,11 @@ def add_crew_member(vessel_id: int, body: CrewMemberIn, current_user: User = Dep
     agency_name = vessel.agency_name
     if not agency_name and vessel.agent and hasattr(vessel.agent, "agent_profile") and vessel.agent.agent_profile:
         agency_name = vessel.agent.agent_profile.agency_name
-    assignment = _assignment_for_added_crew(db, vessel, crew, profile=profile)
+    if previous is not None and "shore_pass_eligible" not in body.model_fields_set:
+        crew.shore_pass_eligible = inherited
+    assignment = _assignment_for_added_crew(db, vessel, crew, profile=profile, rejoin=previous is not None)
+    if previous is not None:
+        crew_movement._audit_movement(db, assignment, current_user, "SIGN_ON", assignment.signed_on_at)
     assignment.shore_pass_eligible = bool(crew.shore_pass_eligible)
     _ensure_crew_shore_pass(
         db,
@@ -1645,7 +1673,7 @@ def add_crew_member(vessel_id: int, body: CrewMemberIn, current_user: User = Dep
     _refresh_vessel_crew_count(db, vessel)
     db.commit()
     db.refresh(crew)
-    return _roster_members(db, [crew])[0]
+    return _roster_members(db, [crew])[0].model_copy(update={"already_active": already_active, "assignment_id": assignment.id})
 
 @router.patch("/{vessel_id}/crew/{crew_id}/eligibility", response_model=CrewMemberOut)
 def update_crew_eligibility(
@@ -1754,6 +1782,188 @@ class CrewMemberUpdate(BaseModel):
     shore_pass_eligible: Optional[bool] = None
     shore_pass_valid_upto: Optional[datetime] = None
 
+def _editable_vessel(db: Session, vessel_id: int, user: User) -> Vessel:
+    if user.role not in {"agent", "superadmin"}:
+        raise HTTPException(status_code=403, detail="Only agents or superadmins can update crew members")
+    query = db.query(Vessel).filter(Vessel.id == vessel_id)
+    if user.role == "agent":
+        query = query.filter(Vessel.agent_id == user.id)
+    vessel = query.with_for_update().first()
+    if not vessel:
+        raise HTTPException(status_code=404, detail="Vessel not found or unauthorized")
+    require_agent_vessel_port(db, user, vessel)
+    return vessel
+
+
+def _edit_crew(db: Session, vessel: Vessel, body: CrewMemberUpdate, actor: User,
+               crew: Optional[VesselCrew], assignment: Optional[CrewAssignment]) -> None:
+    """Apply one edit to a manifest row and its active membership together."""
+    current = crew or assignment
+    passport, nationality = current.passport_number, current.nationality
+    if body.nationality is not None:
+        try:
+            nationality = normalize_nationality(body.nationality, strict=True)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if body.passport_number is not None and (
+        normalize_passport_number(body.passport_number) != normalize_passport_number(passport)
+    ):
+        try:
+            passport = validate_passport_number(body.passport_number)
+        except CrewIdentityConflict as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    # Compared with the membership too, so re-saving repairs a row an older edit left behind.
+    changed = any(
+        normalize_passport_number(row.passport_number) != normalize_passport_number(passport)
+        or normalize_nationality(row.nationality, strict=False) != normalize_nationality(nationality, strict=False)
+        for row in (crew, assignment) if row is not None
+    )
+    if changed:
+        _correct_identity(db, vessel, crew, assignment, passport, nationality, body.name, actor)
+
+    rows = [row for row in (crew, assignment) if row is not None]
+    name = " ".join((body.name or "").split())
+    for row in rows:
+        if name:
+            setattr(row, "name" if row is crew else "crew_name", name)
+        if body.rank is not None:
+            row.rank = normalize_rank(body.rank) or row.rank
+        if body.shore_pass_eligible is not None:
+            row.shore_pass_eligible = body.shore_pass_eligible
+    if body.shore_pass_valid_upto is not None:
+        if crew is None:
+            raise HTTPException(422, "Set the vessel's shore-pass date; incoming crew get their own date after sign-on.")
+        crew.shore_pass_valid_upto = body.shore_pass_valid_upto
+
+
+def _correct_identity(db, vessel, crew, assignment, passport, nationality, name, actor) -> None:
+    from app.db.models.shipping_company import CompanyAuditEvent
+    from app.services.historical_context import active_vessel_call
+
+    current = crew or assignment
+    name = name or (crew.name if crew is not None else assignment.crew_name)
+    key = normalize_passport_number(passport)
+    if not key:
+        raise HTTPException(422, "Enter the passport number")
+
+    def same_person(row):
+        return (row is not None and normalize_passport_number(row.passport_number) == key
+                and normalize_nationality(row.nationality, strict=False) == normalize_nationality(nationality, strict=False))
+
+    call = assignment.vessel_call if assignment is not None else active_vessel_call(db, vessel)
+    call_rows = db.query(CrewAssignment).filter(CrewAssignment.vessel_call_id == call.id).all() if call else []
+    other = [row for row in call_rows if row is not assignment and same_person(row)]
+    if any(row.ended_at is None for row in other):
+        raise _add_crew_conflict("This passport is already on this vessel's active crew list. No change was made.")
+    if any(row.signed_off_at is not None for row in other):
+        raise _add_crew_conflict(
+            "This passport belongs to someone who signed off from this port call. "
+            "Remove this entry, then add the correct passport and choose Add back.")
+    if any(row is not crew and same_person(row) for row in db.query(VesselCrew).filter(VesselCrew.vessel_id == vessel.id)):
+        raise _add_crew_conflict("Another entry on this vessel already has this passport. No change was made.")
+
+    profile = _resolve_profile_or_queue_conflict(
+        db, operation="CREW_EDIT", vessel=vessel, passport_number=key, nationality=nationality,
+        name=name, rank=current.rank, generated_hpid=None,
+    )
+    linked = assignment.crew_profile_id if assignment is not None else None
+    if linked is not None and (profile is None or profile.id != linked):
+        message = ("This crew entry is linked to a registered HeyPorts account with a different passport. "
+                   "It was sent to HeyPorts for review; no change was made.")
+        persist_identity_conflict(
+            db, operation="CREW_EDIT", vessel_id=vessel.id, passport_number=key, message=message,
+            proposed_identity={"name": name, "rank": current.rank, "nationality": nationality, "passport_number": key})
+        raise _add_crew_conflict(message)
+    if profile is not None and any(
+        row.ended_at is None and row.crew_profile_id == profile.id for row in call_rows if row is not assignment
+    ):
+        raise _add_crew_conflict("This crew account is already on this vessel's active crew list. No change was made.")
+
+    before = {"passport_number": current.passport_number, "nationality": current.nationality, "crew_profile_id": linked}
+    for row in (crew, assignment):
+        if row is not None:
+            row.passport_number, row.nationality = key, nationality
+    if crew is not None:
+        crew.status = "Mapped" if profile else "Pending"
+    if assignment is not None and profile is not None:
+        assignment.crew_profile_id = profile.id
+        db.query(ShorePass).filter(
+            ShorePass.crew_assignment_id == assignment.id, ShorePass.crew_profile_id.is_(None),
+        ).update({ShorePass.crew_profile_id: profile.id}, synchronize_session="fetch")
+    db.add(CompanyAuditEvent(
+        actor_user_id=actor.id, action="CREW_IDENTITY_CORRECTED",
+        target_type="crew_assignment" if assignment is not None else "vessel_crew",
+        target_id=(assignment or crew).id, before_state=before, reason="Crew details edited in Vessel Management",
+        after_state={"passport_number": key, "nationality": nationality,
+                     "crew_profile_id": profile.id if profile else None}))
+
+
+def _manifest_row_for_join(db: Session, vessel: Vessel, assignment: CrewAssignment) -> VesselCrew:
+    """Give a signed-on person the manifest row Vessel Management edits.
+
+    The row is linked to the existing membership, so the person, their reference
+    and the crew count stay the same.
+    """
+    passport = normalize_passport_number(assignment.passport_number)
+    nationality = normalize_nationality(assignment.nationality, strict=False)
+    crew = next((row for row in db.query(VesselCrew).filter(VesselCrew.vessel_id == vessel.id)
+                 if passport and normalize_passport_number(row.passport_number) == passport
+                 and normalize_nationality(row.nationality, strict=False) == nationality), None)
+    if crew is None:
+        crew = VesselCrew(vessel_id=vessel.id, hp_id=assignment.hpid, passport_number=assignment.passport_number)
+        db.add(crew)
+    crew.name, crew.rank, crew.nationality = assignment.crew_name, assignment.rank or "other", assignment.nationality
+    crew.shore_pass_eligible = bool(assignment.shore_pass_eligible)
+    crew.status = "Mapped" if assignment.crew_profile_id else "Pending"
+    db.flush()
+    assignment.vessel_crew_id = crew.id
+    db.flush()
+    return crew
+
+
+def _commit_crew_edit(db: Session) -> None:
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise _add_crew_conflict("This crew list changed while you were editing. Refresh and try again.") from exc
+
+
+@router.patch("/{vessel_id}/crew/assignments/{assignment_id}", response_model=CrewMemberOut)
+def update_assigned_crew(
+    vessel_id: int,
+    assignment_id: int,
+    body: CrewMemberUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Edit crew who came through sign-on and have no manifest row yet."""
+    from app.services.historical_context import active_vessel_call
+
+    vessel = _editable_vessel(db, vessel_id, current_user)
+    call = active_vessel_call(db, vessel, create=False)
+    assignment = db.query(CrewAssignment).filter(
+        CrewAssignment.id == assignment_id,
+        CrewAssignment.vessel_call_id == (call.id if call else None),
+        CrewAssignment.ended_at.is_(None),
+    ).with_for_update().first()
+    if assignment is None or assignment.movement_status not in {"INCOMING", "ONBOARD"}:
+        raise HTTPException(status_code=404, detail="Crew member not found on this vessel's current port call")
+    crew = assignment.vessel_crew
+    if crew is None and assignment.movement_status == "ONBOARD":
+        crew = _manifest_row_for_join(db, vessel, assignment)
+    _edit_crew(db, vessel, body, current_user, crew, assignment)
+    _refresh_vessel_crew_count(db, vessel)
+    _commit_crew_edit(db)
+    return CrewMemberOut(
+        id=crew.id if crew else None, assignment_id=assignment.id, name=assignment.crew_name,
+        rank=assignment.rank or "", nationality=assignment.nationality, reference=assignment.public_ref,
+        passport_number=assignment.passport_number, shore_pass_eligible=assignment.shore_pass_eligible,
+        shore_pass_valid_upto=crew.shore_pass_valid_upto if crew else None,
+        status="Mapped" if assignment.crew_profile_id else "Pending",
+    )
+
+
 @router.patch("/{vessel_id}/crew/{crew_id}", response_model=CrewMemberOut)
 def update_crew_member(
     vessel_id: int,
@@ -1762,44 +1972,29 @@ def update_crew_member(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    if current_user.role == "agent":
-        vessel = db.query(Vessel).filter(Vessel.id == vessel_id, Vessel.agent_id == current_user.id).first()
-        if not vessel:
-            raise HTTPException(status_code=404, detail="Vessel not found or unauthorized")
-    elif current_user.role == "superadmin":
-        vessel = db.query(Vessel).filter(Vessel.id == vessel_id).first()
-        if not vessel:
-            raise HTTPException(status_code=404, detail="Vessel not found")
-    else:
-        raise HTTPException(status_code=403, detail="Only agents or superadmins can update crew members")
-
-    require_agent_vessel_port(db, current_user, vessel)
+    vessel = _editable_vessel(db, vessel_id, current_user)
     crew = db.query(VesselCrew).filter(VesselCrew.id == crew_id, VesselCrew.vessel_id == vessel.id).first()
     if not crew:
         raise HTTPException(status_code=404, detail="Crew member not found on this vessel")
-    
-    if body.name is not None:
-        crew.name = body.name
-    if body.rank is not None:
-        crew.rank = normalize_rank(body.rank) or crew.rank
-    if body.nationality is not None:
-        try:
-            crew.nationality = normalize_nationality(body.nationality, strict=True)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-    if body.passport_number is not None:
-        crew.passport_number = body.passport_number.strip().upper()
-    if body.shore_pass_eligible is not None:
-        crew.shore_pass_eligible = body.shore_pass_eligible
-    if body.shore_pass_valid_upto is not None:
-        crew.shore_pass_valid_upto = body.shore_pass_valid_upto
-
-    if body.shore_pass_eligible is not None:
-        _sync_assignment_eligibility(db, vessel, crew)
-
-    db.commit()
+    assignment = _open_assignment_of(db, vessel, crew)
+    _edit_crew(db, vessel, body, current_user, crew, assignment)
+    _commit_crew_edit(db)
     db.refresh(crew)
-    return _roster_members(db, [crew])[0]
+    return _roster_members(db, [crew])[0].model_copy(update={"assignment_id": assignment.id if assignment else None})
+
+
+@router.post("/{vessel_id}/departure")
+def record_departure(vessel_id: int, body: DepartureIn, current_user: User = Depends(get_current_user),
+                     db: Session = Depends(get_db)):
+    """The vessel's own agent confirms it has sailed; this, not ETD, ends the port call."""
+    from app.services.vessel_lifecycle import operational_call
+
+    if current_user.role != "agent":
+        raise HTTPException(status_code=403, detail="Only the vessel's agent can record departure here")
+    call = operational_call(_agent_vessel_or_404(db, vessel_id, current_user))
+    if call is None:
+        raise HTTPException(status_code=409, detail="This vessel has no port call.")
+    return record_actual(db, call.id, CallActualIn(event="ATD", **body.model_dump()), current_user)
 
 
 @router.delete("/{vessel_id}/assignment", response_model=RosterUnlinkOut)

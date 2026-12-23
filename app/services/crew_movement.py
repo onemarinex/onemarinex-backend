@@ -164,6 +164,11 @@ def sign_on(
         db.flush()
         return existing
 
+    from types import SimpleNamespace
+    from app.services.historical_context import signed_off_assignment, unexpired_eligibility
+    previous = signed_off_assignment(db, call.id, SimpleNamespace(
+        id=None, passport_number=passport_number, nationality=nationality))
+
     assignment = CrewAssignment(
         vessel_call_id=call.id,
         # §8: left null until the person registers and is safely linked.
@@ -175,7 +180,8 @@ def sign_on(
         hpid=None,
         public_ref=issue_assignment_ref(db),
         passport_number=normalize_passport_number(passport_number),
-        shore_pass_eligible=bool(shore_pass_eligible),
+        # Founder rule (22 Dec 2026): a rejoin keeps eligibility whose validity has not expired.
+        shore_pass_eligible=bool(shore_pass_eligible) or unexpired_eligibility(db, previous),
         source=assignment_source.SIGN_ON,
         started_at=_utcnow(),
         signed_on_at=_utcnow() if confirmed else None,

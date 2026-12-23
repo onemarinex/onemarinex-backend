@@ -65,7 +65,7 @@ def test_transport_never_confirms_employment_movement(context, workflow):
         assert assignment.signed_on_at is None
         assert db.query(CrewMovementEvent).count() == 0
         if workflow in {"SIGN_OFF", "TRANSFER"}:
-            routes.confirm_movement(assignment.id, routes.ConfirmIn(action="SIGN_ON"), db=db, actor=agent)
+            routes.confirm_movement(assignment.id, routes.ConfirmIn(action="SIGN_ON", confirmed=True), db=db, actor=agent)
     before = db.query(CrewMovementEvent).count()
     body = routes.TransferIn(vessel_call_id=call.id, provider_id=provider.id,
         passenger_kind="OTHER" if workflow == "OTHER" else "CREW",
@@ -112,7 +112,7 @@ def test_legacy_invalid_identity_cannot_be_confirmed(context):
     db.add(row)
     db.commit()
     with pytest.raises(HTTPException) as error:
-        routes.confirm_movement(row.id, routes.ConfirmIn(action="SIGN_ON"), db=db, actor=agent)
+        routes.confirm_movement(row.id, routes.ConfirmIn(action="SIGN_ON", confirmed=True), db=db, actor=agent)
     assert error.value.status_code == 422
     assert row.signed_on_at is None
     assert db.query(CrewMovementEvent).count() == 0
@@ -157,8 +157,8 @@ def test_port_reassignment_revokes_transfer_reads_retries_and_movement_writes(co
         lambda: routes.providers(vessel.id, db=db, actor=actor),
         lambda: routes.scoped(db, saved["id"], actor),
         lambda: routes.create(body, db=db, actor=actor),
-        lambda: routes.confirm_movement(incoming.assignment_id, routes.ConfirmIn(action="SIGN_ON"), db=db, actor=actor),
-        lambda: routes_agents.sign_crew_off(incoming.assignment_id, db=db, current_user=actor),
+        lambda: routes.confirm_movement(incoming.assignment_id, routes.ConfirmIn(action="SIGN_ON", confirmed=True), db=db, actor=actor),
+        lambda: routes_agents.sign_crew_off(incoming.assignment_id, routes_agents.SignOffIn(confirmed=True), db=db, current_user=actor),
         lambda: routes_agents._resolve_report_call(db, actor, vessel.id, call.id),
     ):
         with pytest.raises(HTTPException) as denied:
@@ -173,7 +173,7 @@ def test_signon_api_reuse_flag_uses_passport_and_nationality(context):
     from app.api.v1 import routes_agents
     db, actor, provider_user, provider, vessel, call, driver = context
     def submit(nationality):
-        return routes_agents.sign_crew_on(routes_agents.SignOnIn(
+        return routes_agents.sign_crew_on(routes_agents.SignOnIn(confirmed=True,
             vessel_id=vessel.id, crew_name="Crew", passport_number="P7654321",
             nationality=nationality, rank="able_seaman"), db=db, current_user=actor)
     indian = submit("IN")
@@ -203,7 +203,7 @@ def test_mixed_roster_enforces_movement_and_group_eligibility(context):
     db.commit()
 
     def confirm(person, action):
-        return routes.confirm_movement(person, routes.ConfirmIn(action=action), db=db, actor=actor)
+        return routes.confirm_movement(person, routes.ConfirmIn(action=action, confirmed=True), db=db, actor=actor)
 
     def book(kind, *ids):
         return routes.create(routes.TransferIn(vessel_call_id=call.id, provider_id=provider.id,
@@ -217,7 +217,7 @@ def test_mixed_roster_enforces_movement_and_group_eligibility(context):
         confirm(pending.assignment_id, "SIGN_OFF")
     assert error.value.status_code == 422
     with pytest.raises(HTTPException):
-        routes_agents.sign_crew_off(pending.assignment_id, db=db, current_user=actor)
+        routes_agents.sign_crew_off(pending.assignment_id, routes_agents.SignOffIn(confirmed=True), db=db, current_user=actor)
     with pytest.raises(HTTPException):
         confirm(manifest.id, "SIGN_ON")
     for kind, ids in [
@@ -250,10 +250,10 @@ def test_incomplete_departure_cannot_gain_a_later_sign_on(context):
     db.add(old)
     db.commit()
     with pytest.raises(HTTPException) as denied:
-        routes.confirm_movement(old.id, routes.ConfirmIn(action="SIGN_ON"), db=db, actor=agent)
+        routes.confirm_movement(old.id, routes.ConfirmIn(action="SIGN_ON", confirmed=True), db=db, actor=agent)
     assert denied.value.status_code == 409
     with pytest.raises(HTTPException):
-        routes_agents.sign_crew_on(routes_agents.SignOnIn(vessel_id=vessel.id, **fields), db=db, current_user=agent)
+        routes_agents.sign_crew_on(routes_agents.SignOnIn(confirmed=True, vessel_id=vessel.id, **fields), db=db, current_user=agent)
     assert old.signed_on_at is None
     assert db.query(CrewMovementEvent).count() == 0
 
@@ -273,10 +273,11 @@ def test_profile_access_only_during_membership(context):
     membership = db.get(CrewAssignment, pending.assignment_id)
     assert membership.crew_profile_id == profile.id
     assert active_assignment_for_profile(db, profile) is None
-    assert eligible_assignments_for_profile(db, profile) == []
-    routes.confirm_movement(membership.id, routes.ConfirmIn(action="SIGN_ON"), db=db, actor=actor)
+    # Founder rule (22 Dec 2026): planned crew are resolved before sign-on, never counted onboard.
     assert eligible_assignments_for_profile(db, profile) == [membership]
-    routes.confirm_movement(membership.id, routes.ConfirmIn(action="SIGN_OFF"), db=db, actor=actor)
+    routes.confirm_movement(membership.id, routes.ConfirmIn(action="SIGN_ON", confirmed=True), db=db, actor=actor)
+    assert eligible_assignments_for_profile(db, profile) == [membership]
+    routes.confirm_movement(membership.id, routes.ConfirmIn(action="SIGN_OFF", confirmed=True), db=db, actor=actor)
     assert eligible_assignments_for_profile(db, profile) == []
 
 
@@ -295,7 +296,7 @@ def test_onboard_transport_and_prebooked_airport_after_signoff(context):
         assert offer("TRANSFER", destination)["destination"] == destination
     assert db.query(CrewMovementEvent).count() == 0
     trip = offer("SIGN_OFF", "Airport")
-    routes.confirm_movement(row.id, routes.ConfirmIn(action="SIGN_OFF"), db=db, actor=actor)
+    routes.confirm_movement(row.id, routes.ConfirmIn(action="SIGN_OFF", confirmed=True), db=db, actor=actor)
     with pytest.raises(HTTPException) as error:
         offer("SIGN_OFF", "Airport")
     assert error.value.status_code == 422
@@ -336,10 +337,10 @@ def test_manifest_and_signon_roster_counts_and_onward_access(context):
     assert vessel.total_crew == vessel.eligible_crew_count == 1
     with pytest.raises(HTTPException):
         book(onboard.id)
-    routes.confirm_movement(arrival.assignment_id, routes.ConfirmIn(action="SIGN_ON"), db=db, actor=agent)
+    routes.confirm_movement(arrival.assignment_id, routes.ConfirmIn(action="SIGN_ON", confirmed=True), db=db, actor=agent)
     assert vessel.crew_count == vessel.total_crew == len(roster()) == 2
     assert roster()[1].id is None and roster()[1].reference == arrival.reference
-    departure = routes.confirm_movement(onboard.id, routes.ConfirmIn(action="SIGN_OFF"), db=db, actor=agent)
+    departure = routes.confirm_movement(onboard.id, routes.ConfirmIn(action="SIGN_OFF", confirmed=True), db=db, actor=agent)
     assert vessel.crew_count == vessel.total_crew == len(roster()) == 1
     assert vessel.eligible_crew_count == 0
     assert roster()[0].reference == arrival.reference
@@ -356,7 +357,7 @@ def test_manifest_and_signon_roster_counts_and_onward_access(context):
     assert roster()[0].reference == ref and roster()[0].id == manifest.id
     with pytest.raises(HTTPException):
         book(onboard.id)
-    routes.confirm_movement(onboard.id, routes.ConfirmIn(action="SIGN_OFF"), db=db, actor=agent)
+    routes.confirm_movement(onboard.id, routes.ConfirmIn(action="SIGN_OFF", confirmed=True), db=db, actor=agent)
     routes.prepare_passenger(routes.PrepareIn(vessel_id=vessel.id, crew_name=manifest.name,
         passport_number=manifest.passport_number, nationality="IN", rank="oiler"), db=db, actor=agent)
     with pytest.raises(HTTPException):

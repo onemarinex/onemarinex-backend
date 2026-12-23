@@ -295,7 +295,9 @@ class OperationsHTTP(unittest.TestCase):
         public = self.request("GET", "/api/v1/agency-transfer-trip/" + token).json()
         self.assertEqual(
             set(public),
-            {"id", "pickup", "destination", "travel_at", "passenger_count", "status", "port_timezone"},
+            {"id", "reference", "trip_type", "pickup", "destination", "travel_at", "port_timezone", "port_name",
+             "vessel_name", "passenger_count", "requirements", "provider_name", "driver_name",
+             "driver_phone", "driver_plate", "itinerary", "status", "started_at", "completed_at"},
         )
         self.request(
             "POST",
@@ -366,19 +368,19 @@ class OperationsHTTP(unittest.TestCase):
         ).json()
         self.assertEqual(rows[0]["assignment_id"], self.assignment.id)
         url = f"/api/v1/agency-transfers/assignments/{self.assignment.id}/confirm"
-        self.request("POST", url, self.other_agent, {"action": "SIGN_ON"}, 404)
-        self.request("POST", url, self.agent, {"action": "SIGN_OFF"}, 422)
+        self.request("POST", url, self.other_agent, {"action": "SIGN_ON", "confirmed": True}, 404)
+        self.request("POST", url, self.agent, {"action": "SIGN_OFF", "confirmed": True}, 422)
         self.assertEqual(agg.sign_offs(self.db, company_id=self.company.id).value, 0)
-        self.request("POST", url, self.agent, {"action": "SIGN_ON"})
-        self.request("POST", url, self.agent, {"action": "SIGN_ON"})
+        self.request("POST", url, self.agent, {"action": "SIGN_ON", "confirmed": True})
+        self.request("POST", url, self.agent, {"action": "SIGN_ON", "confirmed": True})
         result = self.request(
             "GET", "/api/v1/shipping-company/movements", self.admin
         ).json()
         figures = {f["key"]: f for f in result["figures"]}
         self.assertEqual(figures["sign_ons"]["value"], 1)
         self.assertEqual(figures["sign_offs"]["value"], 0)
-        self.request("POST", url, self.agent, {"action": "SIGN_OFF"})
-        self.request("POST", url, self.agent, {"action": "SIGN_OFF"}, 409)
+        self.request("POST", url, self.agent, {"action": "SIGN_OFF", "confirmed": True})
+        self.request("POST", url, self.agent, {"action": "SIGN_OFF", "confirmed": True}, 409)
         self.assertEqual(agg.sign_offs(self.db, company_id=self.company.id).value, 1)
 
     def test_prepare_incoming_passenger_is_not_a_confirmed_movement(self):

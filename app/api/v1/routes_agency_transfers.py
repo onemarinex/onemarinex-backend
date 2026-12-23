@@ -83,7 +83,7 @@ def state(t):
     return {"status": t.status, "provider_id": t.provider_id, "driver_id": t.driver_id}
 
 
-def record(db, t, actor, action, before=None, reason=None, driver=None):
+def record(db, t, actor, action, before=None, reason=None, driver=None, detail=None):
     db.add(
         AgencyTransferEvent(
             transfer_id=t.id,
@@ -91,7 +91,7 @@ def record(db, t, actor, action, before=None, reason=None, driver=None):
             actor_driver_id=driver,
             action=action,
             previous_state=before,
-            next_state=state(t),
+            next_state={**state(t), **(detail or {})},
             reason=reason,
         )
     )
@@ -130,6 +130,100 @@ def serialize(t):
         "completed_at": t.completed_at,
         "billing": "Agency settles shipping company and provider outside HeyPorts",
     }
+
+
+TRIP_GROUPS = {
+    "requested": ("OFFERED", "ACCEPTED", "DRIVER_ASSIGNED", "DECLINED"),
+    "ongoing": ("ON_TRIP",),
+    "completed": ("COMPLETED",),
+}
+TRIP_TYPES = {"SIGN_ON": "Crew Sign-On", "SIGN_OFF": "Crew Sign-Off", "ONWARD": "Onward travel", "TRANSFER": "Crew Transfer"}
+
+
+def driver_events(db, transfer_ids):
+    """What drivers recorded on their link, oldest first, per transfer."""
+    found = {}
+    if transfer_ids:
+        for event in db.query(AgencyTransferEvent).filter(
+            AgencyTransferEvent.transfer_id.in_(transfer_ids),
+            AgencyTransferEvent.action.in_(("assign", "reassign", "start", "add_stop", "reach_stop", "complete")),
+        ).order_by(AgencyTransferEvent.id):
+            found.setdefault(event.transfer_id, []).append(event)
+    return found
+
+
+def itinerary(t, events):
+    """Pickup, extra stops and destination with the times and places the driver recorded.
+
+    Extra stops live in the transfer's own append-only history, so the trip
+    stays one record and needs no second booking.
+    """
+    # A reassignment starts the journey again with another provider's driver.
+    last_reset = max((e.id for e in events if e.action == "reassign"), default=0)
+    events = [e for e in events if e.id > last_reset]
+    reached = {(e.next_state or {}).get("stop_id"): e for e in events if e.action in ("start", "reach_stop", "complete")}
+    stops = [("pickup", "Pickup", t.pickup, "pickup")]
+    stops += [(e.next_state["stop_id"], e.next_state["name"], e.next_state.get("address"), "stop")
+              for e in events if e.action == "add_stop"]
+    stops.append(("destination", "Destination", t.destination, "drop"))
+    times = {"pickup": t.started_at, "destination": t.completed_at}
+    result = []
+    for stop_id, name, address, kind in stops:
+        event = reached.get(stop_id)
+        at = times[stop_id] if stop_id in times else (event.created_at if event else None)
+        place = (event.next_state or {}).get("location") if event else None
+        result.append({"id": stop_id, "name": name, "address": address, "type": kind,
+                       "reached": at is not None, "reached_at": at, "reached_location": place})
+    return result
+
+
+def operational_rows(db, transfers):
+    """Agency trips for the agent and Super Admin monitoring screens.
+
+    Read from the transfer itself: no cab booking is created, so nothing here
+    can count as shore leave or as crew ashore.
+    """
+    def by_id(model, ids):
+        ids = {i for i in ids if i is not None}
+        return {row.id: row for row in db.query(model).filter(model.id.in_(ids))} if ids else {}
+
+    calls = by_id(VesselCall, (t.vessel_call_id for t in transfers))
+    providers_by_id = by_id(AggregatorProfile, (t.provider_id for t in transfers))
+    drivers = by_id(Driver, (t.driver_id for t in transfers))
+    agencies = by_id(AgentProfile, (t.agency_id for t in transfers))
+    crew = by_id(CrewAssignment, (i for t in transfers for i in t.assignment_ids or []))
+    events = driver_events(db, [t.id for t in transfers])
+    rows = []
+    for t in transfers:
+        call, driver = calls.get(t.vessel_call_id), drivers.get(t.driver_id)
+        issued = [e.created_at for e in events.get(t.id, []) if e.action == "assign"]
+        if t.status == "COMPLETED":
+            link = "Closed after completion"
+        elif t.driver_token_hash is None:
+            link = "Not issued" if not issued else "Revoked"
+        elif t.status != "ON_TRIP" and t.driver_link_expires_at and aware(t.driver_link_expires_at) <= now():
+            link = "Expired"
+        else:
+            link = "Active"
+        rows.append({
+            **serialize(t),
+            "reference": f"AT-{t.id}",
+            "trip_type": TRIP_TYPES.get(t.movement_type, t.movement_type),
+            "vessel_name": call.vessel_name if call else None,
+            "port_name": call.port_name if call else None,
+            "agency_name": agencies[t.agency_id].agency_name if t.agency_id in agencies else None,
+            "passengers": [{"name": crew[i].crew_name, "rank": crew[i].rank, "reference": crew[i].public_ref}
+                           for i in t.assignment_ids or [] if i in crew],
+            "provider_name": providers_by_id[t.provider_id].company_name if t.provider_id in providers_by_id else None,
+            "driver_name": driver.name if driver else None,
+            "driver_phone": driver.phone if driver else None,
+            "driver_plate": driver.vehicle_number if driver else None,
+            "created_at": t.created_at,
+            "link_status": link,
+            "link_issued_at": issued[-1] if issued else None,
+            "itinerary": itinerary(t, events.get(t.id, [])),
+        })
+    return rows
 
 
 def scoped(db, transfer_id, actor, *, lock=False):
@@ -341,6 +435,9 @@ def transfers(
     db: Session = Depends(get_db),
     actor: User = Depends(get_current_user),
     vessel_call_id: Optional[int] = None,
+    vessel_id: Optional[int] = None,
+    group: Optional[Literal["ongoing", "requested", "completed"]] = None,
+    port_id: Optional[int] = None,
 ):
     query = db.query(AgencyTransfer)
     if actor.role == "agent":
@@ -350,18 +447,24 @@ def transfers(
         )
     elif actor.role == "aggregator":
         query = query.filter_by(provider_id=provider(db, actor).id)
+    elif actor.role == "superadmin":
+        query = query.join(VesselCall)
     else:
         raise HTTPException(403, "Transfer access required")
     if vessel_call_id is not None:
         query = query.filter(AgencyTransfer.vessel_call_id == vessel_call_id)
-    return [
-        serialize(t)
-        for t in capped_response(
-            response,
-            query.order_by(AgencyTransfer.id.desc()).offset(offset),
-            limit=limit,
-        )
-    ]
+    if actor.role != "aggregator":
+        if vessel_id is not None:
+            query = query.filter(VesselCall.vessel_id == vessel_id)
+        if port_id is not None:
+            query = query.filter(VesselCall.port_id == port_id)
+    if group is not None:
+        query = query.filter(AgencyTransfer.status.in_(TRIP_GROUPS[group]))
+    rows = capped_response(
+        response, query.order_by(AgencyTransfer.id.desc()).offset(offset), limit=limit,
+    )
+    # A provider keeps its narrower view: counts, never who the passengers are.
+    return [serialize(t) for t in rows] if actor.role == "aggregator" else operational_rows(db, rows)
 
 
 class ActionIn(BaseModel):
@@ -496,15 +599,33 @@ def driver_transfer(db, token, *, lock=False):
     return t
 
 
-def driver_output(t):
+def driver_output(db, t):
+    """The trip in the shape the shared driver page shows.
+
+    Founder rule (23 Dec 2026): the link needs no sign-in, so it gives only the
+    passenger count, never names, references or passports.
+    """
+    row = operational_rows(db, [t])[0]
     return {
         "id": t.id,
+        "reference": row["reference"],
+        "trip_type": row["trip_type"],
         "pickup": t.pickup,
         "destination": t.destination,
         "travel_at": t.travel_at,
-        "port_timezone": call_zone(t, t.vessel_call_id),
-        "passenger_count": passenger_count(t),
+        "port_timezone": row["port_timezone"],
+        "port_name": row["port_name"],
+        "vessel_name": row["vessel_name"],
+        "passenger_count": row["passenger_count"],
+        "requirements": t.requirements,
+        "provider_name": row["provider_name"],
+        "driver_name": row["driver_name"],
+        "driver_phone": row["driver_phone"],
+        "driver_plate": row["driver_plate"],
+        "itinerary": row["itinerary"],
         "status": t.status,
+        "started_at": t.started_at,
+        "completed_at": t.completed_at,
     }
 
 
@@ -516,11 +637,25 @@ def public_trip(
 ):
     response.headers["Cache-Control"] = "no-store"
     response.headers["Referrer-Policy"] = "no-referrer"
-    return driver_output(driver_transfer(db, token))
+    return driver_output(db, driver_transfer(db, token))
+
+
+MAX_EXTRA_STOPS = 20
 
 
 class DriverAction(BaseModel):
-    action: str = Field(pattern="^(start|complete)$")
+    action: Literal["start", "complete", "add_stop", "reach_stop"]
+    stop_id: Optional[str] = Field(default=None, max_length=64)
+    name: Optional[str] = Field(default=None, max_length=255)
+    address: Optional[str] = Field(default=None, max_length=500)
+    latitude: Optional[float] = Field(default=None, ge=-90, le=90)
+    longitude: Optional[float] = Field(default=None, ge=-180, le=180)
+
+    @property
+    def location(self):
+        if self.latitude is None or self.longitude is None:
+            return None
+        return {"lat": self.latitude, "lng": self.longitude}
 
 
 @public_router.post("")
@@ -532,24 +667,43 @@ def public_action(
 ):
     t = driver_transfer(db, token, lock=True)
     before = state(t)
-    required = "DRIVER_ASSIGNED" if body.action == "start" else "ON_TRIP"
-    if t.status != required:
+    allowed = {"start": ("DRIVER_ASSIGNED",), "add_stop": ("DRIVER_ASSIGNED", "ON_TRIP")}.get(body.action, ("ON_TRIP",))
+    if t.status not in allowed:
         raise HTTPException(409, "Trip is not ready for this action")
+    detail = {}
     if body.action == "start":
         # F09-12: a suspended provider or retired driver cannot begin new work; a started trip may still finish.
         from app.services.booking_service import ensure_may_start_new_trip
         ensure_may_start_new_trip(db, db.query(Driver).filter_by(id=t.driver_id).first())
         t.status = "ON_TRIP"
         t.started_at = now()
-    else:
+        detail = {"stop_id": "pickup", "location": body.location}
+    elif body.action == "complete":
         t.status = "COMPLETED"
         t.completed_at = now()
         t.driver_token_hash = None
         release_driver(db, t)
-    record(db, t, None, body.action, before, driver=t.driver_id)
+        detail = {"stop_id": "destination", "location": body.location}
+    else:
+        extra = [s for s in itinerary(t, driver_events(db, [t.id]).get(t.id, [])) if s["type"] == "stop"]
+        if body.action == "add_stop":
+            name = (body.name or "").strip()
+            if not name:
+                raise HTTPException(422, "Stop name is required")
+            if len(extra) >= MAX_EXTRA_STOPS:
+                raise HTTPException(409, "No more stops can be added to this trip")
+            detail = {"stop_id": "stop-" + secrets.token_hex(4), "name": name, "address": (body.address or "").strip() or None}
+        else:
+            stop = next((s for s in extra if s["id"] == body.stop_id), None)
+            if stop is None:
+                raise HTTPException(404, "Stop not found on this trip")
+            if stop["reached"]:
+                return driver_output(db, t)
+            detail = {"stop_id": body.stop_id, "location": body.location}
+    record(db, t, None, body.action, before, driver=t.driver_id, detail=detail)
     db.commit()
     response.headers["Cache-Control"] = "no-store"
-    return driver_output(t)
+    return driver_output(db, t)
 
 
 class PrepareIn(BaseModel):
@@ -588,6 +742,8 @@ def prepare_passenger(
 
 class ConfirmIn(BaseModel):
     action: str = Field(pattern="^(SIGN_ON|SIGN_OFF)$")
+    # The agent's answer to the confirmation dialog; one stray click is never enough.
+    confirmed: Literal[True]
 
 
 @router.post("/assignments/{assignment_id}/confirm")

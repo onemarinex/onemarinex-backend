@@ -6,7 +6,7 @@ import uuid
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
 from sqlalchemy import and_, func, cast, String, or_
-from typing import Optional
+from typing import Literal, Optional
 from datetime import datetime, timedelta, date as _date, timezone as dt_timezone
 
 from app.db.session import get_db
@@ -1631,6 +1631,11 @@ class SignOnIn(BaseModel):
     nationality: Optional[str] = None
     rank: Optional[str] = None
     shore_pass_eligible: bool = False
+    confirmed: Literal[True]
+
+
+class SignOffIn(BaseModel):
+    confirmed: Literal[True]
 
 
 class MovementOut(BaseModel):
@@ -1642,6 +1647,7 @@ class MovementOut(BaseModel):
     rank: Optional[str] = None
     movement_status: str
     onward_eligible: bool = False
+    shore_pass_eligible: bool = False
     signed_on_at: Optional[datetime] = None
     signed_off_at: Optional[datetime] = None
     ended_at: Optional[datetime] = None
@@ -1679,6 +1685,7 @@ def _movement_out(assignment, *, reused: bool) -> "MovementOut":
         source=assignment.source,
         rank=assignment.rank,
         movement_status=assignment.movement_status,
+        shore_pass_eligible=bool(assignment.shore_pass_eligible),
         signed_on_at=assignment.signed_on_at,
         signed_off_at=assignment.signed_off_at,
         ended_at=assignment.ended_at,
@@ -1724,6 +1731,7 @@ def sign_crew_on(
 @router.post("/crew/{assignment_id}/sign-off", response_model=MovementOut)
 def sign_crew_off(
     assignment_id: int,
+    body: SignOffIn,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
