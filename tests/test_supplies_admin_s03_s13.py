@@ -23,7 +23,7 @@ from test_supplies_migration_postgres import database  # noqa: F401
 from scripts import import_supplies as catalog
 
 ROOT = Path(__file__).resolve().parents[2]
-TEMPLATES = (ROOT / "handoff-frontend/public/HeyPorts-Products.xlsx",
+TEMPLATES = (ROOT / "fx-frontend/public/HeyPorts-Products.xlsx",
              ROOT / "output/Supplies/Share/HeyPorts-Product-Catalog.xlsx")
 IMAGE = "https://example.com/crisps.jpg"
 

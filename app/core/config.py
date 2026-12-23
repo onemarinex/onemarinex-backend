@@ -69,6 +69,8 @@ class Settings:
     WHATSAPP_API_VERSION = os.getenv("WHATSAPP_API_VERSION", "v21.0")
     WHATSAPP_DEFAULT_COUNTRY_CODE = os.getenv("WHATSAPP_DEFAULT_COUNTRY_CODE", "91")
     WHATSAPP_ENABLED = _env_flag("WHATSAPP_ENABLED", "true")
+    # Meta must approve the template first (status, order number, delivery). Empty sends nothing.
+    WHATSAPP_SUPPLIES_TEMPLATE = os.getenv("WHATSAPP_SUPPLIES_TEMPLATE", "")
     APP_PUBLIC_BASE_URL = os.getenv("APP_PUBLIC_BASE_URL", "https://heyports-56we8.ondigitalocean.app")
     # --- Anthropic AI Moderation & Chat Safety ---
     ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
