@@ -6,7 +6,7 @@ from io import BytesIO
 from typing import Literal, Optional
 from zipfile import BadZipFile, ZipFile
 
-from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, UploadFile, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -19,7 +19,7 @@ from app.db.session import get_db
 from app.services import historical_context
 from app.services.historical_context import selected_assignment_for_profile
 from app.services.port_time import strict_port_timezone
-from app.services import supplies_audit as audit, supplies_orders as orders, supplies_images
+from app.services import supplies_audit as audit, supplies_notices as notices, supplies_orders as orders, supplies_images
 from scripts import import_supplies as catalog
 
 router = APIRouter()
@@ -44,6 +44,8 @@ class Settings(BaseModel):
     fee: float = Field(default=200, ge=0, le=1000000)
     percent: bool = False
     emergency: float = Field(default=500, ge=0, le=1000000)
+    # The latest an emergency order arrives. Owner decision (22 Dec 2026): 3 hours unless a port sets its own.
+    emergencyHours: int = Field(default=orders.EMERGENCY_HOURS, ge=1, le=72)
     whatsapp: str = Field(default="", pattern=r"^(?:\+?[0-9]{8,15})?$")
     # Who fulfils orders at this port. Super Admin only; never sent to crew.
     contactName: str = Field(default="", max_length=120)
@@ -137,9 +139,12 @@ def _public_image(value):
 
 
 CATALOG_PAGE = 50
-
-
-def products_for(db, pid, *, skus=None, active=False, search="", category="", page=None):
+SORTS = {
+    "price_asc": "base_price_inr, name, sku",
+    "price_desc": "base_price_inr DESC, name, sku",
+    "name": "name, sku",
+}
+def products_for(db, pid, *, skus=None, active=False, search="", category="", page=None, sort=""):
     # Bind search literally. In particular, % and _ are product text, not wildcards.
     where = "port_id=:pid"
     args = dict(pid=pid)
@@ -166,7 +171,7 @@ def products_for(db, pid, *, skus=None, active=False, search="", category="", pa
         SELECT sku, category, name, pack_size AS pack, base_price_inr AS base,
                image_url AS image, secondary_images AS gallery, in_stock AS stock, visibility,
                min_qty AS "minQty"
-        FROM supplies_products WHERE {where} ORDER BY category, name, sku {tail}
+        FROM supplies_products WHERE {where} ORDER BY {SORTS.get(sort, "category, name, sku")} {tail}
     """), args).mappings()]
     for product in products:
         # Legacy rows may hold private-network URLs or raw keys; only public references reach crew.
@@ -187,6 +192,10 @@ def load(db, port, *, skus=None, admin=False):
         # Show crew the amounts Super Admin entered beside the USD they pay.
         values["charges"] = dict(currency="INR", emergency=entered["emergency"],
                                  fee=None if entered["percent"] else entered["fee"])
+    if not admin:
+        values["minOrder"] = float(orders.minimum_order(entered["rate"]))
+        values["minOrderInr"] = float(orders.MIN_ORDER_INR)
+        values["urgentDelivery"] = orders.urgent_delivery(entered)
     products = products_for(db, port.id, skus=skus)
     return dict(values, fxStatus=(config or {}).get("_fx"), id=port.id, name=port.name, timezone=tz, products=products,
                 delivery=orders.delivery_window(tz) if tz else "")
@@ -230,7 +239,7 @@ def crew_product(product, data):
     return public
 
 
-def catalog_page_data(db, port, admin, page, search, category, cart):
+def catalog_page_data(db, port, admin, page, search, category, cart, sort=""):
     data = load(db, port, skus=[], admin=admin)
     if not admin:
         # Bind checkout to settings + delivery, then validate each ordered SKU independently.
@@ -239,7 +248,7 @@ def catalog_page_data(db, port, admin, page, search, category, cart):
     products, info = [], dict(page=0, total=0, size=CATALOG_PAGE)
     if admin or data["enabled"]:
         products, info = products_for(db, port.id, active=not admin, search=search,
-                                      category=category, page=page)
+                                      category=category, page=page, sort=sort)
         if not admin:
             info["categories"] = db.scalars(text("""SELECT DISTINCT category FROM supplies_products
                 WHERE port_id=:pid AND visibility='Active' ORDER BY category"""), {"pid": port.id}).all()
@@ -259,6 +268,7 @@ def state(response: Response, crew_assignment_id: Optional[int] = None,
           search: str = Query("", max_length=200),
           category: str = Query("", max_length=100),
           cart: str = Query("", max_length=8192, pattern=r"^[a-zA-Z0-9_,.-]*$"),
+          sort: str = Query("", max_length=20),
           limit: int = Query(ORDER_PAGE, ge=1, le=500),
           db: Session = Depends(get_db), user=Depends(get_current_user)):
     """Newest `limit` orders per port; `moreOrders` tells the client to ask for a larger limit.
@@ -278,7 +288,7 @@ def state(response: Response, crew_assignment_id: Optional[int] = None,
             out["ports"].append(dict(id=port.id, name=port.name, summary=True, products=[],
                                      productCount=counts.get(port.id, 0)))
             continue
-        data = (catalog_page_data(db, port, admin, catalog_page, search, category, cart)
+        data = (catalog_page_data(db, port, admin, catalog_page, search, category, cart, sort)
                 if paged else load(db, port, admin=admin))
         if not admin:
             if not paged:
@@ -291,7 +301,7 @@ def state(response: Response, crew_assignment_id: Optional[int] = None,
             if paged:
                 for row in data["products"]:
                     row["revision"] = revision(row)
-            for key in ("multiplier", "rate", "roundUp", "autoRate", "fxStatus"):
+            for key in ("multiplier", "rate", "roundUp", "autoRate", "fxStatus", "emergencyHours"):
                 del data[key]
         else:
             if counts:
@@ -410,8 +420,8 @@ def configure(db, user, port, action, body):
         # Manual settings retain the pre-Frankfurter JSON shape for rollback.
         persisted = dict(values)
         persisted["currency"] = persisted.pop("chargeCurrency")
-        for key in ("autoRate", "contactName", "contactPhone"):
-            if not values[key]:
+        for key in ("autoRate", "contactName", "contactPhone", "emergencyHours"):
+            if values[key] == Settings.model_fields[key].default:
                 persisted.pop(key)
         db.execute(text("""INSERT INTO supplies_settings(port_id, config) VALUES (:pid,CAST(:data AS jsonb))
             ON CONFLICT(port_id) DO UPDATE SET config=EXCLUDED.config"""), {"pid": pid, "data": json.dumps(persisted)})
@@ -449,11 +459,10 @@ def audited(db, actor, pid, action, change):
 
 
 @router.post("/{pid}/actions/{action}")
-def mutate(pid: int, action: str, body: dict, crew_assignment_id: Optional[int] = None,
+def mutate(pid: int, action: str, body: dict, tasks: BackgroundTasks, crew_assignment_id: Optional[int] = None,
            db: Session = Depends(get_db), user=Depends(get_current_user)):
     admin = user.role == "superadmin"
-    allowed = {"settings", "product", "copy", "pay", "deliver", "quote", "unavailable", "resolve"} if admin else {
-        "order", "request", "decline"}
+    allowed = {"settings", "product", "copy", *orders.ADMIN_ACTIONS} if admin else orders.CREW_ACTIONS
     if action not in allowed:
         raise HTTPException(403, "Action not available for this account.")
     port = selected(db, user, pid, crew_assignment_id)
@@ -462,10 +471,11 @@ def mutate(pid: int, action: str, body: dict, crew_assignment_id: Optional[int] 
         audited(db, user.id, pid, action, lambda: configure(db, user, port, action, body))
     else:
         paged = str(body.get("revision", "")).startswith("page:")
-        data = load(db, port, skus=[] if paged or action != "order" else None, admin=admin)
-        if not admin and not data["enabled"]:
+        buying = action in ("order", "edit")
+        data = load(db, port, skus=[] if paged or not buying else None, admin=admin)
+        if not admin and not data["enabled"] and action not in orders.AFTER_ORDER:
             raise HTTPException(403, "Supplies is disabled at this port.")
-        receipt = action in ("order", "request")
+        receipt = buying or action == "request"
         if receipt:
             from uuid import UUID
             try:
@@ -484,7 +494,7 @@ def mutate(pid: int, action: str, body: dict, crew_assignment_id: Optional[int] 
                 if prior.fingerprint != fingerprint:
                     raise HTTPException(409, "Submission changed. Review before continuing.")
                 return prior.result
-            if action == "order" and paged:
+            if buying and paged:
                 items = body.get("items", [])
                 if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
                     raise HTTPException(422, "Invalid cart.")
@@ -494,7 +504,7 @@ def mutate(pid: int, action: str, body: dict, crew_assignment_id: Optional[int] 
                 data["products"] = products_for(db, pid, skus=list(keys), active=True)
                 if any(keys[row["sku"]] != revision(crew_product(row, data)) for row in data["products"]):
                     raise HTTPException(409, "Products changed. Review your cart again.")
-            elif action == "order" and body.get("revision") != revision(data):
+            elif buying and body.get("revision") != revision(data):
                 raise HTTPException(409, "Prices or delivery changed. Review your cart again.")
             if call:
                 data["voyage"] = dict(call=call.id, vessel=call.vessel_name, imo=call.imo_number,
@@ -515,6 +525,9 @@ def mutate(pid: int, action: str, body: dict, crew_assignment_id: Optional[int] 
             db.execute(text("""INSERT INTO supplies_receipts VALUES
                 (:uid,:op,:fingerprint,CAST(:result AS jsonb))"""),
                 dict(uid=user.id, op=operation, fingerprint=fingerprint, result=json.dumps(result)))
+        message = notices.record(db, pid, action, body, result)
+        if message:
+            tasks.add_task(notices.send_whatsapp, *message)
     db.commit()
     return result
 
@@ -570,6 +583,16 @@ def media(key: str, thumb: bool = False, db: Session = Depends(get_db)):
     if not value:
         raise HTTPException(404, "Image unavailable.")
     return Response(bytes(value), media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@router.get("/thumbs/{folder}/{name}")
+async def thumbnail(folder: str, name: str):
+    """A small copy of one HeyPorts catalogue photo. The originals are 60-110 KB each."""
+    content = await supplies_images.catalog_thumbnail(folder, name)
+    if content is None:
+        raise HTTPException(404, "Image unavailable.")
+    # The name is the photo's own hash, so a copy never goes stale.
+    return Response(content, media_type="image/webp", headers={"Cache-Control": "public, max-age=31536000, immutable"})
 
 
 @router.get("/references/{key}")

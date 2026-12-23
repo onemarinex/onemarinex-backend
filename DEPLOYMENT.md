@@ -579,3 +579,16 @@ The charge currency is stored under the existing `currency` key, which the previ
 API already converts correctly. The fulfilment contact uses new keys that the
 previous API rejects. Clear both contact fields and save each port that has them
 before reverting the API.
+
+### Supplies order changes, emergency time and WhatsApp updates
+
+Deploy the API before the web client. Until the new client is live, an old client
+still adds the delivery fee to an emergency order, so the API refuses that total
+and asks for a review. Standard orders are unaffected.
+
+These changes add no database column and rewrite no saved row. The minimum order is
+500 INR of items. Emergency orders promise 3 hours unless a port sets its own number.
+
+`WHATSAPP_SUPPLIES_TEMPLATE` is the name of a Meta-approved template with three
+text parameters: status, order ID and delivery. While it is empty, no Supplies
+WhatsApp message is sent. In-app notifications do not depend on it.

@@ -70,23 +70,23 @@ def test_round_before_margin(port, base, up, unit):
 def test_port_delivery_cutoff_inclusive(port, monkeypatch):
     now = datetime(2026, 12, 31, 10, 30, tzinfo=timezone.utc)
     monkeypatch.setattr(orders, "_now", lambda: now)
-    assert orders.delivery_window(port["timezone"]) == "31 Dec · 6–8 pm IST"
+    assert orders.delivery_window(port["timezone"]) == "31 Dec · 18:00–20:00 IST"
     now += timedelta(microseconds=1)
-    assert orders.delivery_window(port["timezone"]) == "1 Jan · 6–8 pm IST"
+    assert orders.delivery_window(port["timezone"]) == "1 Jan · 18:00–20:00 IST"
     assert orders.delivery_window("Asia/Dubai").startswith("31 Dec")
 
 
 def test_price_lock_payment_and_early_delivery(db, port):
     port.update(percent=True, fee=7.5)
-    order_id = submit(db, port, "order", checkout(urgent=True, delivery=orders.ASAP, total=369.30))["id"]
+    order_id = submit(db, port, "order", checkout(urgent=True, delivery=orders.urgent_delivery({}), total=354))["id"]
     port.update(multiplier=100, currency="USD", fee=1, emergency=1)
     port["products"][0].update(base=5, name="Other")
     order = orders.history(db, 101, 1)["orders"][0]
-    assert order["currency"] == "USD" and order["total"] == Decimal("3.69")
+    assert order["currency"] == "USD" and order["total"] == Decimal("3.54")
     assert order["items"][0]["unitPrice"] == Decimal("1.02")
     crew_order = order
     order = orders.history(db, 101, None)["orders"][0]
-    assert order["total"] == 369.30 and order["surcharge"] == 150 and order["fee"] == 15.30
+    assert order["total"] == 354 and order["surcharge"] == 150 and order["fee"] == 0
     assert order["items"] == [dict(name="Crisps", sku="SN-01", qty=2, price=204, unitPrice=102, pack="80 g")]
     assert order["currency"] == "INR" and not order["paid"] and not order["delivered"]
     assert orders.history(db, 101, 2)["orders"] == orders.history(db, 102, None)["orders"] == []

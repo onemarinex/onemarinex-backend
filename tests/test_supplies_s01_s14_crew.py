@@ -42,6 +42,9 @@ def env(monkeypatch):
         conn.execute(text("""ALTER TABLE supplies_products ADD COLUMN secondary_images jsonb
                              NOT NULL DEFAULT '[]'::jsonb,
                              ADD COLUMN min_qty integer NOT NULL DEFAULT 1"""))
+        conn.execute(text("ALTER TABLE users ADD COLUMN mobile_number text"))
+        conn.execute(text("""CREATE TABLE notifications(id serial PRIMARY KEY, title text, message text,
+            port_name text, audience_type text, created_at timestamptz)"""))
         conn.execute(text("""CREATE TABLE supplies_receipts (
             user_id integer NOT NULL REFERENCES users(id), operation text NOT NULL,
             fingerprint text NOT NULL, result jsonb NOT NULL, PRIMARY KEY (user_id, operation))"""))
@@ -57,6 +60,8 @@ def env(monkeypatch):
     call = SimpleNamespace(id=5, port_id=101, vessel_name="Horizon", imo_number="9900015", agency_name="Agency")
     monkeypatch.setattr(routes, "selected_assignment_for_profile",
                         lambda db, profile, cid=None: SimpleNamespace(vessel_call=call))
+    # These cases use one low-priced item; the minimum order has its own tests below.
+    monkeypatch.setattr(orders, "MIN_ORDER_INR", Decimal(0))
     actor = {"user": CREW}
 
     def get_db():
@@ -349,11 +354,11 @@ def test_auto_rate_preserves_old_orders_and_requires_cart_review(env, monkeypatc
 
 
 @pytest.mark.parametrize("currency,standard,emergency", [
-    ("INR", (2.35, 0, 3.35), (2.35, 5.88, 9.23)),
-    ("USD", (200, 0, 201), (200, 500, 701)),
+    ("INR", (2.35, 0, 3.35), (0, 5.88, 6.88)),
+    ("USD", (200, 0, 201), (0, 500, 501)),
 ])
 def test_owner_starting_charges_in_either_currency(env, currency, standard, emergency):
-    """200 standard, plus 500 for emergency, on a $1.00 item at 85 INR per USD."""
+    """200 standard, or 500 instead for emergency, on a $1.00 item at 85 INR per USD."""
     sql(env, """UPDATE supplies_settings SET config=CAST(:c AS jsonb) WHERE port_id=101""", c=json.dumps(
         dict(enabled=True, currency=currency, rate=85, fee=200, emergency=500,
              contactName="Port Desk", contactPhone="+911234567890")))
@@ -364,14 +369,15 @@ def test_owner_starting_charges_in_either_currency(env, currency, standard, emer
     assert port["currency"] == "USD" and port.get("charges") == entered
     place(env, checkout(env))
     body = checkout(env)
-    place(env, dict(body, urgent=True, delivery=orders.ASAP,
-                    total=float(Decimal(str(body["total"])) + Decimal(str(port["emergency"])))))
+    place(env, dict(body, urgent=True, delivery=orders.urgent_delivery({}),
+                    total=float(Decimal(str(body["total"])) + Decimal(str(port["emergency"]))
+                                - Decimal(str(port["fee"])))))
     placed = [row[0] for row in sql(env, "SELECT snapshot FROM supplies_orders ORDER BY created_at")]
     assert [(o["fee"], o["surcharge"], o["total"]) for o in placed] == [standard, emergency]
-    assert [o.get("charges") for o in placed] == [entered and dict(entered, emergency=0), entered]
+    assert [o.get("charges") for o in placed] == [entered and dict(entered, emergency=0), entered and dict(entered, fee=0)]
     # A later currency change never rewrites a placed order.
     sql(env, """UPDATE supplies_settings SET config=config || '{"currency": "USD", "fee": 9}'""")
-    assert [o["fee"] for o in env.client.get("/supplies").json()["orders"]] == [standard[0]] * 2
+    assert [o["fee"] for o in env.client.get("/supplies").json()["orders"]] == [0, standard[0]]
 
 
 # Owner decision 21 Dec 2026: no vessel assignment needed ------------------------------

@@ -17,6 +17,7 @@ from app.db.models.crew_profile import CrewProfile
 from app.db.models.crew_sos import CrewSos
 from app.db.models.user import User
 from app.api.v1.routes_auth import get_current_user
+from app.services import supplies_notices
 
 router = APIRouter()
 
@@ -128,7 +129,7 @@ def _serialize_notification(db: Session, notification: Notification, **extra):
         "id": notification.id,
         "title": notification.title,
         "message": notification.message,
-        "port_name": notification.port_name,
+        "port_name": None if notification.audience_type == supplies_notices.AUDIENCE else notification.port_name,
         "vessel": notification.vessel,
         "audience_type": notification.audience_type,
         "target_vessel_ids": notification.target_vessel_ids or [],
@@ -204,10 +205,13 @@ def list_notifications_admin(
         return [_serialize_notification(db, row) for row in rows]
 
     # A Super Admin asking for this gets every notification the platform has
-    # ever sent. Newest first, so the ceiling drops the oldest.
+    # ever sent. Newest first, so the ceiling drops the oldest. Automatic
+    # order updates to one crew member are not messages anybody wrote.
     rows = capped_response(
         response,
-        db.query(Notification).order_by(Notification.created_at.desc()),
+        db.query(Notification).filter(
+            func.coalesce(Notification.audience_type, "") != supplies_notices.AUDIENCE
+        ).order_by(Notification.created_at.desc()),
         limit=limit,
     )
     return [_serialize_notification(db, row) for row in rows]
@@ -335,7 +339,7 @@ def _recipient_context(db: Session, current_user):
 def _visible_notifications_query(db: Session, current_user):
     port_name, vessel_name, vessel_ids, vessel_call_ids, agent_profile_id = _recipient_context(db, current_user)
     query = db.query(Notification)
-    targeted_audiences = {"single_vessel", "all_agent_vessels"}
+    targeted_audiences = {"single_vessel", "all_agent_vessels", supplies_notices.AUDIENCE}
     legacy_audience = or_(
         Notification.audience_type.is_(None),
         Notification.audience_type.notin_(targeted_audiences),
@@ -363,6 +367,10 @@ def _visible_notifications_query(db: Session, current_user):
             and_(
                 Notification.audience_type.in_(targeted_audiences),
                 targeted_vessel,
+            ),
+            and_(
+                Notification.audience_type == supplies_notices.AUDIENCE,
+                Notification.port_name == supplies_notices.recipient_key(current_user.id),
             ),
             and_(legacy_audience, legacy_port, legacy_vessel),
         )
