@@ -11,6 +11,7 @@ from fastapi import (
     Response,
 )
 from pydantic import BaseModel, EmailStr, Field
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
@@ -236,14 +237,20 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
 
 @router.post("/login-unified")
 def login_unified(body: LoginIn, db: Session = Depends(get_db)):
-    """Unified login that checks both users table and drivers table."""
-    from app.db.models.driver import Driver
+    """The one sign-in for every role: checks the users table, then drivers."""
+    from app.db.models.driver import RETIRED, Driver
 
     email = body.email.lower().strip()
 
     # First, check the users table (crew, agent, aggregator, superadmin)
     user = db.query(User).filter(User.email == email).with_for_update().first()
-    if _check_credential(db, user, body.password, user.hashed_password if user else ""):
+    driver = (db.query(Driver).filter(func.lower(Driver.email) == email)
+              .order_by(case((Driver.status == RETIRED, 1), else_=0), Driver.id.desc()).with_for_update().first())
+    # An email can belong to both a user and a driver. The driver's own correct
+    # password must not count as a failed attempt against the user account.
+    signs_in_as_driver = bool(user and driver and not verify_password(body.password, user.hashed_password)
+                              and verify_password(body.password, driver.hashed_password))
+    if not signs_in_as_driver and _check_credential(db, user, body.password, user.hashed_password if user else ""):
         require_active_agent(db, user)
         token, refresh_token = create_session(db, user, "user")
         db.commit()
@@ -256,9 +263,9 @@ def login_unified(body: LoginIn, db: Session = Depends(get_db)):
             "must_change_password": user.must_change_password,
         }
 
-    # If not in users table, check the drivers table
-    driver = db.query(Driver).filter(Driver.email == email).with_for_update().first()
     if _check_credential(db, driver, body.password, driver.hashed_password if driver else ""):
+        if driver.status == RETIRED:
+            raise HTTPException(status_code=403, detail="Driver account retired")
         token, refresh_token = create_session(db, driver, "driver")
         db.commit()
         record_login(db, role="driver", email=driver.email, driver_id=driver.id)
@@ -324,7 +331,7 @@ def change_password(
 import secrets
 
 from app.db.models.password_reset import PasswordReset
-from app.services.email import send_password_reset_code
+from app.services.email import mail_ready, send_password_reset_code
 
 RESET_CODE_TTL_MINUTES = 15
 
@@ -341,8 +348,12 @@ class ResetPasswordIn(BaseModel):
 
 @router.post("/forgot-password")
 def forgot_password(body: ForgotPasswordIn, db: Session = Depends(get_db)):
-    """Email a short-lived reset code. Always returns 200 so the endpoint
-    can't be used to probe which emails are registered."""
+    """Email a short-lived reset code. The answer never depends on whether the
+    email is registered, so the endpoint can't be used to probe accounts."""
+    # Checked for every request, before the lookup, so a broken mail server is
+    # reported to everyone instead of silently dropping the code.
+    if not mail_ready():
+        raise HTTPException(503, "Reset emails can't be sent right now. Please try again later or contact HeyPorts support.")
     user = db.query(User).filter(User.email == body.email.lower()).with_for_update().first()
     if user:
         # Invalidate any previous codes for this user.
@@ -354,7 +365,8 @@ def forgot_password(body: ForgotPasswordIn, db: Session = Depends(get_db)):
             expires_at=datetime.utcnow() + timedelta(minutes=RESET_CODE_TTL_MINUTES),
         ))
         db.commit()
-        send_password_reset_code(to=user.email, name=user.name, code=code)
+        if not send_password_reset_code(to=user.email, name=user.name, code=code):
+            logging.getLogger("app.auth").error("password reset email was not accepted for user %s", user.id)
     return {"message": "If that email is registered, a reset code has been sent."}
 
 

@@ -23,6 +23,8 @@ def current_call_predicate(now=None):
     call_status = func.upper(func.trim(VesselCall.status))
     legacy_current = and_(
         call_status.in_(CURRENT_CALL_STATUSES),
+        # Founder rule (22 Dec 2026): no active port call before ETA unless arrival is recorded.
+        or_(VesselCall.eta.is_(None), VesselCall.eta <= current),
         or_(VesselCall.etd.is_(None), VesselCall.etd > current),
         or_(Vessel.etd > current, and_(Vessel.etd.is_(None), stored != "departed")),
     )
@@ -49,6 +51,7 @@ def call_is_current(call, *, now=None):
         return True
     # Older rows have no recorded actual event. Preserve the previous admission rule.
     return (status in CURRENT_CALL_STATUSES
+            and (_aware_utc(call.eta) is None or _aware_utc(call.eta) <= current)
             and (_aware_utc(call.etd) is None or _aware_utc(call.etd) > current)
             and effective_vessel_status(call.vessel, now=current) in {"Active", "Departing"})
 
@@ -82,7 +85,10 @@ def effective_vessel_status(
         if latest.status == "SCHEDULED":
             return "Scheduled"
         if latest.status == "ARRIVED":
-            return "Active"
+            # Departure is confirmed by the agent, so a late ship stays Departing, never Departed.
+            leaving = _aware_utc(vessel.etd)
+            current = _aware_utc(now) or datetime.now(timezone.utc)
+            return "Departing" if leaving and current >= leaving - DEPARTING_WINDOW else "Active"
     if latest is not None and latest.status == "SAILED":
         return "Departed"
     if latest is None and str(vessel.status or "").strip().lower() == "scheduled":

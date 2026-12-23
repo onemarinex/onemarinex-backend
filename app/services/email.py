@@ -29,6 +29,33 @@ def is_configured() -> bool:
     return bool(SMTP_HOST)
 
 
+def _connect() -> smtplib.SMTP:
+    """An open, signed-in SMTP connection; use it as a context manager."""
+    server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15)
+    try:
+        if SMTP_USE_TLS:
+            server.starttls()
+        if SMTP_USER:
+            server.login(SMTP_USER, SMTP_PASSWORD)
+    except Exception:
+        server.close()
+        raise
+    return server
+
+
+def mail_ready() -> bool:
+    """True when the mail server is configured, reachable and accepts our sign-in."""
+    if not is_configured():
+        logger.error("SMTP_HOST is not set, so no email can be sent")
+        return False
+    try:
+        with _connect():
+            return True
+    except Exception as exc:
+        logger.error("Mail server %s:%s is unavailable (%s)", SMTP_HOST, SMTP_PORT, type(exc).__name__)
+        return False
+
+
 def send_email(
     to: Union[str, Iterable[str]],
     subject: str,
@@ -61,11 +88,7 @@ def send_email(
         msg.add_alternative(html_body, subtype="html")
 
     try:
-        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as server:
-            if SMTP_USE_TLS:
-                server.starttls()
-            if SMTP_USER:
-                server.login(SMTP_USER, SMTP_PASSWORD)
+        with _connect() as server:
             refused = server.send_message(msg)
         if refused:
             logger.warning("SMTP refused one or more email recipients")
@@ -161,7 +184,7 @@ def send_driver_setup_code(*, to: str, name: Optional[str], code: str, hours: in
         f"Hi {name or 'there'},\n\n"
         "Your transport provider has set up (or reset) your HeyPorts driver account.\n\n"
         f"Your one-time setup code is: {code}\n\n"
-        "Open the HeyPorts driver login, choose \"Have a setup code?\", and "
+        "Open the HeyPorts login page, choose \"Driver setup code?\", and "
         f"choose your own password. The code works once and expires in {hours} hours.\n\n"
         "— HeyPorts"
     )

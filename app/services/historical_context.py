@@ -320,6 +320,7 @@ def assignment_for_manifest(
     *,
     profile: Optional[CrewProfile] = None,
     create: bool = True,
+    rejoin: bool = False,
 ) -> Optional[CrewAssignment]:
     call = active_vessel_call(db, vessel, create=create)
     if call is None:
@@ -342,7 +343,7 @@ def assignment_for_manifest(
 
     # Profile linking can revisit the original manifest after a confirmed
     # departure. Only an explicit rejoin may start another membership.
-    if db.query(CrewAssignment.id).filter(
+    if not rejoin and db.query(CrewAssignment.id).filter(
         CrewAssignment.vessel_call_id == call.id,
         CrewAssignment.vessel_crew_id == manifest.id,
         CrewAssignment.signed_off_at.is_not(None),
@@ -399,6 +400,9 @@ def assignment_for_manifest(
         if held is not None:
             return held
 
+    if not rejoin and signed_off_assignment(db, call.id, manifest) is not None:
+        return None
+
     assignment = CrewAssignment(
         vessel_call_id=call.id,
         crew_profile_id=profile.id if profile else None,
@@ -413,11 +417,47 @@ def assignment_for_manifest(
         public_ref=issue_assignment_ref(db),
         passport_number=manifest.passport_number,
         shore_pass_eligible=bool(manifest.shore_pass_eligible),
-        started_at=manifest.created_at or call.started_at or _utcnow(),
+        started_at=(_utcnow() if rejoin else manifest.created_at or call.started_at or _utcnow()),
+        signed_on_at=_utcnow() if rejoin else None,
     )
     db.add(assignment)
     db.flush()
     return assignment
+
+
+def signed_off_assignment(db: Session, call_id: int, person) -> Optional[CrewAssignment]:
+    """This person's newest confirmed sign-off on this call, by manifest row or exact identity."""
+    passport = normalize_passport_number(person.passport_number)
+    nationality = normalize_nationality(person.nationality, strict=False)
+    rows = db.query(CrewAssignment).filter(
+        CrewAssignment.vessel_call_id == call_id,
+        CrewAssignment.signed_off_at.is_not(None),
+    ).order_by(CrewAssignment.signed_off_at.desc(), CrewAssignment.id.desc()).all()
+    return next((row for row in rows if (person.id is not None and row.vessel_crew_id == person.id) or (
+        passport and nationality
+        and normalize_passport_number(row.passport_number) == passport
+        and normalize_nationality(row.nationality, strict=False) == nationality)), None)
+
+
+def unexpired_eligibility(db: Session, previous: Optional[CrewAssignment]) -> bool:
+    """Whether a rejoining person keeps the shore leave their last membership had."""
+    from app.db.models.shore_pass import ShorePass
+    from app.services.vessel_lifecycle import _aware_utc
+
+    if previous is None or not previous.shore_pass_eligible:
+        return False
+    manifest, vessel = previous.vessel_crew, previous.vessel_call.vessel
+    if manifest is not None and not manifest.shore_pass_eligible:
+        return False
+    limits = [manifest and manifest.shore_pass_valid_upto or vessel.shore_pass_valid_upto]
+    latest = db.query(ShorePass).filter(ShorePass.crew_assignment_id == previous.id).order_by(
+        ShorePass.created_at.desc(), ShorePass.id.desc()).first()
+    if latest is not None:
+        if str(latest.status or "").lower() in {"rejected", "revoked", "cancelled"}:
+            return False
+        limits.append(latest.expires_at)
+    limits = [_aware_utc(value) for value in limits if value is not None]
+    return bool(limits) and min(limits) > _utcnow()
 
 
 def self_selected_assignment(
@@ -527,7 +567,7 @@ def eligible_assignments_for_profile(
     if profile is None:
         return []
     from app.services.vessel_lifecycle import current_call_predicate
-    return (
+    rows = (
         db.query(CrewAssignment)
         .join(VesselCall, VesselCall.id == CrewAssignment.vessel_call_id)
         .join(Vessel, Vessel.id == VesselCall.vessel_id)
@@ -535,13 +575,14 @@ def eligible_assignments_for_profile(
             CrewAssignment.crew_profile_id == profile.id,
             CrewAssignment.ended_at.is_(None),
             CrewAssignment.signed_off_at.is_(None),
-            ~CrewAssignment.pending_join,
             current_call_predicate(),
             Vessel.agent_id.isnot(None),
         )
         .order_by(CrewAssignment.started_at.desc(), CrewAssignment.id.desc())
         .all()
     )
+    # A planned join is used only while the person is not onboard anywhere.
+    return [row for row in rows if not row.pending_join] or rows
 
 
 def selected_assignment_for_profile(
@@ -583,6 +624,18 @@ def last_assignment_for_profile(db: Session, profile: CrewProfile) -> Optional[C
     if profile.selected_vessel_id:
         previous = previous.filter(VesselCall.vessel_id == profile.selected_vessel_id)
     return previous.order_by(CrewAssignment.started_at.desc(), CrewAssignment.id.desc()).first()
+
+
+def last_agent_assignment_for_profile(db: Session, profile: CrewProfile) -> Optional[CrewAssignment]:
+    """The newest vessel an agent put this person on; never one they only selected themselves."""
+    from app.services.assignment_source import AGENT_ATTESTED
+
+    return db.query(CrewAssignment).join(VesselCall).filter(
+        CrewAssignment.crew_profile_id == profile.id,
+        CrewAssignment.source.in_(AGENT_ATTESTED),
+        ~CrewAssignment.pending_join,
+    ).order_by(func.coalesce(CrewAssignment.signed_off_at, CrewAssignment.ended_at, CrewAssignment.started_at).desc(),
+               CrewAssignment.id.desc()).first()
 
 
 def port_without_current_call(profile: CrewProfile, last: Optional[CrewAssignment]) -> Optional[str]:

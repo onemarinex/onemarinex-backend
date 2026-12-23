@@ -66,7 +66,7 @@ def test_transfer_and_movement_rows_carry_the_call_zone(db):
     with db.no_autoflush:  # Attached but never flushed: no transfer row is written.
         db.add(transfer)
         assert serialize(transfer)["port_timezone"] == "Asia/Dubai"
-        assert driver_output(transfer)["port_timezone"] == "Asia/Dubai"
+        assert driver_output(db, transfer)["port_timezone"] == "Asia/Dubai"
         db.expunge(transfer)
 
 

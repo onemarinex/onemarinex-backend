@@ -70,6 +70,7 @@ def test_tokens_carry_kind_and_id_and_each_dependency_accepts_only_its_own(env):
 
 def test_user_reset_code_guessing_is_locked_out_without_touching_the_password(env, monkeypatch):
     client, _, engine = env
+    monkeypatch.setattr("app.api.v1.routes_auth.mail_ready", lambda: True)
     monkeypatch.setattr("app.api.v1.routes_auth.send_password_reset_code", lambda **kwargs: True)
     with Session(engine) as db:
         db.add(User(email="crew@example.com", hashed_password=get_password_hash("crew-original-1"), role="crew"))
@@ -244,3 +245,39 @@ def test_signup_mail_failure_is_reported_without_resetting_attempts(monkeypatch)
             registration.send_registration_otp(registration.SendOtpIn(email='new@example.com'), db=db)
         assert retry.value.status_code == 429
     engine.dispose()
+
+
+def test_reset_reports_a_broken_mail_server_the_same_way_for_every_email(env, monkeypatch):
+    client, _, engine = env
+    monkeypatch.setattr("app.services.email.SMTP_HOST", "")
+    with Session(engine) as db:
+        db.add(User(email="known@example.com", hashed_password=get_password_hash("crew-original-1"), role="crew"))
+        db.commit()
+    known, unknown = (client.post("/auth/forgot-password", json={"email": e}) for e in ("known@example.com", "nobody@example.com"))
+    assert known.status_code == unknown.status_code == 503 and known.json() == unknown.json()
+    with Session(engine) as db:
+        assert db.query(PasswordReset).count() == 0
+    monkeypatch.setattr("app.api.v1.routes_auth.mail_ready", lambda: True)
+    monkeypatch.setattr("app.api.v1.routes_auth.send_password_reset_code", lambda **kwargs: False)
+    known, unknown = (client.post("/auth/forgot-password", json={"email": e}) for e in ("known@example.com", "nobody@example.com"))
+    assert known.status_code == unknown.status_code == 200 and known.json() == unknown.json()
+
+
+def test_shared_login_serves_drivers_and_refuses_retired_ones(env):
+    client, _, engine = env
+    with Session(engine) as db:
+        provider = db.query(AggregatorProfile).first()
+        db.add(User(email="both@example.com", hashed_password=get_password_hash("agent-pass-1"), role="crew"))
+        for email, status in (("Both@example.com", "Available"), ("gone@example.com", "Retired")):
+            db.add(Driver(aggregator_id=provider.id, name="D", email=email, phone="+919000000009", status=status,
+                          vehicle_number="V", hashed_password=get_password_hash("driver-pass-1"), is_temp_password=0))
+        db.commit()
+
+    def sign_in(email, password):
+        return client.post("/auth/login-unified", json={"email": email, "password": password})
+
+    # More driver sign-ins than the attempt limit must not lock the user account.
+    assert {sign_in("both@example.com", "driver-pass-1").json()["role"] for _ in range(7)} == {"driver"}
+    assert sign_in("both@example.com", "agent-pass-1").json()["role"] == "crew"
+    assert sign_in("both@example.com", "wrong-pass-1").status_code == 401
+    assert sign_in("gone@example.com", "driver-pass-1").status_code == 403

@@ -382,6 +382,8 @@ class CrewProfileOut(BaseModel):
     cab_booking_locked: bool = False
     current_port_call: bool = False
     vessel_context: str = "selected"
+    # History only: set while no agent assignment is current on a partnered vessel.
+    last_agent_assigned_vessel: Optional[str] = None
     assignment_source: Optional[str] = None
     eligibility_reason: Optional[str] = None
     shore_pass_valid_until: Optional[datetime] = None
@@ -1074,6 +1076,9 @@ def update_crew_profile(
 
     return {"message": "Profile updated successfully"}
 
+NO_ACTIVE_CALL_REASON = "No active port call is available. Select your current vessel or contact your agent."
+
+
 @router.get("/profile", response_model=CrewProfileOut)
 def get_crew_profile(
     crew_assignment_id: Optional[int] = None,
@@ -1084,44 +1089,54 @@ def get_crew_profile(
     if not profile:
         raise HTTPException(status_code=404, detail="Crew profile not found")
         
-    from app.services.historical_context import port_without_current_call, selected_assignment_for_profile
+    from app.db.models.vessel import Vessel
+    from app.services.assignment_source import is_agent_attested
+    from app.services.historical_context import (
+        active_vessel_call, last_agent_assignment_for_profile, last_assignment_for_profile,
+        port_without_current_call, selected_assignment_for_profile,
+    )
+    from app.services.shore_leave_eligibility import shore_leave_decision
+    from app.services.vessel_lifecycle import call_is_current, effective_vessel_status
 
     try:
-        assignment = selected_assignment_for_profile(
-            db, profile, crew_assignment_id
-        )
+        try:
+            assignment = selected_assignment_for_profile(db, profile, crew_assignment_id)
+        except ValueError:
+            # A saved selection that has ended never hides the current assignment.
+            if crew_assignment_id is None or not db.query(CrewAssignment.id).filter(
+                CrewAssignment.id == crew_assignment_id, CrewAssignment.crew_profile_id == profile.id,
+            ).first():
+                raise
+            assignment = selected_assignment_for_profile(db, profile, None)
     except ValueError as exc:
-        # A saved selection may now be historical. Preserve its label without
-        # turning it back into an operational assignment.
-        from app.db.models.crew_assignment import CrewAssignment
-        assignment = db.query(CrewAssignment).filter(
-            CrewAssignment.id == crew_assignment_id,
-            CrewAssignment.crew_profile_id == profile.id,
-        ).first() if crew_assignment_id is not None else None
-        if assignment is None:
-            raise HTTPException(status_code=409, detail=str(exc))
+        raise HTTPException(status_code=409, detail=str(exc))
 
     # F05-07: the legacy profile alias stays private; only an own assignment's ref is shown.
     output = CrewProfileOut.model_validate(profile).model_copy(update={"hpid": None})
-    from app.services.shore_leave_eligibility import shore_leave_decision
-    from app.services.vessel_lifecycle import call_is_current, effective_vessel_status
+    # The port Home and Supplies share while no assignment is current.
+    idle_port = port_without_current_call(profile, last_assignment_for_profile(db, profile))
+    last_agent = None
     if assignment is None:
-        from app.services.historical_context import last_assignment_for_profile
-        assignment = last_assignment_for_profile(db, profile)
-    if assignment is None:
-        # No assignment, so the card turns on the vessel they chose. An agency
-        # runs it and has not added them yet — PENDING, and waiting on someone
-        # — or no agency runs it here, in which case shore leave is not a thing
-        # they are waiting for and no card belongs on the screen.
-        #
+        last_agent = last_agent_assignment_for_profile(db, profile)
         # Resolved from the selected vessel id rather than the profile's vessel
         # *name*: the list spans every port now, and two ships can share a name.
-        from app.db.models.vessel import Vessel
-
         selected = (
             db.query(Vessel).filter(Vessel.id == profile.selected_vessel_id).first()
             if profile.selected_vessel_id else None
         )
+        selected_call = active_vessel_call(db, selected, create=False)
+        if selected_call is not None:
+            # A self-selected booking context, or a confirmed sign-off, on this very call.
+            assignment = db.query(CrewAssignment).filter(
+                CrewAssignment.vessel_call_id == selected_call.id,
+                CrewAssignment.crew_profile_id == profile.id,
+                or_(CrewAssignment.ended_at.is_(None), CrewAssignment.signed_off_at.isnot(None)),
+            ).order_by(CrewAssignment.id.desc()).first()
+        elif last_agent is not None and (selected is None or last_agent.vessel_call.vessel_id == selected.id):
+            assignment = last_agent
+    if assignment is None:
+        # Founder rules A-C (22 Dec 2026): an agency's vessel waits for its agent, a
+        # vessel no agency runs needs no card, and outside the call there is no port call.
         selected_agency = None
         if selected is not None:
             selected_agency = selected.agency_name
@@ -1130,10 +1145,10 @@ def get_crew_profile(
             ):
                 selected_agency = selected.agent.agent_profile.agency_name
         agency_managed = is_partnered_agency(selected_agency)
-        from app.services.historical_context import active_vessel_call
-        selected_call = active_vessel_call(db, selected, create=False)
         current = selected_call is not None
         return output.model_copy(update={
+            "current_port": idle_port,
+            "vessel": selected.name if selected else output.vessel,
             "mapping_status": "Unmapped",
             "shore_pass_eligible": False,
             "agency_name": selected_agency or "Other",
@@ -1143,8 +1158,9 @@ def get_crew_profile(
             # Waiting on an agent is still not permission to book a cab.
             "cab_booking_locked": agency_managed or not current,
             "current_port_call": current,
-            "vessel_context": "selected" if current else "last_assigned",
-            "eligibility_reason": None if current and not agency_managed else ("Your agent has not added you to this port call's crew list." if current else "No active port call is available. Select your current vessel or contact your agent."),
+            "vessel_context": "selected",
+            "last_agent_assigned_vessel": last_agent.vessel_call.vessel_name if agency_managed and last_agent else None,
+            "eligibility_reason": None if current and not agency_managed else ("Your agent has not added you to this port call's crew list." if current else NO_ACTIVE_CALL_REASON),
             "vessel_status": effective_vessel_status(selected) if selected else None,
         })
 
@@ -1156,10 +1172,13 @@ def get_crew_profile(
     agency_name = call.agency_name or "Other"
     decision = shore_leave_decision(db, assignment)
     current = call_is_current(call) and assignment.ended_at is None and assignment.signed_off_at is None
+    if not current:
+        last_agent = last_agent or last_agent_assignment_for_profile(db, profile)
+    partnered = is_partnered_agency(agency_name)
     return output.model_copy(update={
         "hpid": assignment.public_ref,
         "sos_email": assignment.emergency_email,
-        "current_port": call.port_name if current else port_without_current_call(profile, assignment),
+        "current_port": call.port_name if current else idle_port,
         "vessel": call.vessel_name,
         "vessel_imo": call.imo_number,
         "vessel_type": vessel.vessel_type if vessel else None,
@@ -1171,15 +1190,18 @@ def get_crew_profile(
         "mapping_status": manifest.status if manifest else "Mapped",
         "shore_pass_eligible": decision.eligible and decision.status == "ELIGIBLE",
         "agency_name": agency_name,
-        "has_partnered_agency": is_partnered_agency(agency_name),
+        "has_partnered_agency": partnered,
         "vessel_exists": vessel is not None,
-        # An assignment exists, so the agent has decided one way or the other.
-        "shore_leave_status": decision.status,
+        # A closed membership is history, whatever its eligibility was.
+        "shore_leave_status": decision.status if current else "NO_ACTIVE_CALL",
         "cab_booking_locked": not decision.eligible,
         "current_port_call": current,
-        "vessel_context": "current" if current else "last_assigned",
+        "vessel_context": ("current" if is_agent_attested(assignment.source) else "selected") if current else (
+            "last_assigned" if is_agent_attested(assignment.source) else "selected"),
+        "last_agent_assigned_vessel": last_agent.vessel_call.vessel_name if last_agent and (
+            partnered or is_agent_attested(assignment.source)) else None,
         "assignment_source": assignment.source,
-        "eligibility_reason": decision.reason,
+        "eligibility_reason": decision.reason if current else NO_ACTIVE_CALL_REASON,
         "shore_pass_valid_until": decision.valid_until,
     })
 

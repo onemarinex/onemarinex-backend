@@ -49,6 +49,8 @@ from app.services.vendor_ranking import (
 )
 from app.services.vendor_data import normalize_vendor_information, validate_coordinates
 
+from app.services.call_actuals import CallActualIn, record_actual
+
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
@@ -390,6 +392,48 @@ def list_identity_conflicts(
         "page": page,
         "limit": limit,
     }
+
+
+@router.get("/assignment-conflicts")
+def list_assignment_conflicts(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    """Crew that different agencies hold on current calls at the same time.
+
+    Read live from the assignments, so an entry clears itself once one agency
+    signs the person off or removes them.
+    """
+    verify_superadmin(current_user)
+    from app.db.models.crew_assignment import CrewAssignment
+    from app.db.models.vessel_call import VesselCall
+    from app.services.assignment_source import AGENT_ATTESTED
+    from app.services.vessel_lifecycle import current_call_predicate
+
+    people = {}
+    for row in (
+        db.query(CrewAssignment)
+        .join(VesselCall, VesselCall.id == CrewAssignment.vessel_call_id)
+        .filter(CrewAssignment.crew_profile_id.isnot(None), CrewAssignment.ended_at.is_(None),
+                CrewAssignment.signed_off_at.is_(None), CrewAssignment.source.in_(AGENT_ATTESTED),
+                current_call_predicate())
+        .order_by(CrewAssignment.crew_profile_id, CrewAssignment.id)
+    ):
+        people.setdefault(row.crew_profile_id, []).append(row)
+    items = []
+    for profile_id, rows in people.items():
+        # A planned join elsewhere is not a conflict while the person is onboard.
+        rows = [row for row in rows if not row.pending_join] or rows
+        if len({row.vessel_call.agency_id for row in rows}) < 2:
+            continue
+        items.append({
+            "crew_profile_id": profile_id,
+            "crew_name": rows[0].crew_profile.full_name if rows[0].crew_profile else rows[0].crew_name,
+            "assignments": [{
+                "assignment_id": row.id, "reference": row.public_ref, "movement_status": row.movement_status,
+                "vessel_id": row.vessel_call.vessel_id, "vessel_name": row.vessel_call.vessel_name,
+                "port_name": row.vessel_call.port_name, "agency_name": row.vessel_call.agency_name,
+                "started_at": row.started_at,
+            } for row in rows],
+        })
+    return {"items": items, "total": len(items)}
 
 
 @router.get("/identity-conflicts/{conflict_id}")
@@ -1885,56 +1929,11 @@ def classification_history(vessel_id: int, db: Session = Depends(get_db),
              "changes": history.get(c.id, [])} for c in calls]
 
 
-class CallActualIn(BaseModel):
-    event: Literal["ATA", "ATD"]
-    occurred_at: datetime
-    evidence_reference: str = Field(min_length=1, max_length=255)
-    expected_revision: int = Field(ge=0, le=2)
-
-
 @router.post("/vessel-calls/{call_id}/actuals")
 def record_call_actual(call_id: int, body: CallActualIn, db: Session = Depends(get_db),
                        current_user: User = Depends(get_current_user)):
-    from app.db.models.vessel_call import VesselCall, VesselCallActual
-    from app.services.vessel_lifecycle import _aware_utc
-
     verify_superadmin(current_user)
-    if body.occurred_at.utcoffset() is None or not body.evidence_reference.strip():
-        raise HTTPException(422, "Provide a time with its UTC offset and an evidence reference.")
-    occurred_at = body.occurred_at.astimezone(timezone.utc)
-    if occurred_at > datetime.now(timezone.utc):
-        raise HTTPException(422, "Actual events cannot be in the future.")
-    # Lock the master before its call, in the same order as return admission.
-    vessel_id = db.query(VesselCall.vessel_id).filter_by(id=call_id).scalar()
-    if vessel_id is None:
-        raise HTTPException(404, "Vessel call not found.")
-    vessel = db.query(Vessel).filter_by(id=vessel_id).with_for_update().populate_existing().one()
-    call = db.query(VesselCall).filter_by(id=call_id, vessel_id=vessel_id).with_for_update().populate_existing().one()
-    actuals = {entry.event: entry for entry in db.query(VesselCallActual).filter_by(call_id=call_id)}
-    if body.expected_revision != len(actuals) or call.ended_at is not None or vessel.status == "Archived":
-        raise HTTPException(409, "The call has changed. Reload its current state.")
-    if body.event == "ATA":
-        if actuals or call.status not in {"SCHEDULED", "ACTIVE", "IN_PORT", "DEPARTING"}:
-            raise HTTPException(409, "Arrival cannot be recorded for this call.")
-        previous = db.query(func.max(VesselCall.ended_at)).filter(
-            VesselCall.vessel_id == vessel_id, VesselCall.id != call_id,
-        ).scalar()
-        if previous and occurred_at < _aware_utc(previous):
-            raise HTTPException(422, "Arrival precedes the end of an earlier call.")
-        call.status, call.started_at, vessel.status = "ARRIVED", occurred_at, "Active"
-    else:
-        arrival = actuals.get("ATA")
-        if arrival is None or "ATD" in actuals:
-            raise HTTPException(409, "Record arrival before departure.")
-        if occurred_at < _aware_utc(arrival.occurred_at):
-            raise HTTPException(422, "Departure precedes arrival.")
-        call.status, call.ended_at, vessel.status = "SAILED", occurred_at, "Departed"
-    from app.services.port_time import call_port_timezone
-    zone = call_port_timezone(db, call)
-    db.add(VesselCallActual(port_timezone=zone, call_id=call.id, event=body.event, occurred_at=occurred_at,
-                            actor_id=current_user.id, evidence_reference=body.evidence_reference.strip()))
-    db.commit()
-    return {"call_id": call_id, "revision": len(actuals) + 1, "event": body.event, "occurred_at": occurred_at}
+    return record_actual(db, call_id, body, current_user)
 
 
 def _agency_key(name) -> str:
