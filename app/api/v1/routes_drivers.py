@@ -16,6 +16,7 @@ from app.db.models.pricing_controls import PricingVehicleCategory
 from app.api.v1.routes_auth import get_current_user
 from app.api.v1.deps import get_current_driver
 from app.services.booking_service import CompleteRideIn
+from app.services.driver_reviews import with_review_counts
 from app.services.auth import get_password_hash, verify_password
 from app.services.auth_sessions import create_session, resolve_session, revoke_all_sessions, revoke_other_sessions, revoke_session, rotate_session
 from pydantic import BaseModel, Field
@@ -89,7 +90,7 @@ def _with_setup_status(db: Session, drivers: List[Driver]) -> List[Driver]:
             d.setup_status = "code_sent" if codes[d.id] >= now else "code_expired"
         else:
             d.setup_status = "email_failed" if d.hashed_password is None else "temporary_password"
-    return drivers
+    return with_review_counts(db, drivers)
 
 class DriverBase(BaseModel):
     name: str
@@ -110,6 +111,7 @@ class DriverResponse(DriverBase):
     hpid: Optional[str] = None
     status: str
     rating: float
+    review_count: Optional[int] = None
     total_rides: int = 0
     today_rides: int = 0
     today_rides_timezone: Optional[str] = None

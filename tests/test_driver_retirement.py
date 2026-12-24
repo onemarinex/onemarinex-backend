@@ -13,6 +13,7 @@ from sqlalchemy.pool import StaticPool
 
 import app.db.base  # noqa: F401
 from app.api.v1 import routes_auth, routes_drivers
+from app.db.models.booking_review import BookingReview
 from app.db.models.agency_transfer import AgencyTransfer
 from app.db.models.aggregator_profile import AggregatorProfile
 from app.db.models.auth_session import AuthSession
@@ -37,7 +38,7 @@ def env(monkeypatch):
     monkeypatch.setattr("app.services.attempt_limits.ATTEMPT_COOLDOWN", timedelta(0))
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
     # Port tables: the driver detail resolves its operating port's day (TZ-08).
-    for model in (User, Port, PortRule, PortGeography, AggregatorProfile, Driver, AuthSession, LoginEvent, PasswordReset, CabBooking, AgencyTransfer):
+    for model in (User, Port, PortRule, PortGeography, AggregatorProfile, Driver, AuthSession, LoginEvent, PasswordReset, CabBooking, BookingReview, AgencyTransfer):
         model.__table__.create(engine)
     with Session(engine) as db:
         for n in (1, 2):

@@ -88,7 +88,7 @@ METRICS: tuple[Metric, ...] = (
         eligible_status="VesselRoleClaim.status = APPROVED and revoked_at is null",
         missing_data="a claim with no canonical vessel is excluded and counted as unresolved",
         availability="ready",
-        caveat="Distinct by vessel, not by claim. A company holding Owner and ISM on one ship is one vessel, not two -- section 22 names this double count directly.",
+        caveat="Distinct by vessel, not by claim. A company holding Owner and ISM on one ship is one vessel, not two.",
         suppression_threshold=0,
     ),
     Metric(
@@ -102,7 +102,7 @@ METRICS: tuple[Metric, ...] = (
         eligible_status="the call intersects [effective_start, effective_end)",
         missing_data="a call with no started_at is excluded and reported as unresolved",
         availability="labelled",
-        caveat="A call may be only partly inside tenure. Listing it does not entitle the company to the events inside it -- section 7 is explicit that each event is attributed by its own timestamp.",
+        caveat="A call may be only partly inside tenure. Listing it does not entitle the company to the events inside it: each event is counted by its own time.",
         suppression_threshold=0,
     ),
     Metric(
@@ -116,7 +116,7 @@ METRICS: tuple[Metric, ...] = (
         eligible_status="CrewAssignment.shore_pass_eligible is true",
         missing_data="eligibility is a current flag, not a historical snapshot. A figure for a past call reflects the flag now, not then.",
         availability="labelled",
-        caveat="Section 22 asks 'eligibility at what time?' and there is no answer in the schema: the flag carries no history. Label the figure as current state, never as what was true during the call.",
+        caveat="This is the current state: who is marked eligible now, which may differ from who was eligible during the call.",
         suppression_threshold=0,
     ),
     Metric(
@@ -158,7 +158,7 @@ METRICS: tuple[Metric, ...] = (
         eligible_status="the booking resolves to a canonical vessel and call",
         missing_data="a booking with no resolved call is excluded, not guessed",
         availability="ready",
-        caveat="A booking is not a trip, not a crew member ashore, and not a welfare outcome. Section 22 lists all three.",
+        caveat="A booking is not a trip, not a crew member ashore, and not a welfare outcome.",
         suppression_threshold=0,
     ),
     Metric(
@@ -214,7 +214,7 @@ METRICS: tuple[Metric, ...] = (
         eligible_status="the request resolves to a canonical vessel and call",
         missing_data="an unresolved request is excluded and reported as unresolved",
         availability="ready",
-        caveat="Aggregate only. No precise location and no contact detail: section 10 says this section carries no raw incident or SOS.",
+        caveat="Aggregate only. No precise location and no contact detail.",
         suppression_threshold=5,
     ),
     Metric(
@@ -256,7 +256,7 @@ METRICS: tuple[Metric, ...] = (
         eligible_status="the service category is on the agreed welfare list",
         missing_data="an uncategorised service is excluded, never assumed welfare",
         availability="unavailable",
-        caveat="The categories are not agreed. Section 22 forbids mental-health scores and any claimed wellbeing outcome inferred from rides: a crew member taking a cab to a restaurant is a cab ride, not evidence of welfare. Needs an agreed category list first.",
+        caveat="A crew member taking a cab to a restaurant is a cab ride, not evidence of welfare. This figure needs an agreed list of categories first.",
         suppression_threshold=5,
     ),
     Metric(

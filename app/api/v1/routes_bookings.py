@@ -16,6 +16,7 @@ from app.services import attempt_limits
 from app.services.booking_notices import first_usable_phone
 from app.db.models.cab_booking import CabBooking, BookingStatus
 from app.db.models.driver import Driver
+from app.services.driver_reviews import with_review_counts
 from app.db.models.driver_magic_link import DriverMagicLink
 from app.db.models.user import User
 from app.db.session import get_db
@@ -556,8 +557,9 @@ def list_eligible_drivers(
             "vehicle_type": driver.vehicle_type,
             "status": driver.status,
             "rating": driver.rating,
+            "review_count": driver.review_count,
         }
-        for driver in eligible
+        for driver in with_review_counts(db, eligible)
     ]
 
 
