@@ -13,6 +13,7 @@ from app.db.models.agent_profile import AgentProfile
 from app.db.models.shipping_company import CompanyAuditEvent
 from app.db.models.email_verification import EmailVerification
 from app.services.auth import get_password_hash, verify_password
+from app.services.attempt_limits import AUTH, record_success
 from app.services.auth_sessions import create_session, revoke_all_sessions
 from app.services.email import send_email_verification_code
 from app.services.crew_reference import normalize_nationality, normalize_rank
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 OTP_TTL_MINUTES = 10
 OTP_RESEND_COOLDOWN_SECONDS = 60
 OTP_MAX_ATTEMPTS = 5
+OTP_MAX_CODES_PER_HOUR = 5  # each code has its own guess budget, so codes are limited too
 
 
 def _check_otp_locked(db: Session, email: str, code: str) -> bool:
@@ -180,8 +182,8 @@ def send_registration_otp(body: SendOtpIn, db: Session = Depends(get_db)):
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=409, detail="Email already registered")
 
-    # F05-03: serialise resends per address; a resend neither resets the guess
-    # budget of a live code nor fires more than once a minute.
+    # F05-03: serialise resends per address; one a minute and a few an hour, so a
+    # fresh guess budget per code cannot be used to guess without limit.
     if db.bind.dialect.name == "postgresql":
         db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:e))"), {"e": "signup-otp:" + email})
     now = datetime.utcnow()
@@ -189,18 +191,23 @@ def send_registration_otp(body: SendOtpIn, db: Session = Depends(get_db)):
     if previous and previous.created_at and now - previous.created_at < timedelta(seconds=OTP_RESEND_COOLDOWN_SECONDS):
         raise HTTPException(status_code=429, detail="Please wait a minute before requesting another code.",
                             headers={"Retry-After": str(OTP_RESEND_COOLDOWN_SECONDS)})
-    carried = previous.attempts if previous and previous.expires_at > now else 0
-    # Invalidate any previous codes for this email.
-    db.query(EmailVerification).filter(EmailVerification.email == email).delete()
+    # Only the newest code is ever checked; the last hour's rows stay to be counted.
+    codes = db.query(EmailVerification).filter(EmailVerification.email == email)
+    codes.filter(EmailVerification.created_at <= now - timedelta(hours=1)).delete()
+    if codes.count() >= OTP_MAX_CODES_PER_HOUR:
+        raise HTTPException(status_code=429, detail="Too many codes requested. Please try again in an hour.",
+                            headers={"Retry-After": "3600"})
     code = f"{secrets.randbelow(1_000_000):06d}"
-    db.add(EmailVerification(
+    challenge = EmailVerification(
         email=email,
         code_hash=get_password_hash(code),
         expires_at=now + timedelta(minutes=OTP_TTL_MINUTES),
-        attempts=carried,
-    ))
+    )
+    db.add(challenge)
     db.commit()
     if not send_email_verification_code(to=email, code=code):
+        db.delete(challenge)  # nobody received it: no wait, and it does not count
+        db.commit()
         raise HTTPException(status_code=503, detail="Could not send verification code. Try again shortly.")
     return {"message": "Verification code sent."}
 
@@ -465,6 +472,7 @@ def update_aggregator(
                 user.mobile_number = user_updates["mobile_number"]
             if user_updates.get("password"):
                 user.hashed_password = get_password_hash(user_updates["password"])
+                record_success(user, fields=AUTH)  # the lockout guarded the old password
                 revoke_all_sessions(db, user.id, "user")
 
     # Leaving Active ends existing sessions so old bearers cannot keep operating.

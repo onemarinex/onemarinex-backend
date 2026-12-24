@@ -178,8 +178,8 @@ def test_setup_code_redemption_tolerates_legacy_duplicate_emails(env):
         assert db.get(Driver, new_id).is_temp_password == 0
 
 
-def test_signup_otp_resend_is_rate_limited_and_keeps_the_guess_budget(monkeypatch):
-    """F05-03: a resend cannot be used to reset the five-guess budget or flood an inbox."""
+def test_signup_otp_resend_is_limited_and_a_new_code_has_its_own_guess_budget(monkeypatch):
+    """F05-03: used-up guesses do not spoil the next code; codes are limited per hour instead."""
     from datetime import datetime, timedelta
 
     from fastapi import FastAPI
@@ -213,16 +213,26 @@ def test_signup_otp_resend_is_rate_limited_and_keeps_the_guess_budget(monkeypatc
         db.commit()
     assert send().status_code == 200
     with Session(engine) as db:
-        assert db.query(EmailVerification.attempts).scalar() == 5  # live code's budget carried over
-        db.query(EmailVerification).update({"expires_at": datetime.utcnow() - timedelta(seconds=1),
-                                            "created_at": datetime.utcnow() - timedelta(minutes=11)})
-        db.commit()
+        assert db.query(EmailVerification.attempts).order_by(EmailVerification.id.desc()).first()[0] == 0
+
+    def age(minutes):
+        with Session(engine) as db:
+            db.query(EmailVerification).update({"created_at": datetime.utcnow() - timedelta(minutes=minutes)})
+            db.commit()
+
+    for _ in range(3):
+        age(2)
+        assert send().status_code == 200
+    age(2)
+    sixth = send()
+    assert sixth.status_code == 429 and "hour" in sixth.json()["detail"]
+    age(61)
     assert send().status_code == 200
     with Session(engine) as db:
-        assert db.query(EmailVerification.attempts).scalar() == 0  # an expired code's count does not
+        assert db.query(EmailVerification).count() == 1  # rows older than the window are dropped
 
 
-def test_signup_mail_failure_is_reported_without_resetting_attempts(monkeypatch):
+def test_signup_mail_failure_keeps_the_earlier_code_and_starts_no_wait(monkeypatch):
     from datetime import datetime, timedelta
     from app.api.v1 import registration
     from app.db.models.email_verification import EmailVerification
@@ -243,7 +253,7 @@ def test_signup_mail_failure_is_reported_without_resetting_attempts(monkeypatch)
         assert db.query(EmailVerification).one().attempts == 3
         with pytest.raises(HTTPException) as retry:
             registration.send_registration_otp(registration.SendOtpIn(email='new@example.com'), db=db)
-        assert retry.value.status_code == 429
+        assert retry.value.status_code == 503
     engine.dispose()
 
 
