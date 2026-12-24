@@ -1,4 +1,4 @@
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from fastapi import FastAPI
@@ -13,6 +13,7 @@ from app.db.models.aggregator_profile import AggregatorProfile
 from app.db.models.auth_session import AuthSession
 from app.db.models.agent_profile import AgentProfile
 from app.db.models.driver import Driver
+from app.db.models.email_verification import EmailVerification
 from app.db.models.login_event import LoginEvent
 from app.db.models.user import User
 from app.db.session import get_db
@@ -22,11 +23,12 @@ from app.services.auth import create_access_token, get_password_hash
 @pytest.fixture
 def client():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    for table in (User.__table__, AggregatorProfile.__table__, Driver.__table__, AgentProfile.__table__, AuthSession.__table__, LoginEvent.__table__):
+    for table in (User.__table__, AggregatorProfile.__table__, Driver.__table__, AgentProfile.__table__, AuthSession.__table__, LoginEvent.__table__, EmailVerification.__table__):
         table.create(engine)
     with Session(engine) as db:
         db.add(User(email="crew-fixture@example.com", hashed_password=get_password_hash("fixture-password"), role="crew"))
         db.add(Driver(aggregator_id=1, name="Fixture Driver", email="driver-fixture@example.com", phone="0000000000", vehicle_number="TEST", hashed_password=get_password_hash("fixture-password"), is_temp_password=0))
+        db.add(EmailVerification(email="vendor-fixture@example.com", code_hash=get_password_hash("123456"), expires_at=datetime.utcnow() + timedelta(minutes=10)))
         db.commit()
     app = FastAPI()
     app.include_router(routes_auth.router, prefix="/auth")
@@ -69,7 +71,11 @@ def test_legacy_token_without_a_session_is_rejected(client):
 
 
 def test_signup_issues_a_usable_session(client):
-    response = client.post("/auth/signup", json={"email": "vendor-fixture@example.com", "password": "fixture-password", "role": "vendor"})
+    body = {"email": "vendor-fixture@example.com", "password": "fixture-password", "role": "vendor"}
+    assert client.post("/auth/signup", json=body).status_code == 422  # no emailed code
+    assert client.post("/auth/signup", json={**body, "otp": "000000"}).status_code == 400
+    assert client.post("/auth/signup", json={**body, "email": "someone-else@example.com", "otp": "123456"}).status_code == 400
+    response = client.post("/auth/signup", json={**body, "otp": "123456"})
     assert response.status_code == 201, response.text
     tokens = response.json()
     assert client.get("/users/me", headers={"Authorization": "Bearer " + tokens["access_token"]}).status_code == 200

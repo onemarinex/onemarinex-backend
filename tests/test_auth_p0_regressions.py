@@ -139,3 +139,27 @@ def test_reset_budget_migration_expires_legacy_challenges_and_roundtrips():
             migration.downgrade()
         assert {column["name"] for column in inspect(connection).get_columns("password_resets")} == {"id", "expires_at"}
     engine.dispose()
+
+
+@pytest.mark.parametrize("weak", ["", "x", "short-1", "old-secret"])
+def test_password_change_refuses_blank_short_or_unchanged_passwords(engine, weak):
+    with Session(engine) as db:
+        user = User(email="crew@example.com", role="crew", hashed_password=get_password_hash("old-secret"))
+        db.add(user)
+        db.commit()
+        with pytest.raises(HTTPException) as failure:
+            change_password(ChangePasswordIn(old_password="old-secret", new_password=weak), user, db, None)
+        assert failure.value.status_code == 400
+        assert verify_password("old-secret", user.hashed_password)
+
+
+def test_a_successful_reset_lifts_the_login_lockout(engine):
+    with Session(engine) as db:
+        user = User(email="locked@example.com", role="crew", hashed_password=get_password_hash("old-secret"),
+                    failed_auth_attempts=5, auth_locked_until=datetime.now(timezone.utc) + timedelta(minutes=15))
+        db.add(user)
+        db.flush()
+        db.add(PasswordReset(user_id=user.id, token=get_password_hash("123456"), expires_at=datetime.utcnow() + timedelta(minutes=10)))
+        db.commit()
+        reset_password(ResetPasswordIn(email=user.email, code="123456", new_password="new-secret"), db)
+        assert login(LoginIn(email=user.email, password="new-secret"), db).access_token

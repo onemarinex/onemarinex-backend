@@ -22,6 +22,7 @@ from app.services.auth import (
     verify_password,
     require_active_agent,
 )
+from app.services.attempt_limits import AUTH, record_success
 from app.services.auth_sessions import create_session, resolve_session, revoke_all_sessions, revoke_other_sessions, revoke_session, rotate_session
 
 router = APIRouter()
@@ -122,6 +123,7 @@ class SignupIn(BaseModel):
     name: Optional[str] = Field(default=None, max_length=120)
     email: EmailStr
     password: str = Field(min_length=6)
+    otp: str = Field(min_length=6, max_length=6)  # emailed by /registration/send-otp
     # G03/D04: no public Agent issuer. Agents are provisioned (approved) by a Super Admin.
     role: str = Field(pattern="^(shipping_company|vendor)$")
 
@@ -154,12 +156,20 @@ class LogoutIn(BaseModel):
 # ----------------------------
 @router.post("/signup", response_model=AuthOut, status_code=status.HTTP_201_CREATED)
 def signup(body: SignupIn, db: Session = Depends(get_db)):
+    from app.api.v1.registration import _check_otp_locked
+    from app.db.models.email_verification import EmailVerification
+
     email = body.email.lower().strip()
+
+    # Same proof as crew sign-up: nobody opens an account on someone else's email.
+    if not _check_otp_locked(db, email, body.otp):
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code")
 
     # enforce uniqueness
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=409, detail="Email already registered")
 
+    db.query(EmailVerification).filter(EmailVerification.email == email).delete()
     user = User(
         name=(body.name or "").strip() or None,
         email=email,
@@ -318,7 +328,9 @@ def change_password(
         raise HTTPException(status_code=401, detail="Invalid session")
     if not verify_password(body.old_password, current_user.hashed_password):
         raise HTTPException(status_code=400, detail="Incorrect old password")
-        
+    if len(body.new_password) < 8 or body.new_password == body.old_password:
+        raise HTTPException(status_code=400, detail="Choose a new password of at least 8 characters")
+
     current_user.hashed_password = get_password_hash(body.new_password)
     current_user.must_change_password = False
     revoke_other_sessions(db, current_user.id, "user", authorization)
@@ -401,6 +413,7 @@ def reset_password(body: ResetPasswordIn, db: Session = Depends(get_db)):
 
     user.hashed_password = get_password_hash(body.new_password)
     user.must_change_password = False
+    record_success(user, fields=AUTH)  # the lockout guarded the old password
     revoke_all_sessions(db, user.id, "user")
     db.query(PasswordReset).filter(PasswordReset.user_id == user.id).delete()
     db.commit()

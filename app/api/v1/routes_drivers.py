@@ -18,6 +18,7 @@ from app.api.v1.deps import get_current_driver
 from app.services.booking_service import CompleteRideIn
 from app.services.driver_reviews import with_review_counts
 from app.services.auth import get_password_hash, verify_password
+from app.services.attempt_limits import AUTH, record_success
 from app.services.auth_sessions import create_session, resolve_session, revoke_all_sessions, revoke_other_sessions, revoke_session, rotate_session
 from pydantic import BaseModel, Field
 import secrets
@@ -601,6 +602,7 @@ async def setup_driver_password(body: SetupPasswordIn, db: Session = Depends(get
     driver.hashed_password = get_password_hash(body.new_password)
     driver.is_temp_password = 0
     driver.is_reset_requested = 0
+    record_success(driver, fields=AUTH)  # the lockout guarded the old password
     revoke_all_sessions(db, driver.id, "driver")
     db.query(PasswordReset).filter(PasswordReset.driver_id == driver.id).delete()
     db.commit()

@@ -52,12 +52,20 @@ class SignupIssuesNoAgent(unittest.TestCase):
 
     def test_agent_role_signup_is_refused_and_writes_nothing(self):
         from app.api.v1 import routes_auth
+        from datetime import datetime, timedelta
         from app.db.models.auth_session import AuthSession
+        from app.db.models.email_verification import EmailVerification
         from app.db.session import get_db
+        from app.services.auth import get_password_hash
 
         memory = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-        for table in (User.__table__, AgentProfile.__table__, AuthSession.__table__):
+        for table in (User.__table__, AgentProfile.__table__, AuthSession.__table__, EmailVerification.__table__):
             table.create(memory)
+        with Session(memory) as db:
+            for name in ("agent-self", "vendor-self"):
+                db.add(EmailVerification(email=f"{name}@example.com", code_hash=get_password_hash("123456"),
+                                         expires_at=datetime.utcnow() + timedelta(minutes=10)))
+            db.commit()
         api = FastAPI()
         api.include_router(routes_auth.router, prefix="/auth")
 
@@ -68,9 +76,9 @@ class SignupIssuesNoAgent(unittest.TestCase):
         api.dependency_overrides[get_db] = database
         with TestClient(api) as client:
             refused = client.post("/auth/signup", json={
-                "email": "agent-self@example.com", "password": "fixture-password", "role": "agent"})
+                "email": "agent-self@example.com", "password": "fixture-password", "role": "agent", "otp": "123456"})
             allowed = client.post("/auth/signup", json={
-                "email": "vendor-self@example.com", "password": "fixture-password", "role": "vendor"})
+                "email": "vendor-self@example.com", "password": "fixture-password", "role": "vendor", "otp": "123456"})
         self.assertEqual(refused.status_code, 422)
         self.assertEqual(allowed.status_code, 201)
         with Session(memory) as db:

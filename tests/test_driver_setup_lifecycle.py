@@ -213,3 +213,14 @@ def test_provider_can_retry_after_setup_email_fails(env, monkeypatch):
     response = client.post(f"/drivers/{driver['id']}/reset-password", headers=provider(client))
     assert response.json()["email_sent"] is True
     assert setup(client, sent[0]["to"], sent[0]["code"]).status_code == 200
+
+
+def test_a_setup_code_lifts_the_drivers_login_lockout(env):
+    client, sent, engine = env
+    create_driver(client)
+    with Session(engine) as db:
+        db.query(Driver).update({"failed_auth_attempts": 5, "auth_locked_until": datetime.utcnow() + timedelta(minutes=15)})
+        db.commit()
+    assert client.post("/drivers/setup-password", json={
+        "email": "driver2@example.test", "code": sent[-1]["code"], "new_password": NEW_PASSWORD}).status_code == 200
+    assert login(client, "driver2@example.test", NEW_PASSWORD).status_code == 200
