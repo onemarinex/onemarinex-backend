@@ -19,6 +19,7 @@ from app.db.models.cab_booking import BookingStatus, CabBooking, VehicleType
 from app.db.models.crew_profile import CrewProfile
 from app.db.models.user import User
 from app.db.session import engine
+from app.services.driver_reviews import with_review_counts
 from app.db.models.vessel import Vessel
 from tests.context_fixtures import immutable_call
 
@@ -227,6 +228,11 @@ class BookingReviewScopingTests(unittest.TestCase):
         self.assertEqual(error.exception.status_code, 409)
         self.db.refresh(driver)
         self.assertEqual(driver.rating, 3)
+        unrated = Driver(aggregator_id=provider.id, name="Unrated", phone="0000000001", vehicle_number="TEST2")
+        self.db.add(unrated)
+        self.db.flush()
+        with_review_counts(self.db, [driver, unrated])
+        self.assertEqual((driver.review_count, unrated.review_count, unrated.rating), (1, 0, 5.0))
 
     def test_an_uninvolved_crew_member_cannot_review_someone_else_s_trip(self):
         with self.assertRaises(HTTPException) as error:

@@ -34,6 +34,7 @@ from app.db.models.crew_profile import CrewProfile
 from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.cab_booking import CabBooking, BookingStatus
 from app.db.models.driver import Driver
+from app.services.driver_reviews import with_review_counts
 from app.db.models.port import Port
 from app.db.models.aggregator_profile import AggregatorProfile
 from app.db.models.incident import Incident
@@ -1075,8 +1076,8 @@ def track_drivers(
     current_user: User = Depends(get_current_user),
 ):
     verify_superadmin(current_user)
-    return capped_response(
-        response, db.query(Driver).order_by(Driver.id.desc()), limit=limit)
+    return with_review_counts(db, capped_response(
+        response, db.query(Driver).order_by(Driver.id.desc()), limit=limit))
 
 @router.get("/tracking/aggregators")
 def track_aggregators(
