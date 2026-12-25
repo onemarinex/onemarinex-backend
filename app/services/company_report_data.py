@@ -126,6 +126,9 @@ def enrich(db, company, body, payload, calls, per_port_periods=None):
                 "timezone": strict_port_timezone(db, port_id=body.port_id)}
         payload["port_timezones"] = list(clocks.values())
     payload["port_timezone"] = report_zone(payload)
+    from app.services.shore_leave_rollup import sum_rollups
+    snapshots = [call["metrics"].get("shore_leave_rollup") for call in payload["calls"]]
+    payload["shore_leave_rollup"] = sum_rollups(s for s in snapshots if s is not None)
     groups = {"vessel": {}, "port": {}}
     for call in payload["calls"]:
         for dimension in groups:
@@ -311,3 +314,4 @@ def revalidate_welfare(db, company_id, payload):
     current = prepare(db, company, body)
     if payload["survey_publication_fingerprint"] != current.get("survey_publication_fingerprint") or original != welfare_projection(current):
         raise HTTPException(403, "Survey publication coverage changed. Generate a new report.")
+
