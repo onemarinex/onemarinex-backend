@@ -161,3 +161,14 @@ def test_welfare_month_requires_explicit_scope_and_suppresses_small_ports():
             result = routes_welfare_calls.shore_leave_month(1, Response(), "2026-11", None, db, SimpleNamespace(id=1))
             assert result["total"] is None
             assert result["ports"][0]["metrics"] is None
+
+
+def test_adopted_manifest_sign_on_is_not_a_pending_join():
+    with setup_db() as db:
+        call(db, 1, 10)
+        adopted = CrewAssignment(vessel_call_id=1, crew_name="Adopted", hpid="ADOPTED",
+                                 source="SIGN_ON", vessel_crew_id=7, started_at=START,
+                                 shore_pass_eligible=True)
+        db.add(adopted)
+        db.flush()
+        assert roster_at([adopted], END, closing=True)["crew_onboard"] == 1
