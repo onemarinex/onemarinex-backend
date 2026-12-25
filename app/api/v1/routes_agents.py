@@ -1095,12 +1095,13 @@ class ShoreLeaveReportOut(BaseModel):
     period_end: Optional[str] = None
     generated_at: datetime
 
-    crew_onboard: int
-    eligible_for_shore_leave: int
+    crew_onboard: Optional[int]
+    eligible_for_shore_leave: Optional[int]
     crew_went_ashore: int
     # Share of the crew who were allowed ashore and actually went. Computed
     # server-side so the report and any other reader agree.
-    shore_leave_utilisation_pct: int = 0
+    shore_leave_utilisation_pct: Optional[float] = None
+    shore_leave_rollup: Optional[dict] = None
     completed_trips: int
     average_duration_minutes: Optional[float] = None
     returned_safely: int
@@ -1432,7 +1433,9 @@ def shore_leave_report(
         for person, intervals in spans.items()
         if person not in still_ashore_crew
     ]
-    eligible_count = len(eligible_keys)
+    from app.services.shore_leave_rollup import call_rollup
+    rollup = call_rollup(db, call, datetime.now(dt_timezone.utc))
+    eligible_count = rollup["eligible_crew"] if rollup else None
     average_minutes = (
         sum(person_minutes) / len(person_minutes) if person_minutes else None
     )
@@ -1485,16 +1488,12 @@ def shore_leave_report(
         period_start=period_start_label,
         period_end=period_end_label,
         generated_at=datetime.utcnow(),
-        crew_onboard=len(roster),
+        crew_onboard=rollup["crew_onboard"] if rollup else None,
         eligible_for_shore_leave=eligible_count,
-        # Seats are counted per journey, so a crew that rides more than once can
-        # exceed the eligible roster. The printed report should not claim 133%.
-        shore_leave_utilisation_pct=(
-            min(100, round(crew_went_ashore * 100 / eligible_count))
-            if eligible_count else 0
-        ),
-        crew_went_ashore=crew_went_ashore,
-        completed_trips=completed_trips,
+        shore_leave_utilisation_pct=rollup["participation_pct"] if rollup else None,
+        shore_leave_rollup=rollup,
+        crew_went_ashore=rollup["shore_leave_passenger_seats"] if rollup else crew_went_ashore,
+        completed_trips=rollup["completed_shore_leave_journeys"] if rollup else completed_trips,
         average_duration_minutes=average_minutes,
         returned_safely=len(returned_crew),
         still_ashore=still_ashore,
