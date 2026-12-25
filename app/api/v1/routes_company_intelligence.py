@@ -153,7 +153,13 @@ def call_metrics(db, company_id, call, reporting_period=None):
         reporting_period,
         include_declared=True,
     )
+    from app.services.shore_leave_rollup import call_rollup
+    snapshot = call_rollup(db, call, end, company_id=company_id)
+    if reporting_period and (not call.ended_at or not
+        aware(reporting_period.start) <= aware(call.ended_at) < aware(reporting_period.end)):
+        snapshot = None
     return {
+        "shore_leave_rollup": snapshot,
         "crew_ashore": seats if unknown == 0 else None,
         "ashore_recorded_seats": seats,
         "ashore_uncertain_seats": unknown,
@@ -243,7 +249,12 @@ def call_metrics_many(db, company_id, calls, reporting_period=None):
         end = min(aware(call.ended_at), now) if call.ended_at else now
         if reporting_period:
             end = min(end, aware(reporting_period.end) - timedelta(microseconds=1))
-        result[call.id] = {"crew_ashore": 0, "ashore_recorded_seats": 0,
+        from app.services.shore_leave_rollup import call_rollup
+        snapshot = call_rollup(db, call, end, company_id=company_id)
+        if reporting_period and (not call.ended_at or not
+            aware(reporting_period.start) <= aware(call.ended_at) < aware(reporting_period.end)):
+            snapshot = None
+        result[call.id] = {"shore_leave_rollup": snapshot, "crew_ashore": 0, "ashore_recorded_seats": 0,
             "ashore_uncertain_seats": 0, "active_rides": 0, "crew_participation": 0,
             "total_booked_rides": 0, "as_of": end,
             "participation_unit": "Passenger seats on started rides. Repeat trips count again.",
@@ -277,7 +288,11 @@ def overview(period_start: Optional[datetime] = None, period_end: Optional[datet
     period_calls = filter_calls(calls_query(db, company.id), period=window, port_id=port_id, vessel_id=vessel_id, country=country).all()
     period_stats = call_metrics_many(db, company.id, period_calls, window)
     stats = [call_metrics(db, company.id, call) for call in calls]
+    from app.services.shore_leave_rollup import sum_rollups
+    closing_snapshots = [m["shore_leave_rollup"] for m in period_stats.values()
+                         if m.get("shore_leave_rollup") is not None]
     return {
+        "shore_leave_rollup": sum_rollups(closing_snapshots) if window else None,
         "generated_at": now,
         "metric_version": PORTAL_METRIC_VERSION,
         "company_name": company.legal_name,
