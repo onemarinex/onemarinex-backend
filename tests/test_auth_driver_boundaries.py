@@ -98,10 +98,10 @@ def test_user_reset_code_guessing_is_locked_out_without_touching_the_password(en
 def test_inactive_provider_cannot_create_or_reset_drivers(env):
     client, sent, engine = env
     driver = create_driver(client).json()
+    headers = provider(client)
     with Session(engine) as db:
         db.query(AggregatorProfile).update({"status": "Inactive"})
         db.commit()
-    headers = provider(client)
     created = client.post("/drivers/", headers=headers, json={
         "name": "X", "email": "x@example.test", "phone": "1", "vehicle_number": "V"})
     assert created.status_code == 403
@@ -149,7 +149,7 @@ def test_driver_profile_password_change_keeps_only_this_session_and_email_stays_
     assert taken.status_code == 409
     short = client.patch("/drivers/profile", headers=bearer(this), json={"old_password": NEW_PASSWORD, "new_password": "short"})
     wrong = client.patch("/drivers/profile", headers=bearer(this), json={"old_password": "nope-nope", "new_password": "long-enough-1"})
-    assert (short.status_code, wrong.status_code) == (400, 400)
+    assert (short.status_code, wrong.status_code) == (422, 400)
     assert client.get("/drivers/profile", headers=bearer(other)).status_code == 200  # failed changes revoke nothing
 
     changed = client.patch("/drivers/profile", headers=bearer(this), json={"old_password": NEW_PASSWORD, "new_password": "long-enough-1"})

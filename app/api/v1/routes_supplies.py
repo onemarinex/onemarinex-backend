@@ -269,7 +269,7 @@ def state(response: Response, crew_assignment_id: Optional[int] = None,
           category: str = Query("", max_length=100),
           cart: str = Query("", max_length=8192, pattern=r"^[a-zA-Z0-9_,.-]*$"),
           sort: str = Query("", max_length=20),
-          limit: int = Query(ORDER_PAGE, ge=1, le=500),
+          limit: int = Query(ORDER_PAGE, ge=1, le=10_000),
           db: Session = Depends(get_db), user=Depends(get_current_user)):
     """Newest `limit` orders per port; `moreOrders` tells the client to ask for a larger limit.
 
@@ -605,20 +605,52 @@ def reference(key: str, db: Session = Depends(get_db), user=Depends(get_current_
     return Response(bytes(value), media_type="image/png", headers={"Cache-Control": "private, no-store"})
 
 
+class VesselOrderFilter(BaseModel):
+    """The Vessel orders screen's filters. Applied here so the file covers orders the screen has not loaded."""
+    vessel: str = Field("", max_length=200)
+    imo: str = Field("", max_length=200)
+    agency: str = Field("", max_length=200)
+    call: str = Field("", max_length=20)
+    since: str = Field("", alias="from", max_length=10)
+    until: str = Field("", max_length=10)
+    status: Literal["", "Paid", "Unpaid", "Delivered", "Awaiting delivery", "Cancelled"] = ""
+    exclude: list[str] = Field(default_factory=list, max_length=10_000)
+
+    def matches(self, row):
+        voyage, day = row["voyage"], row["createdAt"][:10]
+        progress = ("Cancelled" if (row.get("resolution") or {}).get("outcome") == "cancelled"
+                    else "Delivered" if row["delivered"] else "Awaiting delivery")
+        return (row["id"] not in self.exclude
+                and all(getattr(self, key).lower() in str(voyage.get(key) or "").lower() for key in ("vessel", "imo", "agency"))
+                and (not self.call or str(voyage["call"]) == self.call)
+                and (not self.since or day >= self.since) and (not self.until or day <= self.until)
+                and self.status in ("", "Paid" if row["paid"] else "Unpaid", progress))
+
+
 @router.post("/{pid}/vessel-orders.xlsx")
 def export_vessel_orders(pid: int, body: dict, db: Session = Depends(get_db), user=Depends(get_current_user)):
     from app.services.supplies_export import workbook
     if user.role != "superadmin":
         raise HTTPException(403, "Super Admin access required.")
     selected(db, user, pid)
-    ids = body.get("ids")
-    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+    rows = [row for row in orders.history(db, pid, None)["orders"] if row.get("voyage")]
+    if "ids" in body:  # a browser tab opened before the export moved to filters
+        ids = body["ids"]
+        if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+            raise HTTPException(422, "Select orders to export.")
+        rows = [row for row in rows if row["id"] in ids]
+        if len(rows) != len(set(ids)):
+            raise HTTPException(409, "Refresh your port selection before exporting.")
+    else:
+        try:
+            chosen = VesselOrderFilter.model_validate(body)
+        except ValidationError as exc:
+            raise HTTPException(422, exc.errors()[0]["msg"])
+        rows = [row for row in rows if chosen.matches(row)]
+    if not rows:
         raise HTTPException(422, "Select orders to export.")
-    wanted = set(ids)
-    rows = [row for row in orders.history(db, pid, None)["orders"]
-            if row["id"] in wanted and row.get("voyage") and row["currency"] == "USD" and row.get("exchangeRate")]
-    if len(rows) != len(wanted):
-        raise HTTPException(409, "Refresh your port selection before exporting.")
+    if any(row["currency"] != "USD" or not row.get("exchangeRate") for row in rows):
+        raise HTTPException(409, "Some of these orders have no saved exchange rate and cannot be exported. Leave them out and try again.")
     return Response(workbook(rows),
                     media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Cache-Control": "private, no-store",

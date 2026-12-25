@@ -58,10 +58,10 @@ def provider(db, actor):
 
 
 def release_driver(db, t):
+    from app.services.booking_service import _release_driver
+
     if t.driver_id:
-        driver = db.query(Driver).filter_by(id=t.driver_id).with_for_update().first()
-        if driver is not None and driver.status == "Busy":
-            driver.status = "Available"
+        _release_driver(db, t.driver_id, transfer_id=t.id)
 
 
 def selected_provider(db, provider_id, call, agency_id):

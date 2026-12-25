@@ -187,8 +187,8 @@ def test_a_rebroadcast_does_not_widen_the_original_audience(db, monkeypatch):
 
 def _create_body(port, agencies, **fields):
     return AggregatorRegistrationIn(
-        email=f"{_u('new')}@heyports.com", password="secret1", full_name="Atlantic Ops",
-        mobile_number=_u("m")[:15], company_name="Atlantic", operating_port_id=port.id,
+        email=f"{_u('new')}@heyports.com", password="secret-1", full_name="Atlantic Ops",
+        mobile_number=f"+{uuid.uuid4().int % 10**12 + 10**12}", company_name="Atlantic", operating_port_id=port.id,
         authorized_agency_ids=[a.id for a in agencies], **fields,
     )
 

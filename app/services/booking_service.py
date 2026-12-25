@@ -950,6 +950,10 @@ def ensure_may_start_new_trip(db: Session, driver: Optional[Driver]) -> None:
     )
     if provider is None or (provider.status or "").strip().lower() != "active":
         raise HTTPException(status_code=403, detail="Transport provider is not active")
+    # Locked so two starts for one driver wait for each other; the second then sees the first.
+    db.query(Driver.id).filter(Driver.id == driver.id).with_for_update().first()
+    if _driver_holds(db, driver.id, (BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS), ("ON_TRIP",)):
+        raise HTTPException(status_code=409, detail="This driver is already on another trip. Complete that trip first.")
 
 
 STARTABLE_STATUSES = {BookingStatus.DRIVER_ACCEPTED, BookingStatus.DRIVER_ASSIGNED, BookingStatus.ARRIVED}
@@ -1074,24 +1078,34 @@ def trip_end_stop(magic_link: DriverMagicLink, booking: CabBooking) -> Dict[str,
     return stop
 
 
-def _release_driver(db: Session, driver_id: int, booking_id: int) -> None:
-    """Free the driver unless another cab trip or agency transfer still holds them."""
+def _driver_holds(db: Session, driver_id: int, booking_statuses, transfer_statuses,
+                  *, except_booking: Optional[int] = None, except_transfer: Optional[int] = None) -> bool:
+    """Whether another cab trip or agency transfer in these statuses belongs to the driver."""
     from app.db.models.agency_transfer import AgencyTransfer
 
+    booking = db.query(CabBooking.id).filter(
+        CabBooking.status.in_(booking_statuses),
+        or_(CabBooking.driver_id == driver_id, CabBooking.assigned_driver_id == driver_id),
+    )
+    transfer = db.query(AgencyTransfer.id).filter(
+        AgencyTransfer.driver_id == driver_id, AgencyTransfer.status.in_(transfer_statuses))
+    if except_booking is not None:
+        booking = booking.filter(CabBooking.id != except_booking)
+    if except_transfer is not None:
+        transfer = transfer.filter(AgencyTransfer.id != except_transfer)
+    return booking.first() is not None or transfer.first() is not None
+
+
+def _release_driver(db: Session, driver_id: int, booking_id: Optional[int] = None,
+                    *, transfer_id: Optional[int] = None) -> None:
+    """Free the driver unless another cab trip or agency transfer still holds them."""
     driver = db.query(Driver).filter(Driver.id == driver_id).with_for_update().populate_existing().first()
     if driver is None or driver.status != "Busy":
         return
-    other_trip = db.query(CabBooking.id).filter(
-        CabBooking.id != booking_id,
-        CabBooking.status.in_((BookingStatus.DRIVER_ASSIGNED, BookingStatus.DRIVER_ACCEPTED,
-                              BookingStatus.ARRIVED, BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS, BookingStatus.CONFIRMED)),
-        or_(CabBooking.driver_id == driver_id, CabBooking.assigned_driver_id == driver_id),
-    ).first()
-    other_transfer = db.query(AgencyTransfer.id).filter(
-        AgencyTransfer.driver_id == driver_id,
-        AgencyTransfer.status.in_(("DRIVER_ASSIGNED", "ON_TRIP")),
-    ).first()
-    if not other_trip and not other_transfer:
+    if not _driver_holds(db, driver_id,
+                         (BookingStatus.DRIVER_ASSIGNED, BookingStatus.DRIVER_ACCEPTED, BookingStatus.ARRIVED,
+                          BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS, BookingStatus.CONFIRMED),
+                         ("DRIVER_ASSIGNED", "ON_TRIP"), except_booking=booking_id, except_transfer=transfer_id):
         driver.status = "Available"
 
 

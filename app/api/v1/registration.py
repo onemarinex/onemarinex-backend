@@ -1,7 +1,7 @@
 from datetime import timedelta, date, datetime
-from typing import Optional, List, Dict, Any
+from typing import Annotated, Optional, List, Dict, Any
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, StringConstraints
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
@@ -12,9 +12,10 @@ from app.db.models.aggregator_profile import AggregatorProfile
 from app.db.models.agent_profile import AgentProfile
 from app.db.models.shipping_company import CompanyAuditEvent
 from app.db.models.email_verification import EmailVerification
-from app.services.auth import get_password_hash, verify_password
+from app.services.auth import NewPassword, get_password_hash, verify_password
 from app.services.attempt_limits import AUTH, record_success
 from app.services.auth_sessions import create_session, revoke_all_sessions
+from app.services.phone_numbers import PhoneNumber, phone_taken
 from app.services.email import send_email_verification_code
 from app.services.crew_reference import normalize_nationality, normalize_rank
 from app.api.v1.routes_auth import AuthOut
@@ -58,18 +59,22 @@ def _check_otp_locked(db: Session, email: str, code: str) -> bool:
         return False
     return True
 
+# users.name holds 120 characters.
+ShortText = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+
+
 class CrewRegistrationIn(BaseModel):
     # User fields
     email: EmailStr
-    password: str = Field(min_length=6)
-    mobile_number: str
+    password: NewPassword
+    mobile_number: PhoneNumber
     otp: str = Field(min_length=6, max_length=6)  # emailed verification code
 
     # Profile fields
-    full_name: str
-    rank: str
+    full_name: ShortText
+    rank: str = Field(max_length=64)
     nationality: str
-    passport_number: Optional[str] = None
+    passport_number: Optional[str] = Field(default=None, max_length=64)
     date_of_birth: Optional[date] = None
 
 
@@ -83,7 +88,7 @@ class VerifyOtpIn(BaseModel):
 
 class RegistrationCheckIn(BaseModel):
     email: EmailStr
-    mobile_number: Optional[str] = None
+    mobile_number: Optional[PhoneNumber] = None
 
 class RegistrationCheckOut(BaseModel):
     email_exists: bool
@@ -92,9 +97,9 @@ class RegistrationCheckOut(BaseModel):
 class AgentRegistrationIn(BaseModel):
     # User fields
     email: EmailStr
-    password: str = Field(min_length=6)
-    full_name: str
-    mobile_number: str
+    password: NewPassword
+    full_name: ShortText
+    mobile_number: PhoneNumber
     
     # Profile fields
     agency_name: str
@@ -105,9 +110,9 @@ class AgentRegistrationIn(BaseModel):
 class AggregatorRegistrationIn(BaseModel):
     # User fields
     email: EmailStr
-    password: str = Field(min_length=6)
-    full_name: str
-    mobile_number: str
+    password: NewPassword
+    full_name: ShortText
+    mobile_number: PhoneNumber
     
     # Profile fields
     company_name: str
@@ -126,8 +131,8 @@ class FleetItem(BaseModel):
 
 class AggregatorUpdate(BaseModel):
     email: Optional[EmailStr] = None
-    mobile_number: Optional[str] = None
-    password: Optional[str] = Field(default=None, min_length=6)
+    mobile_number: Optional[PhoneNumber] = None
+    password: Optional[NewPassword] = None
     company_name: Optional[str] = None
     provider_type: Optional[str] = Field(default=None, pattern="^(partnered_driver|aggregator)$")
     contact_person: Optional[str] = None
@@ -251,7 +256,7 @@ def register_crew(body: CrewRegistrationIn, db: Session = Depends(get_db)):
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=409, detail="Email already registered")
 
-    if body.mobile_number and db.query(User).filter(User.mobile_number == body.mobile_number).first():
+    if phone_taken(db, body.mobile_number):
         raise HTTPException(status_code=409, detail="Mobile number already registered")
 
     try:
@@ -328,9 +333,10 @@ def register_crew(body: CrewRegistrationIn, db: Session = Depends(get_db)):
     try:
         token, refresh_token = create_session(db, user, "user")
         db.commit()
-    except Exception as e:
+    except Exception:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+        logger.exception("registration could not be saved")
+        raise HTTPException(status_code=500, detail="Could not create the account. Please try again.")
 
     db.refresh(crew_profile)
     # Manifest and historical linkage run after the account commit (so a link
@@ -361,7 +367,7 @@ def register_aggregator(
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=409, detail="Email already registered")
 
-    if body.mobile_number and db.query(User).filter(User.mobile_number == body.mobile_number).first():
+    if phone_taken(db, body.mobile_number):
         raise HTTPException(status_code=409, detail="Mobile number already registered")
     agencies = _authorized_agencies(db, body.authorized_agency_ids, body.operating_port_id)
 
@@ -371,7 +377,8 @@ def register_aggregator(
         email=email,
         mobile_number=body.mobile_number,
         hashed_password=get_password_hash(body.password),
-        role="aggregator"
+        role="aggregator",
+        must_change_password=True,
     )
     db.add(user)
     db.flush()
@@ -402,9 +409,10 @@ def register_aggregator(
 
     try:
         db.commit()
-    except Exception as e:
+    except Exception:
         db.rollback()
-        raise HTTPException(status_code=500, detail=f"Database error: {str(e)}")
+        logger.exception("registration could not be saved")
+        raise HTTPException(status_code=500, detail="Could not create the account. Please try again.")
 
     db.refresh(aggregator_profile)
     logger.info("aggregator_created actor=%s aggregator=%s user=%s", current_user.id, aggregator_profile.id, user.id)
@@ -418,12 +426,7 @@ def registration_check(body: RegistrationCheckIn, db: Session = Depends(get_db))
     email_exists = db.query(User).filter(User.email == email).first() is not None
     mobile_exists = False
     if body.mobile_number:
-        mobile_exists = (
-            db.query(User)
-            .filter(User.mobile_number == body.mobile_number)
-            .first()
-            is not None
-        )
+        mobile_exists = phone_taken(db, body.mobile_number)
 
     return RegistrationCheckOut(
         email_exists=email_exists,
@@ -472,6 +475,7 @@ def update_aggregator(
                 user.mobile_number = user_updates["mobile_number"]
             if user_updates.get("password"):
                 user.hashed_password = get_password_hash(user_updates["password"])
+                user.must_change_password = True
                 record_success(user, fields=AUTH)  # the lockout guarded the old password
                 revoke_all_sessions(db, user.id, "user")
 

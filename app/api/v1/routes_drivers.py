@@ -17,7 +17,7 @@ from app.api.v1.routes_auth import get_current_user
 from app.api.v1.deps import get_current_driver
 from app.services.booking_service import CompleteRideIn
 from app.services.driver_reviews import with_review_counts
-from app.services.auth import get_password_hash, verify_password
+from app.services.auth import NewPassword, get_password_hash, verify_password
 from app.services.attempt_limits import AUTH, record_success
 from app.services.auth_sessions import create_session, resolve_session, revoke_all_sessions, revoke_other_sessions, revoke_session, rotate_session
 from pydantic import BaseModel, Field
@@ -229,7 +229,7 @@ async def driver_login(body: DriverLoginIn, db: Session = Depends(get_db)):
         "role": "driver",
         "must_change_password": driver.is_temp_password == 1,
         "name": driver.name,
-        "aggregator_name": driver.aggregator.company_name if driver.aggregator else "sri venkateswara Agent"
+        "aggregator_name": driver.aggregator.company_name if driver.aggregator else None
     }
 
 class DriverRefreshIn(BaseModel):
@@ -267,7 +267,7 @@ async def driver_refresh(body: DriverRefreshIn, db: Session = Depends(get_db)):
 
 class UpdatePasswordIn(BaseModel):
     old_password: str
-    new_password: str
+    new_password: NewPassword
 
 @router.post("/update-password")
 async def update_password(
@@ -282,8 +282,8 @@ async def update_password(
         raise HTTPException(status_code=401, detail="Invalid session")
     if not current_driver.hashed_password or not verify_password(body.old_password, current_driver.hashed_password):
         raise HTTPException(status_code=400, detail="Incorrect old password")
-    if len(body.new_password) < 8 or body.new_password == body.old_password:
-        raise HTTPException(status_code=400, detail="Choose a new password of at least 8 characters")
+    if body.new_password == body.old_password:
+        raise HTTPException(status_code=400, detail="Choose a password different from the old one")
 
     current_driver.hashed_password = get_password_hash(body.new_password)
     current_driver.is_temp_password = 0
@@ -296,7 +296,7 @@ class ProfileUpdateIn(BaseModel):
     email: Optional[str] = None
     phone: Optional[str] = None
     old_password: Optional[str] = None
-    new_password: Optional[str] = None
+    new_password: Optional[NewPassword] = None
 
 @router.get("/profile", response_model=DriverResponse)
 async def get_driver_profile(current_driver: Driver = Depends(get_current_driver), db: Session = Depends(get_db)):
@@ -322,8 +322,6 @@ async def update_driver_profile(
             raise HTTPException(status_code=400, detail="Old password required to set new password")
         if not current_driver.hashed_password or not verify_password(body.old_password, current_driver.hashed_password):
             raise HTTPException(status_code=400, detail="Incorrect old password")
-        if len(body.new_password) < 8:
-            raise HTTPException(status_code=400, detail="Choose a new password of at least 8 characters")
         current_driver.hashed_password = get_password_hash(body.new_password)
         current_driver.is_temp_password = 0
     # A sign-in name change ends every session; a password change ends all but this one.
@@ -575,7 +573,7 @@ async def request_password_reset(body: ResetRequestIn, db: Session = Depends(get
 class SetupPasswordIn(BaseModel):
     email: str
     code: str
-    new_password: str = Field(..., min_length=8)
+    new_password: NewPassword
 
 
 @router.post("/setup-password")

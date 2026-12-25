@@ -24,7 +24,7 @@ from app.api.v1.routes_shipping_company import (
     _require_company_admin,
     MemberOut,
 )
-from app.services.auth import get_password_hash
+from app.services.auth import NewPassword, get_password_hash
 from app.services import email as mail
 from app.core.config import settings, database_is_local
 from jose import jwt, JWTError
@@ -368,7 +368,7 @@ def resume_invitation_session(request: Request, response: Response, db: Session 
 class AcceptIn(BaseModel):
     token: Optional[str] = Field(default=None, min_length=32, max_length=200)
     name: Optional[str] = Field(default=None, max_length=120)
-    password: Optional[str] = Field(default=None, min_length=6, max_length=72)
+    password: Optional[NewPassword] = None
 
 
 @router.post("/invitations/accept")
@@ -408,8 +408,6 @@ def accept(
             raise HTTPException(403, "Sign out before creating the invited account")
         if not body.password or not (body.name or "").strip():
             raise HTTPException(422, "Name and password are required for a new account")
-        if len(body.password.encode("utf-8")) > 72:
-            raise HTTPException(422, "Use a shorter password (at most 72 UTF-8 bytes)")
         user = User(
             email=row.email,
             name=body.name.strip(),

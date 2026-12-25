@@ -98,7 +98,8 @@ class WhatCannotBeComputedTests(unittest.TestCase):
 
     def test_shore_pass_approval_has_no_timestamp_to_slice_by(self):
         self.assertEqual(metric("passes_approved").availability, Availability.LABELLED)
-        self.assertIn("proxy", metric("passes_approved").label)
+        self.assertIn("Agent-confirmed", metric("passes_approved").label)
+        self.assertIn("not on an immigration-issued pass", metric("passes_approved").caveat)
 
     def test_sign_on_off_invents_no_count(self):
         """TEN-18: Crew Movements without an actual event source."""
