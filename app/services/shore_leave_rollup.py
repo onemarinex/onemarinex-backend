@@ -35,9 +35,13 @@ def roster_members_at(rows, cutoff, *, closing):
             continue
         source = row.source or assignment_source.MANIFEST
         if source == assignment_source.SIGN_ON:
-            if not row.signed_on_at or utc(row.signed_on_at) > cutoff:
+            # A later manifest may adopt a planned sign-on without changing
+            # its source. Such an adopted row is no longer a pending join.
+            if not row.signed_on_at and not row.vessel_crew_id:
                 continue
-            if closing and utc(row.signed_on_at) == cutoff:
+            if row.signed_on_at and utc(row.signed_on_at) > cutoff:
+                continue
+            if closing and row.signed_on_at and utc(row.signed_on_at) == cutoff:
                 continue
         elif source not in (assignment_source.MANIFEST, assignment_source.SELF_SELECTED_UNMANAGED):
             continue
