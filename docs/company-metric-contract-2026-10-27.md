@@ -52,7 +52,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **timezone:** Asia/Kolkata
 - **source_version:** 2026.11.29.1
 
-## passes_approved — Agent-confirmed shore-leave eligible (operational approval proxy)
+## passes_approved — Agent-confirmed shore-leave eligible
 
 - **section:** crew_shore_leave
 - **numerator:** call assignments marked eligible by the agent
@@ -62,7 +62,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **eligible_status:** shore_pass_eligible is true
 - **missing_data:** Eligibility is current state; there is no historical change snapshot
 - **availability:** labelled
-- **caveat:** Agent eligibility is the owner's operational approval proxy, not a physical immigration-issued pass. Historical figures reflect current state.
+- **caveat:** Based on the agent marking crew eligible, not on an immigration-issued pass. Past figures show the current state.
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
@@ -260,7 +260,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **timezone:** Asia/Kolkata
 - **source_version:** 2026.11.29.1
 
-## returned_seats — Returned-to-vessel passenger seats (operational proxy)
+## returned_seats — Returned-to-vessel passenger seats (from completed trips)
 
 - **section:** crew_movements
 - **numerator:** selected seats on completed trips
@@ -270,7 +270,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **eligible_status:** completed trip inside tenure
 - **missing_data:** No recorded completion excluded
 - **availability:** labelled
-- **caveat:** Completed-trip proxy requested by the owner; not independently verified physical boarding.
+- **caveat:** Counts completed trips. Boarding the vessel is not checked separately.
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata
@@ -286,7 +286,7 @@ Operational totals use threshold 0. Sensitive incident/SOS metrics use five dist
 - **eligible_status:** pickup reached within a continuous approved interval covering the snapshot
 - **missing_data:** Missing or conflicting stop tracking is reported separately
 - **availability:** labelled
-- **caveat:** Seat estimate, not unique crew or physical boarding. Counts pickup until port-end reach. Completion is a separate return proxy; conflicting tracking is reported alongside.
+- **caveat:** Seat estimate, not unique crew or physical boarding. Counts pickup until port-end reach. Completed trips are counted separately; conflicting tracking is reported alongside.
 - **aggregation_grain:** per vessel, per day
 - **suppression_threshold:** 0
 - **timezone:** Asia/Kolkata

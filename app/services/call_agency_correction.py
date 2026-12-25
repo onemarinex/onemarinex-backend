@@ -60,7 +60,7 @@ def correct_call_agency(
     target_user = db.get(User, target.user_id) if target else None
     if target is None or target_user is None or target_user.role != "agent":
         raise HTTPException(status_code=404, detail="Agency not found")
-    if not isinstance(target.status, str) or target.status.strip().lower() != "active":  # same rule as require_active_agent
+    if not isinstance(target.status, str) or target.status.strip().lower() != "active":  # same rule as require_active_account
         raise HTTPException(status_code=409, detail="The corrected agency is suspended or inactive")
     if to_port_id is not None:
         port = db.get(Port, to_port_id)

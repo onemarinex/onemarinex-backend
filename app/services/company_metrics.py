@@ -122,7 +122,7 @@ METRICS: tuple[Metric, ...] = (
     Metric(
         key="passes_approved",
         section="crew_shore_leave",
-        label="Agent-confirmed shore-leave eligible (operational approval proxy)",
+        label="Agent-confirmed shore-leave eligible",
         numerator="call assignments marked eligible by the agent",
         denominator="crew marked eligible on that call",
         unique_key="crew_assignment_id",
@@ -130,7 +130,7 @@ METRICS: tuple[Metric, ...] = (
         eligible_status="shore_pass_eligible is true",
         missing_data="Eligibility is current state; there is no historical change snapshot",
         availability="labelled",
-        caveat="Agent eligibility is the owner's operational approval proxy, not a physical immigration-issued pass. Historical figures reflect current state.",
+        caveat="Based on the agent marking crew eligible, not on an immigration-issued pass. Past figures show the current state.",
         suppression_threshold=0,
     ),
     Metric(
@@ -304,7 +304,7 @@ METRICS: tuple[Metric, ...] = (
     Metric(
         key="returned_seats",
         section="crew_movements",
-        label="Returned-to-vessel passenger seats (operational proxy)",
+        label="Returned-to-vessel passenger seats (from completed trips)",
         numerator="selected seats on completed trips",
         denominator=None,
         unique_key="booking_id",
@@ -312,7 +312,7 @@ METRICS: tuple[Metric, ...] = (
         eligible_status="completed trip inside tenure",
         missing_data="No recorded completion excluded",
         availability="labelled",
-        caveat="Completed-trip proxy requested by the owner; not independently verified physical boarding.",
+        caveat="Counts completed trips. Boarding the vessel is not checked separately.",
         suppression_threshold=0,
     ),
     Metric(
@@ -326,7 +326,7 @@ METRICS: tuple[Metric, ...] = (
         eligible_status="pickup reached within a continuous approved interval covering the snapshot",
         missing_data="Missing or conflicting stop tracking is reported separately",
         availability="labelled",
-        caveat="Seat estimate, not unique crew or physical boarding. Counts pickup until port-end reach. Completion is a separate return proxy; conflicting tracking is reported alongside.",
+        caveat="Seat estimate, not unique crew or physical boarding. Counts pickup until port-end reach. Completed trips are counted separately; conflicting tracking is reported alongside.",
         suppression_threshold=0,
     ),
     Metric(

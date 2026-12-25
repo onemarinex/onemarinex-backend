@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from app.api.v1 import routes_welfare_onboarding as routes, routes_welfare_workspace
-from app.api.v1.routes_auth import authorized_workspaces, get_current_user
+from app.api.v1.routes_auth import authorized_workspaces, get_current_user, get_current_user_optional
 from app.db.models.shipping_company import ShippingCompany, CompanyUserMembership
 from fastapi import Response
 from app.db.models.user import User
@@ -39,6 +39,7 @@ def api():
         app.include_router(routes_welfare_workspace.router, prefix="/organizations")
         app.dependency_overrides[get_db] = lambda: db
         app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=1, email="admin@example.invalid", role="superadmin")
+        app.dependency_overrides[get_current_user_optional] = lambda: app.dependency_overrides[get_current_user]()
         with TestClient(app, base_url="https://testserver") as client:
             yield client, app, db
     engine.dispose()

@@ -1536,11 +1536,12 @@ import random
 import string
 from app.db.models.agent_profile import AgentProfile
 from app.db.models.vessel import Vessel
-from app.services.auth import get_password_hash
+from app.services.phone_numbers import PhoneNumber, phone_taken
+from app.services.auth import NewPassword, get_password_hash
 
 class SuperAdminAgentCreate(BaseModel):
     email: EmailStr
-    password: str = Field(min_length=6)
+    password: NewPassword
     full_name: str
     mobile_number: str
     agency_name: str
@@ -1700,9 +1701,9 @@ def update_agent_superadmin(
 @router.post("/agents", response_model=SuperAdminAgentOut, status_code=status.HTTP_201_CREATED)
 def create_agent_superadmin(
     email: str = Form(...),
-    password: str = Form(...),
+    password: NewPassword = Form(...),
     full_name: str = Form(...),
-    mobile_number: str = Form(...),
+    mobile_number: PhoneNumber = Form(...),
     agency_name: str = Form(...),
     location: str = Form(...),
     assigned_port: Optional[str] = Form(None),
@@ -1720,7 +1721,7 @@ def create_agent_superadmin(
     if db.query(User).filter(User.email == email).first():
         raise HTTPException(status_code=409, detail="Email already registered")
 
-    if mobile_number and db.query(User).filter(User.mobile_number == mobile_number).first():
+    if phone_taken(db, mobile_number):
         raise HTTPException(status_code=409, detail="Mobile number already registered")
 
     # Handle File Upload

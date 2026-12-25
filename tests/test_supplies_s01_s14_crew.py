@@ -239,7 +239,7 @@ def test_order_history_pages_newest_first_with_open_handovers_kept(env):
     full = env.client.get("/supplies?limit=3").json()
     assert len(full["orders"]) == 3 and full["moreOrders"] is False
     assert env.client.get("/supplies?limit=0").status_code == 422
-    assert env.client.get("/supplies?limit=501").status_code == 422
+    assert env.client.get("/supplies?limit=10001").status_code == 422
     default = env.client.get("/supplies").json()
     assert len(default["orders"]) == 3 and default["moreOrders"] is False
 

@@ -25,6 +25,7 @@ from app.db.models.welfare_organization import (
 from app.db.models.port_geography import PortGeography
 from app.core.config import settings, database_is_local
 from app.services import email as mail
+from app.services.auth import NewPassword, get_password_hash
 from app.db.session import get_db
 
 router = APIRouter()
@@ -266,6 +267,9 @@ class InvitationTokenIn(BaseModel):
 
 class AcceptInvitationIn(BaseModel):
     token: Optional[str] = Field(default=None, min_length=32, max_length=200)
+    # Only for an invited person who has no HeyPorts account yet.
+    name: Optional[str] = Field(default=None, max_length=120)
+    password: Optional[NewPassword] = None
 
 
 def available_invitation(db, invitation):
@@ -290,6 +294,10 @@ def invitation_context(db, request):
     return invitation
 
 
+def invited_account(db, invitation):
+    return db.query(User).filter(func.lower(User.email) == invitation.email).first()
+
+
 def matching_identity(db, invitation, actor):
     if not actor or actor.email.strip().lower() != invitation.email:
         return False
@@ -300,7 +308,8 @@ def matching_identity(db, invitation, actor):
 def invitation_summary(db, invitation, actor):
     organization = available_invitation(db, invitation)
     return {"organization_name": organization.legal_name, "email": invitation.email, "role": invitation.role,
-            "expires_at": invitation.expires_at, "signed_in": actor is not None,
+            "expires_at": invitation.expires_at, "account_exists": invited_account(db, invitation) is not None,
+            "signed_in": actor is not None,
             "identity_matches": matching_identity(db, invitation, actor)}
 
 
@@ -335,7 +344,7 @@ def clear_invitation(response: Response):
 
 @invitation_router.post("/accept")
 def accept_invitation(body: AcceptInvitationIn, request: Request, response: Response,
-                      db: Session = Depends(get_db), actor: User = Depends(get_current_user)):
+                      db: Session = Depends(get_db), actor: Optional[User] = Depends(get_current_user_optional)):
     invitation = (db.query(WelfareInvitation).filter_by(token_hash=hashlib.sha256(body.token.encode()).hexdigest()).first()
                   if body.token else invitation_context(db, request))
     if not invitation:
@@ -345,6 +354,19 @@ def accept_invitation(body: AcceptInvitationIn, request: Request, response: Resp
     if (organization.status != "ACTIVE" or invitation.accepted_at or invitation.revoked_at
         or _aware(invitation.expires_at) <= datetime.now(timezone.utc)):
         raise HTTPException(410, "Invitation expired, revoked or already accepted.")
+    if actor is None and invited_account(db, invitation) is None:
+        # The emailed link proves the address, as it does for company invitations.
+        if not body.password or not (body.name or "").strip():
+            raise HTTPException(422, "Name and password are required for a new account.")
+        # "welfare" grants nothing by itself; access comes from the membership below.
+        actor = User(email=invitation.email, name=body.name.strip(), role="welfare",
+                     hashed_password=get_password_hash(body.password))
+        db.add(actor)
+        try:
+            db.flush()
+        except IntegrityError:
+            db.rollback()
+            raise HTTPException(409, "Account changed. Sign in with the invited email and accept again.") from None
     if not matching_identity(db, invitation, actor):
         raise HTTPException(403, "Sign in with the invited email before accepting.")
     member = db.query(WelfareMembership).filter_by(organization_id=organization.id, user_id=actor.id).first()

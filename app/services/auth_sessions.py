@@ -5,13 +5,14 @@ import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from fastapi import HTTPException
 from jose import JWTError, jwt
 
 from app.core.config import settings
 from app.db.models.auth_session import AuthSession
 from app.db.models.driver import Driver
 from app.db.models.user import User
-from app.services.auth import require_active_agent
+from app.services.auth import require_active_account
 
 
 def _utc(value):
@@ -78,7 +79,10 @@ def resolve_session(db, token, kind, token_type="access", *, lock=False, require
     if principal is None or principal.email != claims.get("sub"):
         return None
     if kind == "user" and require_active:
-        require_active_agent(db, principal)
+        require_active_account(db, principal)
+        # A password somebody else chose only opens the change-password route.
+        if token_type == "access" and principal.must_change_password:
+            raise HTTPException(status_code=403, detail="Choose your own password first")
     return principal, session
 
 
@@ -108,8 +112,6 @@ def revoke_all_sessions(db, principal_id, kind, *, except_session_id=None):
 
 
 def revoke_other_sessions(db, principal_id, kind, authorization):
-    from fastapi import HTTPException
-
     # resolve_session refreshes the principal, so persist pending credentials first.
     db.flush()
     token = (authorization or "").partition(" ")[2].strip()

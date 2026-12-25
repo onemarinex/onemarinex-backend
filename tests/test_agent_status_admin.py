@@ -10,7 +10,7 @@ from app.api.v1.routes_superadmin import AgentStatusIn, change_agent_status, lis
 from app.db.models.agent_profile import AgentProfile
 from app.db.models.shipping_company import CompanyAuditEvent
 from app.db.models.user import User
-from app.services.auth import require_active_agent
+from app.services.auth import require_active_account
 
 
 def test_superadmin_suspends_and_reactivates_agent_with_retained_audit():
@@ -34,7 +34,7 @@ def test_superadmin_suspends_and_reactivates_agent_with_retained_audit():
         assert result["status"] == "Inactive"
         assert list_agents_superadmin(db, admin)[0]["status"] == "Inactive"
         with pytest.raises(HTTPException) as inactive:
-            require_active_agent(db, agent)
+            require_active_account(db, agent)
         assert inactive.value.status_code == 403
         event = db.query(CompanyAuditEvent).one()
         assert event.actor_user_id == admin.id and event.target_id == profile.id
@@ -47,7 +47,7 @@ def test_superadmin_suspends_and_reactivates_agent_with_retained_audit():
         assert db.query(CompanyAuditEvent).count() == 1
         change_agent_status(agent.id, AgentStatusIn(status="Active", expected_status="Inactive",
             evidence_reference="Owner reapproval 43"), db, admin)
-        require_active_agent(db, agent)
+        require_active_account(db, agent)
         assert db.query(CompanyAuditEvent).count() == 2
         assert db.get(AgentProfile, profile.id) is profile
     with pytest.raises(ValidationError):

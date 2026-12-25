@@ -4,8 +4,9 @@ from jose import jwt, JWTError
 from passlib.context import CryptContext
 from app.core.config import settings
 from fastapi import HTTPException
-from datetime import datetime, timedelta
-from jose import jwt, JWTError
+from pydantic import AfterValidator
+from pydantic_core import PydanticCustomError
+from typing_extensions import Annotated
 
 ALGORITHM = "HS256"
 
@@ -13,8 +14,28 @@ ALGORITHM = "HS256"
 pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
 
 
-def require_active_agent(db, user):
-    if (user.role or "").lower() != "agent":
+def check_new_password(password: str) -> str:
+    """The one rule for every password a person chooses or is given."""
+    if len(password) < 8:
+        raise PydanticCustomError("password_length", "Use a password of at least 8 characters")
+    if len(password.encode("utf-8")) > 72:  # bcrypt ignores everything after this
+        raise PydanticCustomError("password_length", "Use a shorter password (at most 72 characters)")
+    return password
+
+
+NewPassword = Annotated[str, AfterValidator(check_new_password)]
+
+
+def require_active_account(db, user):
+    role = (user.role or "").lower()
+    if role == "aggregator":
+        from app.db.models.aggregator_profile import AggregatorProfile
+
+        status = db.query(AggregatorProfile.status).filter(AggregatorProfile.user_id == user.id).scalar()
+        if isinstance(status, str) and status.strip().lower() in ("suspended", "inactive"):
+            raise HTTPException(status_code=403, detail="Provider account is not active")
+        return
+    if role != "agent":
         return
     from app.db.models.agent_profile import AgentProfile
 
@@ -22,7 +43,8 @@ def require_active_agent(db, user):
     if not isinstance(status, str) or status.strip().lower() != "active":
         raise HTTPException(status_code=403, detail="Agent account is not active")
 
-def verify_password(plain: str, hashed: str) -> bool:
+def verify_password(plain: str, hashed: Optional[str]) -> bool:
+    # With no hash passlib spends the same time and says no, so timing does not reveal unknown emails.
     return pwd_context.verify(plain, hashed)
 
 def get_password_hash(password: str) -> str:
