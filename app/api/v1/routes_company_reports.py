@@ -547,6 +547,9 @@ def rows_for(payload):
     for zone, dates, generated in clock_rows(payload):
         rows += [("Port timezone", zone), ("Port-local reporting dates", dates), ("Generated at port", generated)]
     rows.extend((label(k), show(v)) for k, v in payload.get("summary", {}).items())
+    if "shore_leave_rollup" in payload:
+        rows.append(("Shore leave closing-call totals", "Passenger seats may include repeat trips"))
+        rows.extend((label(k), show(v)) for k, v in payload["shore_leave_rollup"].items())
     comparison = payload.get("comparison")
     if comparison:
         for row in comparison["rows"]:
@@ -560,9 +563,12 @@ def rows_for(payload):
             ("ETD", stamp(call["etd"], timezone_name=call.get("port_timezone") or call.get("timezone"))),
             ("Call status", call["status"]),
         ]
+        if call["metrics"].get("shore_leave_rollup"):
+            rows.extend(("Shore leave " + label(k), show(v))
+                        for k, v in call["metrics"]["shore_leave_rollup"].items())
         rows.extend(
             (label(k), stamp(v, timezone_name=call.get("port_timezone") or call.get("timezone")) if k == "as_of" else show(v))
-            for k, v in call["metrics"].items()
+            for k, v in call["metrics"].items() if k != "shore_leave_rollup"
         )
     if "operations" in payload:
         rows.extend(
