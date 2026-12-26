@@ -23,7 +23,7 @@ from app.db.models.vessel_call import VesselCall
 from app.db.models.driver import Driver
 from app.db.models.user import User
 from app.services.result_limits import capped_response
-from app.services import crew_movement
+from app.services import crew_movement, trip_checkpoints
 
 router = APIRouter()
 public_router = APIRouter()
@@ -122,6 +122,7 @@ def serialize(t):
         "passenger_kind": "OTHER" if t.passenger_count is not None else "CREW",
         "passenger_count": passenger_count(t),
         "movement_type": t.movement_type,
+        "trip_direction": t.trip_direction,
         "pickup": t.pickup,
         "destination": t.destination,
         "travel_at": t.travel_at,
@@ -154,8 +155,20 @@ def driver_events(db, transfer_ids):
     return found
 
 
-def itinerary(t, events):
-    """Pickup, extra stops and destination with the times and places the driver recorded.
+def needs_direction(t):
+    """A crew transfer booked before directions were asked for. Shown for correction, never guessed."""
+    return t.movement_type == "TRANSFER" and t.passenger_count is None and t.trip_direction is None
+
+
+def checkpoints(t, call):
+    """The immigration checkpoints of a trip that has not started. Other passengers and onward travel have none."""
+    direction = {"SIGN_ON": "INBOUND", "SIGN_OFF": "OUTBOUND"}.get(t.movement_type, t.trip_direction)
+    return trip_checkpoints.codes(call.vessel_classification if call else None,
+                                  outbound=direction in ("OUTBOUND", "RETURN"), inbound=direction in ("INBOUND", "RETURN"))
+
+
+def itinerary(t, events, call):
+    """Pickup, checkpoints, extra stops and destination with the times and places the driver recorded.
 
     Extra stops live in the transfer's own append-only history, so the trip
     stays one record and needs no second booking.
@@ -168,9 +181,16 @@ def itinerary(t, events):
         if e.action in ("start", "reach_stop", "complete"):
             # The first record wins: completing later never moves the drop-off arrival.
             reached.setdefault((e.next_state or {}).get("stop_id"), e)
-    stops = [("pickup", "Pickup", t.pickup, "pickup")]
+    # Fixed when the trip starts, so a running trip is never asked for times it already passed.
+    start = next((e for e in events if e.action == "start"), None)
+    codes = (start.next_state or {}).get("checkpoints") or [] if start else checkpoints(t, call)
+    marks = [(code, trip_checkpoints.NAMES[code], None, trip_checkpoints.TYPE) for code in codes]
+    out = [m for m in marks if m[0] in (trip_checkpoints.OUT_REACHED, trip_checkpoints.OUT_DONE)]
+    facility = {e.next_state["stop_id"]: e.next_state.get("is_welfare_facility") for e in events if e.action == "add_stop"}
+    stops = [("pickup", "Pickup", t.pickup, "pickup"), *out]
     stops += [(e.next_state["stop_id"], e.next_state["name"], e.next_state.get("address"), "stop")
               for e in events if e.action == "add_stop"]
+    stops += [m for m in marks if m not in out]
     stops.append(("destination", "Destination", t.destination, "drop"))
     arrived = reached.get("destination")
     times = {"pickup": t.started_at, "destination": arrived.created_at if arrived and arrived.action == "reach_stop" else t.completed_at}
@@ -180,6 +200,7 @@ def itinerary(t, events):
         at = times[stop_id] if stop_id in times else (event.created_at if event else None)
         place = (event.next_state or {}).get("location") if event else None
         result.append({"id": stop_id, "name": name, "address": address, "type": kind,
+                       "is_welfare_facility": facility.get(stop_id),
                        "reached": at is not None, "reached_at": at, "reached_location": place})
     return result
 
@@ -228,7 +249,9 @@ def operational_rows(db, transfers):
             "created_at": t.created_at,
             "link_status": link,
             "link_issued_at": issued[-1] if issued else None,
-            "itinerary": itinerary(t, events.get(t.id, [])),
+            "itinerary": itinerary(t, events.get(t.id, []), call),
+            "vessel_class_missing": call is None or call.vessel_classification is None,
+            "direction_missing": needs_direction(t),
         })
     return rows
 
@@ -343,6 +366,8 @@ class TransferIn(BaseModel):
     assignment_ids: list[int] = Field(default_factory=list, max_length=100)
     passenger_count: Optional[int] = Field(default=None, ge=1, le=100)
     movement_type: str = Field(pattern="^(SIGN_ON|SIGN_OFF|TRANSFER|ONWARD)$")
+    # Which way a crew transfer passes the port. Sign-on and sign-off already say it.
+    trip_direction: Optional[Literal["OUTBOUND", "INBOUND", "RETURN"]] = None
     pickup: str = Field(min_length=2, max_length=500)
     destination: str = Field(min_length=2, max_length=500)
     travel_at: datetime
@@ -363,6 +388,9 @@ class TransferIn(BaseModel):
                 raise ValueError("Enter the number of other passengers")
             if self.movement_type != "TRANSFER":
                 raise ValueError("Other passengers can only travel on a Crew Transfer")
+        needed = self.movement_type == "TRANSFER" and self.passenger_kind == "CREW"
+        if needed != (self.trip_direction is not None):
+            raise ValueError("Choose the trip direction" if needed else "Only a crew transfer has a trip direction")
         return self
 
 
@@ -674,6 +702,8 @@ def driver_output(db, t):
         "driver_phone": row["driver_phone"],
         "driver_plate": row["driver_plate"],
         "itinerary": row["itinerary"],
+        "vessel_class_missing": row["vessel_class_missing"],
+        "direction_missing": row["direction_missing"],
         "status": t.status,
         "started_at": t.started_at,
         "completed_at": t.completed_at,
@@ -701,6 +731,7 @@ class DriverAction(BaseModel):
     address: Optional[str] = Field(default=None, max_length=500)
     latitude: Optional[float] = Field(default=None, ge=-90, le=90)
     longitude: Optional[float] = Field(default=None, ge=-180, le=180)
+    is_welfare_facility: Optional[bool] = Field(default=None, strict=True)
 
     @property
     def location(self):
@@ -722,35 +753,45 @@ def public_action(
     if t.status not in allowed:
         raise HTTPException(409, "Trip is not ready for this action")
     detail = {}
+    call = db.get(VesselCall, t.vessel_call_id)
+    stops = itinerary(t, driver_events(db, [t.id]).get(t.id, []), call)
+    reached = {s["id"] for s in stops if s["reached"]}
     if body.action == "start":
         # F09-12: a suspended provider or retired driver cannot begin new work; a started trip may still finish.
         from app.services.booking_service import ensure_may_start_new_trip
         ensure_may_start_new_trip(db, db.query(Driver).filter_by(id=t.driver_id).first())
         t.status = "ON_TRIP"
         t.started_at = now()
-        detail = {"stop_id": "pickup", "location": body.location}
+        detail = {"stop_id": "pickup", "location": body.location, "checkpoints": checkpoints(t, call)}
     elif body.action == "complete":
+        trip_checkpoints.require_order(stops, "destination", reached)
         t.status = "COMPLETED"
         t.completed_at = now()
         t.driver_token_hash = None
         release_driver(db, t)
         detail = {"stop_id": "destination", "location": body.location}
     else:
-        stops = itinerary(t, driver_events(db, [t.id]).get(t.id, []))
         extra = [s for s in stops if s["type"] == "stop"]
         if body.action == "add_stop":
             name = (body.name or "").strip()
             if not name:
                 raise HTTPException(422, "Stop name is required")
+            if body.is_welfare_facility is None:
+                raise HTTPException(422, "Answer whether this stop is a welfare facility")
+            trip_checkpoints.require_open_for_stops(reached)
             if len(extra) >= MAX_EXTRA_STOPS:
                 raise HTTPException(409, "No more stops can be added to this trip")
-            detail = {"stop_id": "stop-" + secrets.token_hex(4), "name": name, "address": (body.address or "").strip() or None}
+            detail = {"stop_id": "stop-" + secrets.token_hex(4), "name": name, "address": (body.address or "").strip() or None,
+                      "is_welfare_facility": body.is_welfare_facility}
+            if body.is_welfare_facility:
+                detail["facility_id"] = trip_checkpoints.known_facility_id(db, call.port_id, name)
         else:
             stop = next((s for s in stops if s["id"] == body.stop_id and s["type"] != "pickup"), None)
             if stop is None:
                 raise HTTPException(404, "Stop not found on this trip")
             if stop["reached"]:
                 return driver_output(db, t)
+            trip_checkpoints.require_order(stops, body.stop_id, reached)
             detail = {"stop_id": body.stop_id, "location": body.location}
     signed = admin_link(token)
     if signed:

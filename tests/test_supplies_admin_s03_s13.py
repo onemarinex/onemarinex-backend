@@ -268,7 +268,7 @@ def test_s12_audit_migration_refuses_to_drop_records(request):
     from test_empty_database_build import alembic, current, python
     url, engine = request.getfixturevalue("database")
     python(url, "-m", "app.db.migrate")
-    assert current(url) == {"d2f4b6c8e0a1"}
+    assert current(url) == {"e3a5c7d9f1b2"}
     with engine.begin() as conn:
         pid = conn.scalar(text("INSERT INTO ports (name,code,canonical_key) VALUES ('P','P','p') RETURNING id"))
         uid = conn.scalar(text("INSERT INTO users (email,hashed_password) VALUES ('a@example.invalid','x') RETURNING id"))
@@ -429,9 +429,13 @@ def test_welfare_settings_are_one_switch_shared_with_supplies(env, monkeypatch):
     api.dependency_overrides[routes.get_current_user] = lambda: SimpleNamespace(role="superadmin", id=env.admins[0])
     client, path = TestClient(api), f"/w/port-settings/{env.pid}"
     monkeypatch.setattr(settings, "WELFARE_VISITS_ENABLED", False)
-    assert client.get(path).json() == {"port_id": env.pid, "directory": False, "qr_attendance": False, "qr_supported": False}
-    assert client.put(path, json={"directory": True, "qr_attendance": True}).status_code == 409
+    assert client.get(path).json() == {"port_id": env.pid, "directory": False, "qr_attendance": True, "qr_supported": False}
+    with env.Session() as db:
+        assert routes.welfare_qr_enabled(db, env.pid)  # on until Super Admin turns the port off
     assert client.put(path, json={"directory": True, "qr_attendance": False}).json()["directory"] is True
+    with env.Session() as db:
+        assert not routes.welfare_qr_enabled(db, env.pid)
+    assert client.put(path, json={"directory": True, "qr_attendance": True}).status_code == 409
     assert port_state(env.a, env.pid)["welfare"] is True
     monkeypatch.setattr(settings, "WELFARE_VISITS_ENABLED", True)
     assert client.put(path, json={"directory": False, "qr_attendance": True}).json()["qr_attendance"] is True

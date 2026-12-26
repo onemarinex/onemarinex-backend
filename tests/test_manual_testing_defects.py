@@ -364,7 +364,7 @@ def test_movement_needs_an_explicit_confirmation():
 def test_agency_trip_is_one_record_seen_by_agent_and_super_admin(world):
     db, member = world.db, world.add()
     trip = transfers.create(transfers.TransferIn(vessel_call_id=world.call.id, provider_id=world.provider.id,
-        assignment_ids=[member.assignment_id], movement_type="TRANSFER", pickup="Port gate", destination="Restaurant",
+        assignment_ids=[member.assignment_id], movement_type="TRANSFER", trip_direction="OUTBOUND", pickup="Port gate", destination="Restaurant",
         travel_at=utc(hours=1)), db=db, actor=world.agent)
 
     def seen(group, actor):
@@ -394,7 +394,7 @@ def test_agency_trip_is_one_record_seen_by_agent_and_super_admin(world):
     assert early.value.status_code == 409
     drive(action="start", latitude=17.7, longitude=83.3)
     assert only_in("ongoing")["started_at"]
-    stop = drive(action="add_stop", name="Pharmacy", address="Main road")["itinerary"][1]
+    stop = drive(action="add_stop", name="Pharmacy", address="Main road", is_welfare_facility=False)["itinerary"][1]
     assert (stop["name"], stop["reached"]) == ("Pharmacy", False)
     drive(action="reach_stop", stop_id=stop["id"], latitude=17.71, longitude=83.31)
     drive(action="reach_stop", stop_id=stop["id"])

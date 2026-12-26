@@ -297,7 +297,8 @@ class OperationsHTTP(unittest.TestCase):
             set(public),
             {"id", "reference", "trip_type", "pickup", "destination", "travel_at", "port_timezone", "port_name",
              "vessel_name", "passenger_count", "requirements", "provider_name", "driver_name",
-             "driver_phone", "driver_plate", "itinerary", "status", "started_at", "completed_at"},
+             "driver_phone", "driver_plate", "itinerary", "status", "started_at", "completed_at",
+             "vessel_class_missing", "direction_missing"},
         )
         self.request(
             "POST",

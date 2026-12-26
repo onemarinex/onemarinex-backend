@@ -37,7 +37,7 @@ def ensure_handoff_schema(connection):
     connection.execute(text("SELECT pg_advisory_xact_lock(hashtext('heyports.handoff_schema'))"))
     inspector = inspect(connection)
     for table, definitions in (
-        ("agency_transfers", {"passenger_count": "INTEGER"}),
+        ("agency_transfers", {"passenger_count": "INTEGER", "trip_direction": "VARCHAR(8)"}),
         ("aggregator_profiles", {
             "crew_requests_enabled": "BOOLEAN NOT NULL DEFAULT TRUE",
             "agency_transfers_enabled": "BOOLEAN NOT NULL DEFAULT TRUE",

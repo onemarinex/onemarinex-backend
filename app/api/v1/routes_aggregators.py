@@ -317,6 +317,7 @@ def get_aggregator_dashboard(
             CabBooking.vehicle_name,
             cast(CabBooking.vehicle_type, String).label("vehicle_type"),
             cast(CabBooking.ride_type, String).label("ride_type"),
+            CabBooking.trip_type,
             CabBooking.estimated_price,
             CabBooking.quote_snapshot,
             CabBooking.final_fare,
@@ -403,7 +404,7 @@ def get_aggregator_dashboard(
         ids = metadata.get("eligible_provider_ids") if isinstance(metadata, dict) else None
         return isinstance(ids, list) and any(type(i) is int and i == agg_profile.id for i in ids)
 
-    from app.services.booking_service import fare_breakdowns
+    from app.services.booking_service import TRIP_TYPE_LABELS, fare_breakdowns
     breakdowns = fare_breakdowns(db, [row.id for row in rows])
 
     def transform(row: Any) -> BookingDashboardOut:
@@ -422,7 +423,7 @@ def get_aggregator_dashboard(
             vehicle_name=row.vehicle_name,
             vehicle_type=(row.vehicle_type or "").lower() if row.vehicle_type else None,
             ride_type=ride_type_value,
-            ride_type_label="Book a Cab" if row.id in breakdowns else ride_type_labels.get(ride_type_value),
+            ride_type_label=TRIP_TYPE_LABELS.get(row.trip_type) or ride_type_labels.get(ride_type_value),
             estimated_price=float(row.estimated_price),
             **frozen_provider_terms(row.quote_snapshot),
             final_fare=float(row.final_fare) if row.final_fare is not None else None,

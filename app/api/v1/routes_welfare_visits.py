@@ -1,9 +1,10 @@
 """Separately gated QR confirmation and crew-owned institutional visits."""
 import hashlib
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from typing import Optional
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
@@ -182,6 +183,41 @@ def set_port_welfare(port_id: int, body: PortWelfareIn, db: Session = Depends(ge
     return _port_welfare_output(*_port_welfare(db, port_id))
 
 
+@settings_router.get("/attendance/report")
+def attendance_report(port_id: int = Query(gt=0), start: date = Query(), end: date = Query(),
+                      db: Session = Depends(get_db), actor: User = Depends(superadmin)):
+    """QR check-ins per facility linked to a port, over whole port-local days (both included)."""
+    if db.get(Port, port_id) is None:
+        raise HTTPException(404, "Port not found.")
+    if not start <= end < date.max:
+        raise HTTPException(422, "The end date must be on or after the start date.")
+    zone = strict_port_timezone(db, port_id=port_id)
+    if zone is None:
+        raise HTTPException(409, "Set this port's time zone in Port Management before viewing attendance.")
+    midnight = lambda day: datetime.combine(day, time.min, ZoneInfo(zone)).astimezone(timezone.utc)
+    linked = db.query(WelfareFacilityPortLink.facility_id).filter_by(port_id=port_id)
+    rows = (db.query(WelfareVisit, WelfareFacility.canonical_name, WelfareVisitReview.rating)
+            .join(WelfareFacility, WelfareFacility.id == WelfareVisit.facility_id)
+            .outerjoin(WelfareVisitReview, WelfareVisitReview.visit_id == WelfareVisit.id)
+            .filter(WelfareVisit.facility_id.in_(linked), WelfareVisit.checkin_at >= midnight(start),
+                    WelfareVisit.checkin_at < midnight(end + timedelta(days=1)))
+            .order_by(WelfareFacility.canonical_name, WelfareFacility.id).all())
+    groups = {}
+    for row in rows:
+        groups.setdefault((row[0].facility_id, row[1]), []).append(row)
+
+    def summary(items):
+        minutes = [(_utc(v.checkout_at) - _utc(v.checkin_at)).total_seconds() / 60 for v, _, _ in items if v.checkout_at]
+        ratings = [rating for _, _, rating in items if rating is not None]
+        return {"visits": len(items), "crew": len({v.crew_profile_id for v, _, _ in items}),
+                "still_open": sum(v.status == "OPEN" for v, _, _ in items),
+                "average_minutes": round(sum(minutes) / len(minutes)) if minutes else None,
+                "average_rating": round(sum(ratings) / len(ratings), 1) if ratings else None}
+
+    return {"port_timezone": zone, "total": summary(rows),
+            "facilities": [{"facility_id": key[0], "facility_name": key[1], **summary(items)} for key, items in groups.items()]}
+
+
 @settings_router.get("/{facility_id}/qr")
 def qr_status(facility_id: int, db: Session = Depends(get_db), actor: User = Depends(superadmin)):
     row = db.get(WelfareFacility, facility_id)
@@ -234,16 +270,20 @@ def resolve_qr(body: QrIn, response: Response, db: Session = Depends(get_db), ac
             "notice": "A scan does not record a visit. Confirmation records a claim, not independently verified physical presence."}
 
 
-def _confirmed_call(db: Session, profile_id: int, facility_id: int, assignment_id: int):
-    match = (db.query(CrewAssignment, VesselCall).join(VesselCall, VesselCall.id == CrewAssignment.vessel_call_id)
+def _confirmed_calls(db: Session, profile_id: int, facility_id: int):
+    return (db.query(CrewAssignment, VesselCall).join(VesselCall, VesselCall.id == CrewAssignment.vessel_call_id)
         .join(WelfareFacilityPortLink, WelfareFacilityPortLink.port_id == VesselCall.port_id)
-        .filter(CrewAssignment.id == assignment_id, CrewAssignment.crew_profile_id == profile_id,
+        .filter(CrewAssignment.crew_profile_id == profile_id,
                 CrewAssignment.source.in_(("MANIFEST", "SIGN_ON")),
                 or_(CrewAssignment.signed_on_at <= datetime.now(timezone.utc),
                     (CrewAssignment.signed_on_at.is_(None) & CrewAssignment.vessel_crew_id.is_not(None))),
                 CrewAssignment.signed_off_at.is_(None), CrewAssignment.ended_at.is_(None), VesselCall.ended_at.is_(None),
                 func.upper(func.trim(VesselCall.status)).in_(CURRENT_CALL_STATUSES),
-                WelfareFacilityPortLink.facility_id == facility_id).first())
+                WelfareFacilityPortLink.facility_id == facility_id))
+
+
+def _confirmed_call(db: Session, profile_id: int, facility_id: int, assignment_id: int):
+    match = _confirmed_calls(db, profile_id, facility_id).filter(CrewAssignment.id == assignment_id).first()
     if match is None:
         raise HTTPException(422, "A confirmed current assignment at a linked port is required.")
     return match[1].id
@@ -259,15 +299,25 @@ def checkin(body: CheckinIn, response: Response, db: Session = Depends(get_db), 
     key = str(body.request_key)
     previous = db.query(WelfareVisit).filter_by(crew_profile_id=profile_id, checkin_request_key=key).one_or_none()
     if previous:
-        if previous.facility_id != facility.id or previous.assignment_id != body.assignment_id:
+        if previous.facility_id != facility.id or (body.assignment_id and previous.assignment_id != body.assignment_id):
             raise HTTPException(409, "This request key was used for a different visit.")
         response.headers["Cache-Control"] = "private, no-store"
-        return _visit_output(db, previous)
-    if db.query(WelfareVisit.id).filter_by(crew_profile_id=profile_id, status="OPEN").first():
+        return {**_visit_output(db, previous), "already_recorded": True}
+    current = db.query(WelfareVisit).filter_by(crew_profile_id=profile_id, status="OPEN").first()
+    if current and current.facility_id == facility.id:
+        # A second scan before check-out is the same attendance.
+        response.headers["Cache-Control"] = "private, no-store"
+        return {**_visit_output(db, current), "already_recorded": True}
+    if current:
         raise HTTPException(409, "Check out of your open visit before starting another.")
-    call_id = _confirmed_call(db, profile_id, facility.id, body.assignment_id) if body.assignment_id else None
+    if body.assignment_id:
+        assignment_id, call_id = body.assignment_id, _confirmed_call(db, profile_id, facility.id, body.assignment_id)
+    else:
+        # The QR page does not know the ship. Record it when there is exactly one it can be; never refuse the visit.
+        calls = _confirmed_calls(db, profile_id, facility.id).limit(2).all()
+        assignment_id, call_id = (calls[0][0].id, calls[0][1].id) if len(calls) == 1 else (None, None)
     visit = WelfareVisit(facility_id=facility.id, crew_profile_id=profile_id, vessel_call_id=call_id,
-                         assignment_id=body.assignment_id, checkin_request_key=key, checkin_at=datetime.now(timezone.utc), status="OPEN")
+                         assignment_id=assignment_id, checkin_request_key=key, checkin_at=datetime.now(timezone.utc), status="OPEN")
     db.add(visit)
     db.commit()
     db.refresh(visit)

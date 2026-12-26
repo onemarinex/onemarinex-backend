@@ -47,6 +47,7 @@ def api(monkeypatch):
         db.commit()
         app = FastAPI()
         app.include_router(routes.admin_router, prefix='/admin/facilities')
+        app.include_router(routes.settings_router, prefix='/admin/facilities')
         app.include_router(routes.crew_router, prefix='/crew/visits')
         app.dependency_overrides[get_db] = lambda: db
         actor = SimpleNamespace(id=1, role='superadmin')
@@ -119,7 +120,8 @@ def test_explicit_visit_retry_checkout_review_and_ownership(api):
     assert opened.json()['vessel_call_id'] is None
     assert client.post('/crew/visits/check-in', json=body).json()['id'] == visit_id
     assert db.query(WelfareVisit).count() == 1
-    assert client.post('/crew/visits/check-in', json={**body, 'request_key': str(uuid4())}).status_code == 409
+    again = client.post('/crew/visits/check-in', json={**body, 'request_key': str(uuid4())}).json()
+    assert (again['id'], again['already_recorded'], db.query(WelfareVisit).count()) == (visit_id, True, 1)
     assert client.put(f'/crew/visits/{visit_id}/review', json={'rating': 4}).status_code == 409
     actor.id = 3
     assert client.post(f'/crew/visits/{visit_id}/check-out').status_code == 404
@@ -173,8 +175,41 @@ def test_only_confirmed_current_own_assignment_at_linked_port_can_be_attached(ap
         assert client.post('/crew/visits/check-in', json={**body, 'assignment_id': assignment_id}).status_code == 422
     created = client.post('/crew/visits/check-in', json={**body, 'assignment_id': 1})
     assert created.status_code == 200 and created.json()['vessel_call_id'] == 1
-    assert client.post('/crew/visits/check-in', json=body).status_code == 409
-    assert client.post('/crew/visits/check-in', json={**body, 'assignment_id': 1}).json()['id'] == created.json()['id']
+    assert client.post('/crew/visits/check-in', json={**body, 'assignment_id': 4}).status_code == 409
+    for retry in ({**body, 'assignment_id': 1}, body):
+        assert client.post('/crew/visits/check-in', json=retry).json()['id'] == created.json()['id']
+
+
+def test_the_qr_page_names_no_ship_so_the_only_possible_call_is_recorded(api):
+    client, db, actor, monkeypatch = api
+    monkeypatch.setattr(settings, 'WELFARE_VISITS_ENABLED', True)
+    token = client.post('/admin/facilities/1/qr').json()['token']
+    actor.id, actor.role = 2, 'crew'
+
+    def scan(key=None):
+        visit = client.post('/crew/visits/check-in', json={'token': token, 'request_key': key or str(uuid4()), 'confirm': True})
+        assert visit.status_code == 200
+        return visit.json()
+
+    def leave(visit):
+        assert client.post(f"/crew/visits/{visit['id']}/check-out").status_code == 200
+
+    visit = scan()
+    assert visit['vessel_call_id'] is None  # no ship: attendance is still recorded
+    leave(visit)
+    now = datetime.now(timezone.utc)
+    db.add_all([VesselCall(id=n, vessel_name='Ship', port_id=1) for n in (1, 2)])
+    db.flush()
+    db.add(CrewAssignment(id=1, vessel_call_id=1, crew_profile_id=1, crew_name='Crew', source='MANIFEST', signed_on_at=now))
+    db.commit()
+    key = str(uuid4())
+    visit = scan(key)
+    assert (visit['vessel_call_id'], db.get(WelfareVisit, visit['id']).assignment_id) == (1, 1)
+    assert scan(key)['id'] == visit['id']  # a retry is the same visit, not a conflict
+    leave(visit)
+    db.add(CrewAssignment(id=2, vessel_call_id=2, crew_profile_id=1, crew_name='Crew', source='MANIFEST', signed_on_at=now))
+    db.commit()
+    assert scan()['vessel_call_id'] is None  # two possible ships: never guess
 
 
 def test_rate_limit_is_durable_and_recovers_after_window(api):
@@ -219,3 +254,26 @@ def test_migration_is_idempotent_with_new_or_existing_tables(api):
     with db.get_bind().begin() as connection:
         revision.op = Operations(MigrationContext.configure(connection))
         revision.upgrade()
+
+
+def test_attendance_report_counts_port_local_days_visits_and_people(api):
+    client, db, actor, monkeypatch = api
+    url = '/admin/facilities/attendance/report?port_id=1&start=2026-12-26&end=2026-12-26'
+    assert client.get(url).status_code == 409  # no reviewed time zone, no guessed day
+    db.add(PortRule(port_name='Example', timezone='Asia/Kolkata'))
+    at = lambda day, hour, minute=0: datetime(2026, 12, day, hour, minute, tzinfo=timezone.utc)
+    visit = lambda crew, start, end: WelfareVisit(facility_id=1, crew_profile_id=crew, checkin_request_key=str(uuid4()),
+        checkin_at=start, checkout_at=end, status='COMPLETED' if end else 'OPEN')
+    # 25 Dec 18:30 UTC is midnight on the 26th in India; 26 Dec 18:30 UTC is already the 27th.
+    counted = [visit(1, at(25, 18, 30), at(25, 19, 30)), visit(1, at(26, 5), at(26, 5, 30)), visit(2, at(26, 6), None)]
+    db.add_all([*counted, visit(2, at(25, 18, 29), at(25, 18, 40)), visit(1, at(26, 18, 30), at(26, 19))])
+    db.flush()
+    db.add(WelfareVisitReview(visit_id=counted[0].id, rating=4))
+    db.commit()
+    report = client.get(url).json()
+    figures = {'visits': 3, 'crew': 2, 'still_open': 1, 'average_minutes': 45, 'average_rating': 4.0}
+    assert report == {'port_timezone': 'Asia/Kolkata', 'total': figures,
+                      'facilities': [{'facility_id': 1, 'facility_name': 'Centre', **figures}]}
+    assert client.get(url.replace('end=2026-12-26', 'end=2026-12-25')).status_code == 422
+    actor.id, actor.role = 2, 'crew'
+    assert client.get(url).status_code == 403

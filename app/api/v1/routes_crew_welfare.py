@@ -67,7 +67,7 @@ def directory(response: Response, crew_assignment_id: Optional[int] = None,
     rows = db.query(
         Facility.id, Facility.canonical_name, Facility.facility_type, Facility.description,
         Facility.address, Facility.latitude, Facility.longitude, Facility.operational_state,
-        Facility.public_image_urls, Link.terminal, Link.access_notes, Link.entrance_location,
+        Facility.verification_state, Facility.public_image_urls, Link.terminal, Link.access_notes, Link.entrance_location,
     ).join(Link, Link.facility_id == Facility.id).filter(
         Link.port_id == port.id,
         Facility.publication_state == "PUBLISHED",
@@ -80,6 +80,7 @@ def directory(response: Response, crew_assignment_id: Optional[int] = None,
                 id=row.id, name=row.canonical_name, facility_type=row.facility_type,
                 description=row.description, address=row.address, latitude=row.latitude,
                 longitude=row.longitude, operational_state=row.operational_state,
+                verified=row.verification_state != "UNVERIFIED",
                 public_image_urls=_images(row.public_image_urls), port_links=[], services=[],
             )
         facilities[row.id]["port_links"].append(dict(

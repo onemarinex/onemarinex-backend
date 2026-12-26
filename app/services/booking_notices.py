@@ -107,6 +107,12 @@ def add_notice(db: Session, booking_id: int, event: str, recipient_kind: str, re
     ))
 
 
+def add_arrival_notice(db: Session, booking) -> None:
+    """One notice per recorded arrival. A trip given back to an earlier driver is a new arrival."""
+    add_notice(db, booking.id, f"driver_arrived:{booking.driver_id}:{booking.arrived_at.timestamp()}", "crew",
+               booking.crew_id, "crew_driver_arrival", [booking.booking_id])
+
+
 def deliver(db: Session, *, booking_id=None, limit: int = 50) -> int:
     """Send claimable notices; returns how many were sent. Never raises."""
     sent = 0

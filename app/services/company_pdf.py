@@ -125,6 +125,18 @@ def report_section(payload, section, options):
             ("Average time ashore", number(ops.get("average_time_ashore_minutes"), " min"), "complete linked intervals"),
             ("Facilities reached", number(ops.get("facilities_visited")), "recorded reach events"),
         ]))
+        by_call = ops.get("shore_leave")
+        if by_call:
+            minutes = lambda row: number(row["minutes"], " min") if not row["withheld"] else "Withheld"
+            content.append(KPIGrid([
+                ("Shore leave utilisation", number(by_call["utilisation_percent"], "%", 1), f"{by_call['utilisation_journeys']} journeys / {number(by_call['crew_onboard'])} onboard"),
+                ("Average duration", minutes(by_call["full_duration"]), "pickup to port, per passenger"),
+                ("Meaningful duration", minutes(by_call["meaningful_duration"]), "after immigration on Foreign-Going"),
+                ("Facility visits", number(by_call["facility_visits"]), f"{by_call['unique_facilities']} different facilities"),
+            ]))
+            content.append(p("By port call: calls that departed in this period" + (", plus vessels alongside now. " if by_call["live"] else ". ") + by_call["basis"]
+                             + (f" {by_call['estimated_calls']} calls use an estimate of 22 crew." if by_call["estimated_calls"] else "")
+                             + (f" {by_call['calls_without_crew_list']} calls without a crew list are left out of utilisation." if by_call["calls_without_crew_list"] else ""), "small"))
         if charts:
             content += section_charts(payload, section)
         content.append(p(ops.get("duration_coverage") or "No complete, authorized time-ashore source is available.", "small"))

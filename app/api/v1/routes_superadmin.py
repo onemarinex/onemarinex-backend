@@ -890,7 +890,7 @@ def track_cab_bookings(
         label="Cab bookings",
     )
     # The zone frozen at booking, or None; never the mutable current registry.
-    from app.services.booking_service import frozen_port_timezone
+    from app.services.booking_service import TRIP_TYPE_LABELS, frozen_port_timezone
     response: List[Dict[str, Any]] = []
     for booking in bookings:
         status_value = (booking.status or "").lower() if booking.status else None
@@ -900,7 +900,7 @@ def track_cab_bookings(
                 "id": booking.id,
                 "booking_id": booking.booking_id,
                 "ride_type": ride_type_value,
-                "ride_type_label": "Book a Cab" if booking.trip_type == "book_a_cab" else ride_type_labels.get(ride_type_value),
+                "ride_type_label": TRIP_TYPE_LABELS.get(booking.trip_type) or ride_type_labels.get(ride_type_value),
                 "port": booking.port,
                 "port_timezone": frozen_port_timezone(booking.quote_snapshot, booking.call_port_timezone),
                 "crew": {

@@ -2,16 +2,18 @@
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import HTTPException
 
 from app.api.v1 import routes_bookings, routes_crew as api, routes_pricing_controls as pricing
 from app.db.models.book_a_cab import PortCabService, TripExpense
+from app.db.models.booking_notice import BookingNotice
 from app.db.models.cab_booking import BookingStatus, CabBooking
 from app.db.models.pricing_controls import PricingDuration, PricingRideType, PricingRule
-from app.services.booking_service import fare_breakdown, finalize_fare, package_final_fare, serialize_booking
-from app.services.magic_link_service import _default_itinerary_stops
+from app.services.booking_service import fare_breakdown, fare_clock_start, finalize_fare, frozen_provider_terms, package_final_fare, serialize_booking
+from app.services.magic_link_service import _default_itinerary_stops, create_or_refresh_magic_link, rotate_magic_link
 from test_call_cab_quotes import env, options, request  # noqa: F401 - pytest fixture
 import test_shore_leave_status_card as fixture
 
@@ -79,9 +81,80 @@ def test_booking_freezes_the_tariff_and_returns_to_port(cab):
     assert [stop["type"] for stop in _default_itinerary_stops(booked)] == ["pickup", "trip_end"]
     rule = cab.rules["book_a_cab", "COASTAL"]
     rule.base_fare, rule.price_per_extra_hour = 9999, 999
-    booked.trip_started_at = fixture.NOW
+    booked.arrived_at = booked.trip_started_at = fixture.NOW
     finalize_fare(booked, fixture.NOW + timedelta(hours=7, minutes=10))
     assert booked.final_fare == 3050
+
+
+def test_the_port_wall_clock_is_stored_as_the_real_instant(cab, monkeypatch):
+    """The booking form sends 09:00 with no offset. Stored bare it showed as 14:30 to the provider."""
+    monkeypatch.setattr(api, "_pickup_availability", availability)
+    e, zone = cab, ZoneInfo("Asia/Kolkata")
+    wall = (datetime.now(zone) + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0, tzinfo=None)
+    body = request(e, "book_a_cab")
+    body.scheduled_time, body.drop_address = wall, ""
+    booked = e.db.query(CabBooking).filter_by(booking_id=api.book_cab(body, db=e.db, current_user=e.user).booking_id).one()
+    e.db.refresh(booked)
+    assert booked.scheduled_time == wall.replace(tzinfo=zone)
+
+
+def test_the_ride_back_ends_at_the_port_and_other_trips_where_they_began():
+    trip = lambda kind, direction=None, back=None: CabBooking(
+        trip_type=kind, quote_snapshot={"transfer_direction": direction} if direction else None, planned_return_time=back,
+        pickup_address="Start", pickup_lat=1, pickup_lng=2, drop_address="Finish", drop_lat=3, drop_lng=4)
+    end = lambda booking: next((s["address"], s["lat"], s["lng"]) for s in _default_itinerary_stops(booking) if s["type"] == "trip_end")
+    assert end(trip("coordinated_transfer", "return_to_port")) == end(trip("coordinated_transfer")) == ("Finish", 3, 4)
+    for port_first in (trip("coordinated_transfer", "from_port", "20:00"), trip("coordinated_transfer", None, "20:00"),
+                       trip("package_trip"), trip("book_a_cab")):
+        assert end(port_first) == ("Start", 1, 2)
+
+
+def test_owner_foreign_going_sedan_price():
+    """Owner, 26 Dec 2026: 4,000 for the first 5 hours, then 350 for each started hour."""
+    sedan, start = {**SEDAN, "quoted_price": 4000}, fixture.NOW
+    assert [package_final_fare(sedan, start, start + timedelta(minutes=m)) for m in (300, 301, 361)] == [4000, 4350, 4700]
+
+
+def test_fare_runs_from_pickup_reached_but_only_after_the_otp(cab):
+    booked, back = book(cab), fixture.NOW + timedelta(hours=5, minutes=30)
+    booked.arrived_at = fixture.NOW
+    finalize_fare(booked, back)
+    assert booked.final_fare is None  # no OTP, no journey, no fare
+    booked.trip_started_at = fixture.NOW + timedelta(minutes=40)
+    booked.final_return_at = back
+    finalize_fare(booked, back)
+    assert (booked.final_fare, fare_breakdown(booked)["actual_minutes"]) == (2350, 330)
+    booked.final_fare = None
+    for missing_or_late in (None, booked.trip_started_at + timedelta(hours=1)):
+        booked.arrived_at = missing_or_late
+        finalize_fare(booked, back)  # never timed from the OTP instead: left for review
+        assert booked.final_fare is None and fare_breakdown(booked)["review_required"]
+    booked.trip_type, booked.arrived_at = "package_trip", fixture.NOW
+    assert fare_clock_start(booked) == fixture.NOW
+
+
+def test_trip_link_arrival_starts_the_clock_once_and_a_new_driver_starts_again(cab, monkeypatch):
+    e, booked = cab, book(cab)
+    monkeypatch.setattr(e.db, "commit", e.db.flush)
+    monkeypatch.setattr("app.services.booking_notices.deliver", lambda *a, **k: 0)
+    link = create_or_refresh_magic_link(e.db, booked, None)
+    body = routes_bookings.MarkReachedIn(latitude=17.69, longitude=83.29)
+    routes_bookings.mark_magic_link_stop_reached(link.token, "pickup", body, e.db)
+    first = booked.arrived_at
+    routes_bookings.mark_magic_link_stop_reached(link.token, "pickup", body, e.db)
+    assert first and booked.arrived_at == first
+    booked.driver_id = None
+    rotate_magic_link(e.db, booked)  # a new link for the same driver keeps the arrival
+    assert booked.arrived_at == first and len(link.reach_events) == 1
+    rotate_magic_link(e.db, booked, new_driver=True)
+    assert booked.arrived_at is None and link.reach_events == []
+    e.db.query(BookingNotice).filter_by(booking_id=booked.id).delete()
+    routes_bookings.mark_magic_link_stop_reached(link.token, "pickup", body, e.db)
+    second = booked.arrived_at
+    assert second and second != first
+    booked.trip_started_at = second + timedelta(minutes=5)
+    rotate_magic_link(e.db, booked, new_driver=True)  # a provider change during the trip keeps the clock
+    assert booked.arrived_at == second and len(link.reach_events) == 1
 
 
 def test_switches_are_independent_and_leave_the_way_home_open(cab, monkeypatch):
@@ -103,6 +176,7 @@ def test_switches_are_independent_and_leave_the_way_home_open(cab, monkeypatch):
 
 def test_expenses_add_up_once_and_super_admin_can_correct_them(cab, monkeypatch):
     e, booked = cab, book(cab)
+    commission = frozen_provider_terms(booked.quote_snapshot)["commission_amount"]
     link = SimpleNamespace(booking=booked, otp_verified_at=fixture.NOW)
     monkeypatch.setattr(routes_bookings, "_locked_trip_link", lambda db, token: link)
     monkeypatch.setattr(routes_bookings, "get_magic_link_by_token", lambda db, token: link)
@@ -112,7 +186,7 @@ def test_expenses_add_up_once_and_super_admin_can_correct_them(cab, monkeypatch)
     with pytest.raises(HTTPException) as early:
         add("TOLL", "120", "key-early-1")
     assert early.value.status_code == 409
-    booked.status, booked.trip_started_at = BookingStatus.ON_TRIP, fixture.NOW
+    booked.status, booked.arrived_at, booked.trip_started_at = BookingStatus.ON_TRIP, fixture.NOW, fixture.NOW
     e.db.flush()
     add("TOLL", "120", "key-toll-1")
     add("TOLL", "120", "key-toll-1")  # a retry of the same tap
@@ -125,6 +199,8 @@ def test_expenses_add_up_once_and_super_admin_can_correct_them(cab, monkeypatch)
     result = add("PARKING", "80", "key-park-1", "Mall")
     assert (result["minimum_fare"], result["extra_hours"], result["extra_hours_charge"]) == (2000, 2, 700)
     assert (result["toll_charges"], result["parking_charges"], result["final_fare"]) == (120, 80, 2900)
+    # Owner, 26 Dec 2026: the provider keeps all of it; commission stays what the quote froze.
+    assert frozen_provider_terms(booked.quote_snapshot)["commission_amount"] == commission
     finalize_fare(booked, fixture.NOW + timedelta(hours=12))
     assert booked.final_fare == 2900
 
@@ -150,11 +226,14 @@ def test_super_admin_lists_show_the_final_fare_and_defaults_are_additive(cab, mo
     booked.final_fare = 2350
     booked.port_id = e.port.id
     e.db.flush()
-    row = next(r for r in routes_superadmin.track_cab_bookings(
+    row = lambda: next(r for r in routes_superadmin.track_cab_bookings(
         db=e.db, current_user=User(role="superadmin", email="admin@example.com"), port_id=e.port.id,
         status=None, provider_id=None, provider_type=None, date_from=None, date_to=None)
         if r["booking_id"] == booked.booking_id)
-    assert (row["ride_type_label"], row["final_fare"]) == ("Book a Cab", 2350)
+    assert (row()["ride_type_label"], row()["final_fare"]) == ("Book a Cab", 2350)
+    booked.trip_type = "package_trip"
+    e.db.flush()
+    assert row()["ride_type_label"] == serialize_booking(booked)["ride_type_label"] == "Shore Leave Package"
     monkeypatch.setattr(e.db, "commit", e.db.flush)
     before = {r.id for r in e.db.query(PricingRule).filter_by(port_id=e.port.id)}
     terms = e.db.query(PricingDuration).filter_by(port_id=e.port.id).count()

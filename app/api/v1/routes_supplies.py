@@ -35,7 +35,8 @@ class Settings(BaseModel):
     enabled: bool = False
     # Both welfare switches are set in Port Management > Welfare Settings.
     welfare: bool = False
-    welfareQr: bool = False
+    # Owner, 26 Dec 2026: on at every port unless Super Admin turns that port off.
+    welfareQr: bool = True
     # Fixed delivery charges are entered in this currency. Crew always pay in USD.
     chargeCurrency: Literal["INR", "USD"] = "INR"
     autoRate: bool = False
@@ -74,7 +75,7 @@ def welfare_enabled(db, pid):
 
 def welfare_qr_enabled(db, pid):
     config = db.scalar(text("SELECT config FROM supplies_settings WHERE port_id=:pid"), {"pid": pid}) or {}
-    return config.get("welfareQr") is True
+    return config.get("welfareQr", True) is True
 
 
 def crew_assignment(db, profile, crew_assignment_id=None):

@@ -292,9 +292,11 @@ def test_lifecycle_sends_commit_as_notices_with_the_state_change(db, world):
     complete_trip(db, world.booking, driver, latitude=17.69, longitude=83.29)
     complete_trip(db, world.booking, driver, latitude=17.69, longitude=83.29)  # retry adds nothing
     rows = db.query(BookingNotice).filter_by(booking_id=world.booking.id).order_by(BookingNotice.id).all()
-    assert [(r.event, r.template, r.recipient_kind, r.recipient_id) for r in rows] == [
+    # The arrival event also carries its time, so a driver given the trip back can arrive again.
+    assert [(r.event.rsplit(":", 1)[0] if r.event.count(":") == 2 else r.event, r.template, r.recipient_kind, r.recipient_id)
+            for r in rows] == [
         ("all_providers_rejected", "crew_trip_rejection", "crew", world.crew.id),
-        ("driver_arrived", "crew_driver_arrival", "crew", world.crew.id),
+        (f"driver_arrived:{driver.id}", "crew_driver_arrival", "crew", world.crew.id),
         ("trip_completed", "crew_review_request", "crew", world.crew.id),
     ]
     # WhatsApp is not configured in tests: never reached the provider, so retried.
