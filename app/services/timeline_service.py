@@ -151,7 +151,8 @@ def get_booking_timeline(db: Session, booking_db_id: int) -> List[Dict[str, Any]
                 "id": -reached.id,
                 "event_type": f"STOP_{stop_type.upper()}_REACHED",
                 "event_label": (
-                    f"{stop.get('name') or STOP_EVENT_LABELS.get(stop_type, 'Stop')} reached"
+                    stop["name"] if stop_type == "immigration"
+                    else f"{stop.get('name') or STOP_EVENT_LABELS.get(stop_type, 'Stop')} reached"
                 ),
                 "event_time": reached.reached_at,
                 "actor_id": None,

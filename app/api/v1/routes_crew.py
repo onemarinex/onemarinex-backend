@@ -2870,6 +2870,8 @@ def book_cab(
 
     from app.services.port_time import call_port_timezone
     quote_snapshot["port_timezone"] = call_port_timezone(db, booking_call)
+    if resolved_trip_type == "coordinated_transfer":
+        quote_snapshot["transfer_direction"] = resolved_direction  # which immigration checkpoints the driver records
 
     new_booking = CabBooking(
         booking_id=booking_id,
@@ -2889,7 +2891,8 @@ def book_cab(
         num_passengers=body.num_passengers,
         port=port_value,
         crew_member_ids=body.crew_member_ids,
-        scheduled_time=body.scheduled_time,
+        # The crew's time is the port's clock; stored bare, it would be read as UTC.
+        scheduled_time=pickup_at if body.scheduled_time else None,
         planned_return_time=planned_return_time,
         otp=otp,
         ride_type=ride_type,
@@ -3454,7 +3457,7 @@ def _reviewable_reached_stops(booking) -> dict:
         for stop in link.itinerary_stops or []
         if isinstance(stop, dict) and str(stop.get("id") or "") in reached
         and stop.get("type") in {"facility", "drop", "waypoint"}
-        and stop["id"] not in {"pickup", "trip_end", "trip_start"}
+        and stop["id"] not in {"pickup", "trip_end", "trip_start"} and stop.get("is_welfare_facility") is not False
     }
 
 

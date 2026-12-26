@@ -189,8 +189,10 @@ class ShoreLeaveAverageTests(unittest.TestCase):
             ).id,
             context_resolution="CONFIRMED_AGENCY",
             created_at=created or started or _at(10),
+            arrived_at=started,
             trip_started_at=started,
             trip_completed_at=completed,
+            final_return_at=completed,
             crew_member_ids=passengers,
             **extra,
         )
@@ -282,12 +284,8 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         self.assertEqual(result.crew_went_ashore, 8)
         self.assertEqual(result.average_duration_minutes, 150)
 
-    def test_a_crew_member_on_two_trips_counts_their_whole_time_once(self):
-        """The same person out twice is two journeys, with both stretches summed.
-
-        Their four hours ashore are four hours, not two trips of two averaged
-        back down — and the gap they spent aboard between the two is not leave.
-        """
+    def test_a_crew_member_on_two_trips_is_two_journeys(self):
+        """Owner specification, 26 Dec 2026: the average is per passenger journey."""
         crew = self.crew()
         self.trip_for(crew, started=_at(9), completed=_at(11))
         self.trip_for(crew, started=_at(14), completed=_at(16))
@@ -295,7 +293,7 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         result = self.report()
 
         self.assertEqual(result.crew_went_ashore, 2)
-        self.assertEqual(result.average_duration_minutes, 240)
+        self.assertEqual(result.average_duration_minutes, 120)
 
     def test_crew_still_ashore_are_left_out_of_the_average(self):
         """The figure is leave per *eligible* head, not per completed trip.
@@ -322,8 +320,8 @@ class ShoreLeaveAverageTests(unittest.TestCase):
     def test_the_average_does_not_sag_when_most_of_the_ship_stays_aboard(self):
         """One ten-minute ride among six eligible crew is a ten-minute ride.
 
-        Eligibility belongs to utilisation — one of six went, so 17% — not to
-        the average, which answers how long a crew member who went ashore was
+        The size of the ship belongs to utilisation — one of six went, so 17% —
+        not to the average, which answers how long a crew member who went ashore was
         actually out.
         """
         rider = self.crew()
@@ -387,8 +385,8 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         result = self.report()
 
         self.assertEqual(result.crew_went_ashore, 2)
-        # Two hours and 21 minutes ashore, not the 12h 21m envelope.
-        self.assertEqual(result.average_duration_minutes, 141)
+        # 60 and 81 minutes over two journeys, not the 12h 21m envelope.
+        self.assertEqual(result.average_duration_minutes, 70.5)
 
     def test_unresolved_legacy_completion_is_excluded_until_review(self):
         """Legacy rows recorded the status but not the times.
@@ -435,7 +433,7 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         self.assertTrue(result.all_returned)
 
     def test_anyone_who_went_ashore_counts_towards_the_average(self):
-        """Eligibility gates utilisation, not time actually spent ashore.
+        """Eligibility is its own figure; it does not gate time actually spent ashore.
 
         A crew member the manifest did not mark eligible who nonetheless went
         ashore was really ashore, and their hours are real. Excluding them would
@@ -819,6 +817,18 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         self.assertEqual(result.crew_went_ashore, 8)
         self.assertEqual(result.shore_leave_utilisation_pct, 800)
+
+    def test_utilisation_is_over_everyone_onboard_not_only_the_eligible(self):
+        """Owner, 26 Dec 2026: 2 journeys on a ship of 4 is 50%, though only 2 are eligible."""
+        self.trip_for(self.crew(), started=_at(8), completed=_at(9), seats=2)
+        self.crew()
+        for _ in range(2):
+            self.manifest_only_crew(shore_pass_eligible=False)
+
+        result = self.report()
+
+        self.assertEqual((result.crew_onboard, result.eligible_for_shore_leave), (4, 2))
+        self.assertEqual(result.shore_leave_utilisation_pct, 50)
 
 
 if __name__ == "__main__":

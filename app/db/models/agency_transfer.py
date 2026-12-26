@@ -39,6 +39,8 @@ class AgencyTransfer(Base):
     # SIGN_ON / SIGN_OFF = planned movement the cab serves; TRANSFER = transport only.
     # Never confirms a movement: confirmation is crew_movement via /confirm.
     movement_type = Column(String(16), nullable=False)
+    # OUTBOUND / INBOUND / RETURN on crew transfers; NULL elsewhere and on transfers booked before it was asked.
+    trip_direction = Column(String(8), nullable=True)
     pickup = Column(String(500), nullable=False)
     destination = Column(String(500), nullable=False)
     travel_at = Column(DateTime(timezone=True), nullable=False)

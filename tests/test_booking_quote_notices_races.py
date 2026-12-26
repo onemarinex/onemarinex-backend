@@ -196,7 +196,7 @@ class BookingRouteQuoteAndNotices(unittest.TestCase):
 
         saved, _ = self.booked()
         saved.status = BookingStatus.ON_TRIP
-        saved.trip_started_at = saved.started_at = datetime.now(timezone.utc) - timedelta(minutes=421)
+        saved.arrived_at = saved.trip_started_at = saved.started_at = datetime.now(timezone.utc) - timedelta(minutes=421)
         self.db.flush()
         link = create_or_refresh_magic_link(self.db, saved, None)
         link.otp_verified_at = datetime.now(timezone.utc)

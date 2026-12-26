@@ -72,8 +72,9 @@ def test_vc45_client_cannot_choose_cheaper_class(env):
 def test_vc64_recorded_final_fare_is_never_recomputed(env):
     e = env
     _, booked = _book(e, "FOREIGN_GOING", "package_trip")
-    booked.trip_started_at = fixture.NOW
-    finalize_fare(booked, fixture.NOW + timedelta(hours=5))
+    booked.arrived_at = booked.trip_started_at = fixture.NOW
+    booked.final_return_at = fixture.NOW + timedelta(hours=5)  # every caller records the first return
+    finalize_fare(booked, booked.final_return_at)
     assert float(booked.final_fare) == 5100
     finalize_fare(booked, fixture.NOW + timedelta(hours=9))
     assert float(booked.final_fare) == 5100

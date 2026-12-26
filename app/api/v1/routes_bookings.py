@@ -5,11 +5,11 @@ import mimetypes
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 from sqlalchemy import String, cast, func
 from sqlalchemy.orm import Session
 
@@ -51,6 +51,7 @@ from app.services.booking_service import (
     check_ride_otp,
     ensure_may_start_new_trip,
     fare_breakdown,
+    require_pickup_reached,
     finalize_fare,
 )
 from app.services.magic_link_service import (
@@ -231,12 +232,13 @@ class VerifyMagicOtpIn(BaseModel):
 
 
 class AddMagicStopIn(BaseModel):
-    name: str = Field(min_length=1, max_length=120)
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     address: Optional[str] = Field(default=None, max_length=255)
     # F09-09: finite, in-range coordinates; a driver may add only intermediate stops.
     latitude: Optional[float] = Field(default=None, ge=-90, le=90, allow_inf_nan=False)
     longitude: Optional[float] = Field(default=None, ge=-180, le=180, allow_inf_nan=False)
-    type: Optional[str] = Field(default="facility", pattern="^(facility|waypoint|drop)$")
+    # The driver must answer "Is this a welfare facility?"; nothing is assumed from the name.
+    is_welfare_facility: bool = Field(strict=True)
 
 
 class BookingListOut(BaseModel):
@@ -289,16 +291,19 @@ def mark_magic_link_stop_reached(
     if stop_type != "pickup":
         _require_magic_link_otp(magic_link)
 
-    from app.services.booking_notices import add_notice, deliver
+    from app.services.booking_notices import add_arrival_notice, add_notice, deliver
 
     booking = magic_link.booking
 
     def _queue_arrival():
         # F11-03: the crew arrival notice commits with the first pickup reach.
         if stop_type == "pickup" and booking:
-            add_notice(db, booking.id, "driver_arrived", "crew", booking.crew_id,
-                       "crew_driver_arrival", [booking.booking_id])
-        elif booking and stop_type != "trip_end" and stop_id != "trip_end":
+            if booking.arrived_at is not None:  # already recorded in the driver app
+                return
+            booking.arrived_at = datetime.now(timezone.utc)
+            add_arrival_notice(db, booking)
+        elif (booking and stop_type not in ("trip_end", "immigration") and stop_id != "trip_end"
+              and matched_stop.get("is_welfare_facility") is not False):
             # The venue is told once per stop, durably, in the reach transaction.
             vendor = _lookup_facility_vendor(db, matched_stop, booking.port)
             if vendor:
@@ -372,6 +377,7 @@ def verify_magic_link_otp(
     if starting:
         if booking.status not in STARTABLE_STATUSES:
             raise HTTPException(status_code=409, detail="Trip cannot be started in current status")
+        require_pickup_reached(booking)
         ensure_may_start_new_trip(db, driver)
     check_ride_otp(db, booking, body.otp)
 
@@ -399,7 +405,7 @@ def add_magic_link_stop(
         address=body.address,
         latitude=body.latitude,
         longitude=body.longitude,
-        stop_type=body.type or "facility",
+        is_welfare_facility=body.is_welfare_facility,
     )
     return serialize_magic_link_bearer_payload(updated)
 
@@ -414,14 +420,14 @@ def add_magic_link_expense(
     receipt: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
 ):
-    """Record a toll or parking charge while a Book a Cab trip is under way."""
+    """Record a toll or parking charge while a Book a Cab or Shore Leave Package trip is under way."""
     from app.services import storage
 
     magic_link = _locked_trip_link(db, token)
     _require_magic_link_otp(magic_link)
     booking = _lock_booking(db, _require_magic_link_active(magic_link))
-    if booking.trip_type != "book_a_cab" or booking.status not in (BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS):
-        raise HTTPException(409, "Expenses can be added only during a Book a Cab trip.")
+    if booking.status not in (BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS) or fare_breakdown(booking) is None:
+        raise HTTPException(409, "Expenses can be added only during a Book a Cab or Shore Leave Package trip.")
     remarks = remarks.strip() or None
     if not any(e.client_key == client_key for e in booking.expenses):
         if any((e.kind, e.amount, (e.remarks or "").lower()) == (kind, amount, (remarks or "").lower())
@@ -460,7 +466,7 @@ def _save_receipt(booking, receipt: UploadFile) -> str:
 
 class ExpenseReviewIn(BaseModel):
     approved_amount: Decimal = Field(ge=0, le=100000, max_digits=8, decimal_places=2)
-    note: str = Field(min_length=3, max_length=300)
+    note: Annotated[str, StringConstraints(strip_whitespace=True, min_length=3, max_length=300)]
 
 
 @router.put("/expenses/{expense_id}")
@@ -476,8 +482,8 @@ def review_trip_expense(expense_id: int, body: ExpenseReviewIn, db: Session = De
         raise HTTPException(404, "Expense not found")
     booking = _lock_booking(db, db.get(CabBooking, expense.booking_id))
     db.refresh(expense)
-    before = {"approved_amount": expense.approved_amount, "note": expense.review_note, "fare": booking.final_fare}
-    expense.approved_amount, expense.review_note = body.approved_amount, body.note.strip()
+    before = {"approved_amount": expense.amount if expense.approved_amount is None else expense.approved_amount, "note": expense.review_note, "fare": booking.final_fare}
+    expense.approved_amount, expense.review_note = body.approved_amount, body.note
     expense.reviewed_at, expense.reviewed_by_id = datetime.now(timezone.utc), current_user.id
     if booking.final_return_at:
         finalize_fare(booking, booking.final_return_at)
@@ -795,7 +801,7 @@ def assign_driver_endpoint(
     # the token is the revocation (booking_id is unique, one link per booking)
     # and clears OTP state so the new driver verifies for themselves.
     if already_assigned_driver_id and already_assigned_driver_id != driver.id:
-        rotate_magic_link(db, booking)
+        rotate_magic_link(db, booking, new_driver=True)
     magic_link = create_or_refresh_magic_link(
         db,
         booking=booking,

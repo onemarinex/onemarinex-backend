@@ -1,6 +1,7 @@
 import logging
 import math
 from datetime import datetime, timezone
+from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
@@ -38,6 +39,9 @@ RIDE_TYPE_LABELS = {
     RideType.FLEXIBLE_RIDE: "Flexible Ride",
     RideType.GUARANTEED_COORDINATED_RIDE: "Guaranteed Coordinated Ride",
 }
+
+# These services are named by what was booked; transfers by who drives them.
+TRIP_TYPE_LABELS = {"book_a_cab": "Book a Cab", "package_trip": "Shore Leave Package"}
 
 STATUS_LABELS = {
     BookingStatus.PENDING_PROVIDER_RESPONSE: "Pending Provider Response",
@@ -483,10 +487,7 @@ def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> 
         "id": booking.id,
         "booking_id": booking.booking_id,
         "ride_type": booking.ride_type.value if booking.ride_type else None,
-        "ride_type_label": "Book a Cab" if getattr(booking, "trip_type", None) == "book_a_cab"
-        else RIDE_TYPE_LABELS.get(booking.ride_type)
-        if booking.ride_type
-        else None,
+        "ride_type_label": TRIP_TYPE_LABELS.get(getattr(booking, "trip_type", None)) or RIDE_TYPE_LABELS.get(booking.ride_type),
         "port": booking.port,
         # TZ-01: the booking's own port clock, so viewers never use a global zone.
         "port_timezone": _booking_port_timezone(booking),
@@ -520,6 +521,7 @@ def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> 
         "final_fare": float(booking.final_fare) if booking.final_fare is not None else None,
         "trip_type": getattr(booking, "trip_type", None),
         "fare_breakdown": fare_breakdown(booking),
+        "vessel_class_missing": getattr(booking.vessel_call, "vessel_classification", None) is None,
         "num_passengers": booking.num_passengers,
         "status": booking.status.value,
         "status_label": STATUS_LABELS.get(booking.status, booking.status.value),
@@ -857,7 +859,7 @@ def assign_driver_to_booking(
     booking.status = BookingStatus.DRIVER_ASSIGNED
     if previous_driver_id and previous_driver_id != driver.id:
         from app.services.magic_link_service import rotate_magic_link
-        rotate_magic_link(db, booking)
+        rotate_magic_link(db, booking, new_driver=True)
         _release_driver(db, previous_driver_id, booking.id)
     from app.services.magic_link_service import create_or_refresh_magic_link
     create_or_refresh_magic_link(db, booking, profile.id)
@@ -964,6 +966,10 @@ STARTABLE_STATUSES = {BookingStatus.DRIVER_ACCEPTED, BookingStatus.DRIVER_ASSIGN
 
 def begin_trip(db: Session, booking: CabBooking, driver: Driver, *, source: str) -> None:
     """The single start write shared by the driver app and the magic link (F09-11). Caller commits."""
+    if booking.magic_link:
+        # The immigration checkpoints are fixed here, from the vessel's class as recorded now.
+        from app.services.magic_link_service import _normalize_itinerary_stops
+        booking.magic_link.itinerary_stops = _normalize_itinerary_stops(booking, booking.magic_link.itinerary_stops)
     now = datetime.utcnow()
     booking.status = BookingStatus.ON_TRIP
     booking.trip_started_at = now
@@ -987,6 +993,7 @@ def start_trip(db: Session, booking: CabBooking, driver: Driver, otp: str) -> Ca
     ensure_driver_access(booking, driver)
     if booking.status not in STARTABLE_STATUSES:
         raise HTTPException(status_code=400, detail="Trip cannot be started in current status")
+    require_pickup_reached(booking)
     ensure_may_start_new_trip(db, driver)
     check_ride_otp(db, booking, otp)
     begin_trip(db, booking, driver, source="driver_app")
@@ -1033,16 +1040,14 @@ def _as_utc(value: Optional[datetime]) -> Optional[datetime]:
 def package_final_fare(snapshot: Optional[Dict[str, Any]], started_at: Optional[datetime], returned_at: Optional[datetime]):
     """PD-05: booked quote + every started extra hour, from the frozen snapshot.
 
-    extraHours = ceil(max(0, actual - included) / 1 h), clock from verified start
+    extraHours = ceil(max(0, actual - included) / 1 h), clock from `fare_clock_start`
     to first driver-confirmed return. Returns None when the booking carries no
     package snapshot (older rows, transfers): nothing is inferred for them.
     """
-    from decimal import Decimal, ROUND_HALF_UP
-
-    if not isinstance(snapshot, dict) or snapshot.get("trip_type") not in ("package_trip", "book_a_cab"):
+    if not isinstance(snapshot, dict) or snapshot.get("trip_type") not in HOURLY_SERVICES:
         return None
     started, returned = _as_utc(started_at), _as_utc(returned_at)
-    if started is None or returned is None:
+    if started is None or returned is None or returned < started:
         return None
     try:
         quote = Decimal(str(snapshot["quoted_price"]))
@@ -1055,19 +1060,47 @@ def package_final_fare(snapshot: Optional[Dict[str, Any]], started_at: Optional[
     return (quote + hour_rate * extra_hours).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
-def finalize_fare(booking: CabBooking, returned_at: Optional[datetime]) -> None:
-    """Compute and persist the final fare once; a later return never changes it. Caller holds the row lock.
+HOURLY_SERVICES = ("book_a_cab", "package_trip")
 
-    A Book a Cab fare also carries its tolls and parking, so it is worked out
-    again when an expense is added or reviewed, always to the first return.
+
+def pickup_reached_at(booking) -> Optional[datetime]:
+    """The first Pickup Point Reached, from the driver app or the trip link."""
+    if getattr(booking, "arrived_at", None):
+        return _as_utc(booking.arrived_at)
+    link = getattr(booking, "magic_link", None)  # trips from before arrival was copied to the booking
+    pickups = {str(s.get("id")) for s in (link.itinerary_stops if link else None) or [] if s.get("type") == "pickup"}
+    return min((_as_utc(e.reached_at) for e in (link.reach_events if link else ()) if e.stop_id in pickups), default=None)
+
+
+def require_pickup_reached(booking) -> None:
+    """The fare timer of an hourly service starts at pickup, so the OTP cannot come first."""
+    if getattr(booking, "trip_type", None) in HOURLY_SERVICES and pickup_reached_at(booking) is None:
+        raise HTTPException(409, "Mark the pickup as reached first. The fare timer starts there.")
+
+
+def fare_clock_start(booking) -> Optional[datetime]:
+    """When the fare timer began. None until the crew OTP has started the trip.
+
+    Owner, 26 Dec 2026: Book a Cab and Shore Leave Packages run from Pickup Point
+    Reached. The OTP time never stands in for it: a missing or later pickup is
+    left for review.
     """
-    is_cab = getattr(booking, "trip_type", None) == "book_a_cab"
-    if booking.final_fare is not None and not is_cab:
-        return
-    fare = package_final_fare(booking.quote_snapshot, booking.trip_started_at or booking.started_at,
-                              (booking.final_return_at if is_cab else None) or returned_at)
+    started = _as_utc(booking.trip_started_at or booking.started_at)
+    if getattr(booking, "trip_type", None) not in HOURLY_SERVICES:
+        return started
+    arrived = pickup_reached_at(booking)
+    return arrived if started and arrived and arrived <= started else None
+
+
+def finalize_fare(booking: CabBooking, returned_at: Optional[datetime]) -> None:
+    """Persist the final fare: hourly time to the first return, plus tolls and parking.
+
+    Worked out again only when an expense is added or reviewed. A later return
+    never changes it. Caller holds the row lock.
+    """
+    fare = package_final_fare(booking.quote_snapshot, fare_clock_start(booking), booking.final_return_at or returned_at)
     if fare is not None:
-        booking.final_fare = fare + (sum(map(charged_amount, booking.expenses)) if is_cab else 0)
+        booking.final_fare = fare + sum(map(charged_amount, booking.expenses))
 
 
 def charged_amount(expense):
@@ -1075,33 +1108,42 @@ def charged_amount(expense):
 
 
 def fare_breakdown(booking) -> Optional[Dict[str, Any]]:
-    """Book a Cab's itemised fare from its frozen tariff; None for every other service."""
+    """The itemised fare of the two hourly services from their frozen tariff; None for every other service."""
     snapshot = getattr(booking, "quote_snapshot", None)
-    if getattr(booking, "trip_type", None) != "book_a_cab" or not isinstance(snapshot, dict):
+    if getattr(booking, "trip_type", None) not in HOURLY_SERVICES or not isinstance(snapshot, dict):
         return None
     from app.services import storage
 
-    minimum, rate = float(snapshot["quoted_price"]), float(snapshot["extra_hour_rate"])
-    started, returned = _as_utc(booking.trip_started_at or booking.started_at), _as_utc(booking.final_return_at)
-    metered = package_final_fare(snapshot, started, returned)
-    extra = float(metered) - minimum if metered is not None else None
+    try:
+        minimum, rate, included = float(snapshot["quoted_price"]), float(snapshot["extra_hour_rate"]), int(snapshot["included_minutes"])
+    except (KeyError, TypeError, ValueError):  # a package booked before tariffs were frozen
+        return None
     totals = {kind: float(sum(charged_amount(e) for e in booking.expenses if e.kind == kind))
               for kind in ("TOLL", "PARKING")}
+    final = float(booking.final_fare) if booking.final_fare is not None else None
+    extra = round(final - minimum - sum(totals.values()), 2) if final is not None else None
+    returned = _as_utc(booking.final_return_at)
+    # Packages finished before 26 Dec 2026 were timed from the OTP; show the clock their fare used.
+    started = next((at for at in (fare_clock_start(booking), _as_utc(booking.trip_started_at or booking.started_at))
+                    if extra is not None and package_final_fare(snapshot, at, returned) == Decimal(str(round(minimum + extra, 2)))), None)
     return {
+        "service": booking.trip_type,
         "minimum_fare": minimum,
-        "included_minutes": snapshot["included_minutes"],
+        "included_minutes": included,
         "extra_hour_rate": rate,
         "actual_minutes": int((returned - started).total_seconds() // 60) if started and returned else None,
         "extra_hours": round(extra / rate) if extra and rate else 0 if extra is not None else None,
         "extra_hours_charge": extra,
         "toll_charges": totals["TOLL"],
         "parking_charges": totals["PARKING"],
-        "final_fare": float(booking.final_fare) if booking.final_fare is not None else None,
+        "final_fare": final,
+        # Returned to port, but the pickup time is missing or invalid: nothing is guessed.
+        "review_required": returned is not None and final is None,
         "expenses": [{
             "id": e.id, "kind": e.kind, "amount": float(e.amount), "remarks": e.remarks,
             "receipt_url": storage.resolve(e.receipt_ref) if e.receipt_ref else None, "created_at": e.created_at,
             "approved_amount": float(e.approved_amount) if e.approved_amount is not None else None,
-            "review_note": e.review_note,
+            "review_note": e.review_note, "reviewed_at": e.reviewed_at,
         } for e in booking.expenses],
     }
 
@@ -1110,8 +1152,9 @@ def fare_breakdowns(db: Session, booking_ids) -> Dict[int, Dict[str, Any]]:
     """The same breakdown for list screens that read columns instead of bookings."""
     from sqlalchemy.orm import selectinload
 
-    rows = db.query(CabBooking).options(selectinload(CabBooking.expenses)).filter(
-        CabBooking.id.in_(list(booking_ids)), CabBooking.trip_type == "book_a_cab")
+    rows = db.query(CabBooking).options(
+        selectinload(CabBooking.expenses), selectinload(CabBooking.magic_link).selectinload(DriverMagicLink.reach_events),
+    ).filter(CabBooking.id.in_(list(booking_ids)), CabBooking.trip_type.in_(HOURLY_SERVICES))
     return {row.id: fare_breakdown(row) for row in rows}
 
 
@@ -1120,14 +1163,9 @@ def trip_end_stop(magic_link: DriverMagicLink, booking: CabBooking) -> Dict[str,
     for stop in magic_link.itinerary_stops or []:
         if "trip_end" in {str(stop.get("type") or "").strip().lower(), str(stop.get("id") or "").strip().lower()}:
             return stop
-    stop = {
-        "id": "trip_end",
-        "name": "Trip End (Port)",
-        "address": booking.pickup_address,
-        "lat": booking.pickup_lat,
-        "lng": booking.pickup_lng,
-        "type": "trip_end",
-    }
+    from app.services.magic_link_service import port_end_stop
+
+    stop = port_end_stop(booking)
     magic_link.itinerary_stops = [*(magic_link.itinerary_stops or []), stop]
     return stop
 
@@ -1201,6 +1239,9 @@ def complete_trip(
     if booking.status not in (BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS):
         raise HTTPException(status_code=400, detail="Trip is not active")
 
+    from app.services.magic_link_service import reached_stop_ids
+    from app.services.trip_checkpoints import require_order
+
     now = datetime.now(timezone.utc)
     started = _as_utc(booking.trip_started_at or booking.started_at)
     stop = trip_end_stop(magic_link, booking) if magic_link else None
@@ -1239,7 +1280,10 @@ def complete_trip(
         db.rollback()
         raise HTTPException(status_code=422, detail="GPS location is required to confirm the port return")
 
-    finalize_fare(booking, booking.final_return_at)
+    if magic_link and evidence == "completion_gps":
+        require_order(magic_link.itinerary_stops, str(stop.get("id") or "trip_end"), reached_stop_ids(db, magic_link))
+    if booking.final_fare is None:  # already set when the port return was marked
+        finalize_fare(booking, booking.final_return_at)
     booking.status = BookingStatus.COMPLETED
     booking.trip_completed_at = now
     booking.completed_at = now

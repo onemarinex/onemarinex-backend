@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.db.models.cab_booking import CabBooking
 from app.db.models.driver_magic_link import DriverMagicLink, DriverMagicLinkReachEvent
+from app.services import trip_checkpoints
 
 
 _STOP_SPLIT_REGEX = re.compile(r"\s*(?:->|→)\s*")
@@ -26,6 +27,28 @@ def _default_itinerary_stops(booking: CabBooking) -> List[Dict[str, Any]]:
     # Book a Cab has no destination: the cab stays with the crew and comes back.
     return [stop for stop in _booked_stops(booking)
             if stop["type"] != "drop" or getattr(booking, "trip_type", None) != "book_a_cab"]
+
+
+def _to_port(booking: CabBooking) -> bool:
+    """Whether this is only the ride back to the port. Older rows carry no direction:
+    the form always asked for a planned return except on that ride."""
+    if getattr(booking, "trip_type", None) != "coordinated_transfer":
+        return False
+    direction = (getattr(booking, "quote_snapshot", None) or {}).get("transfer_direction")
+    return direction == "return_to_port" or (direction is None and not booking.planned_return_time)
+
+
+def port_end_stop(booking: CabBooking) -> Dict[str, Any]:
+    """A trip starts at the port and ends where it began, except the ride back, which ends at its drop."""
+    end = "drop" if _to_port(booking) else "pickup"
+    return {
+        "id": "trip_end",
+        "name": "Trip End (Port)",
+        "address": getattr(booking, f"{end}_address"),
+        "lat": getattr(booking, f"{end}_lat"),
+        "lng": getattr(booking, f"{end}_lng"),
+        "type": "trip_end",
+    }
 
 
 def _booked_stops(booking: CabBooking) -> List[Dict[str, Any]]:
@@ -46,18 +69,43 @@ def _booked_stops(booking: CabBooking) -> List[Dict[str, Any]]:
             "lng": booking.drop_lng,
             "type": "drop",
         },
-        {
-            "id": "trip_end",
-            "name": "Trip End (Port)",
-            "address": booking.pickup_address,
-            "lat": booking.pickup_lat,
-            "lng": booking.pickup_lng,
-            "type": "trip_end",
-        },
+        port_end_stop(booking),
     ]
 
 
+def vessel_class(booking: CabBooking) -> Optional[str]:
+    """The class recorded on the booking's own port call, or None when nobody has recorded it."""
+    return getattr(getattr(booking, "vessel_call", None), "vessel_classification", None)
+
+
 def _normalize_itinerary_stops(
+    booking: CabBooking,
+    itinerary_stops: Optional[List[Dict[str, Any]]],
+) -> List[Dict[str, Any]]:
+    """Clean stops plus the trip's immigration checkpoints, which are fixed once the trip starts.
+
+    A trip already under way keeps the checkpoints it started with, so one that
+    began before checkpoints existed is never asked to record times it missed.
+    """
+    if getattr(booking, "trip_started_at", None) or getattr(booking, "started_at", None):
+        return _clean_stops(booking, itinerary_stops)
+    stops = _clean_stops(booking, [stop for stop in itinerary_stops or []
+                                   if isinstance(stop, dict) and not trip_checkpoints.is_checkpoint(stop)])
+    transfer, to_port = getattr(booking, "trip_type", None) == "coordinated_transfer", _to_port(booking)
+    # A transfer with a planned return comes back in the same cab.
+    for code in trip_checkpoints.codes(
+            vessel_class(booking), outbound=not to_port,
+            inbound=not transfer or to_port or bool(booking.planned_return_time)):
+        if code in (trip_checkpoints.OUT_REACHED, trip_checkpoints.OUT_DONE):
+            before = 1 + (code == trip_checkpoints.OUT_DONE)
+        else:
+            last = ("drop", "trip_end") if to_port else ("trip_end",)
+            before = next(i for i, stop in enumerate(stops) if stop["type"] in last or stop["id"] == "trip_end")
+        stops.insert(before, trip_checkpoints.stop(code))
+    return stops
+
+
+def _clean_stops(
     booking: CabBooking,
     itinerary_stops: Optional[List[Dict[str, Any]]],
 ) -> List[Dict[str, Any]]:
@@ -74,7 +122,9 @@ def _normalize_itinerary_stops(
         stop_type = str(stop.get("type") or "facility").strip().lower()
         stop_id = str(stop.get("id") or f"stop_{idx + 1}").strip() or f"stop_{idx + 1}"
 
-        split_parts = _split_compound_stop_parts(stop_name, stop_address or "")
+        # Kept only on stops a driver added, with the driver's answer to "Is this a welfare facility?".
+        answer = {key: stop[key] for key in ("is_welfare_facility", "facility_id") if key in stop}
+        split_parts = [] if answer else _split_compound_stop_parts(stop_name, stop_address or "")
         if len(split_parts) > 1:
             for part_idx, part in enumerate(split_parts):
                 split_id = f"{stop_id}__{part_idx + 1}"
@@ -104,6 +154,7 @@ def _normalize_itinerary_stops(
                 "lat": stop.get("lat"),
                 "lng": stop.get("lng"),
                 "type": stop_type,
+                **answer,
             }
         )
 
@@ -130,16 +181,7 @@ def _normalize_itinerary_stops(
         for stop in normalized
     )
     if not has_trip_end:
-        normalized.append(
-            {
-                "id": "trip_end",
-                "name": "Trip End (Port)",
-                "address": booking.pickup_address,
-                "lat": booking.pickup_lat,
-                "lng": booking.pickup_lng,
-                "type": "trip_end",
-            }
-        )
+        normalized.append(port_end_stop(booking))
 
     return normalized
 
@@ -227,7 +269,7 @@ def revoke_magic_link(db: Session, booking: CabBooking) -> Optional[DriverMagicL
     return magic_link
 
 
-def rotate_magic_link(db: Session, booking: CabBooking) -> Optional[DriverMagicLink]:
+def rotate_magic_link(db: Session, booking: CabBooking, *, new_driver: bool = False) -> Optional[DriverMagicLink]:
     """Reset authorization when the trip changes hands.
 
     `booking_id` is unique, so there is one link per booking and rotation
@@ -235,6 +277,11 @@ def rotate_magic_link(db: Session, booking: CabBooking) -> Optional[DriverMagicL
     nothing, which is the revocation. OTP state is cleared with it, so the new
     holder verifies for themselves rather than inheriting a verified session.
     """
+    # The fare timer starts at the arrival of the driver who does the trip. A new
+    # link for the same driver keeps the arrival already recorded.
+    restart = new_driver and not (booking.trip_started_at or booking.started_at)
+    if restart:
+        booking.arrived_at = None
     magic_link = (
         db.query(DriverMagicLink)
         .filter(DriverMagicLink.booking_id == booking.id)
@@ -242,6 +289,8 @@ def rotate_magic_link(db: Session, booking: CabBooking) -> Optional[DriverMagicL
     )
     if magic_link is None:
         return None
+    if restart:
+        magic_link.reach_events = []
     magic_link.token = secrets.token_urlsafe(24)
     magic_link.otp_verified_at = None
     magic_link.otp_failed_attempts = 0
@@ -382,6 +431,7 @@ def serialize_magic_link_public_payload(magic_link: DriverMagicLink) -> Dict[str
                 "lat": stop.get("lat"),
                 "lng": stop.get("lng"),
                 "type": stop.get("type"),
+                "is_welfare_facility": stop.get("is_welfare_facility"),
                 "reached": reached_event is not None,
                 "reached_at": reached_event.reached_at if reached_event else None,
                 "reached_location": {
@@ -400,6 +450,7 @@ def serialize_magic_link_public_payload(magic_link: DriverMagicLink) -> Dict[str
         # TZ-01: the booking port's own zone (additive; withheld before OTP with the rest).
         "port_timezone": _booking_port_timezone(booking),
         "planned_return_time": getattr(booking, "planned_return_time", None),
+        "vessel_class_missing": vessel_class(booking) is None,
         "fare": {
             "estimated_price": float(booking.estimated_price) if booking.estimated_price else None,
             # PD-05 Final Fare to Collect, set once at the first port return.
@@ -483,6 +534,10 @@ def serialize_magic_link_bearer_payload(magic_link: DriverMagicLink) -> Dict[str
     }
 
 
+def reached_stop_ids(db: Session, magic_link: DriverMagicLink) -> set:
+    return {row.stop_id for row in db.query(DriverMagicLinkReachEvent.stop_id).filter_by(magic_link_id=magic_link.id)}
+
+
 def mark_stop_reached(
     db: Session,
     magic_link: DriverMagicLink,
@@ -512,6 +567,7 @@ def mark_stop_reached(
     )
     if existing_event:
         return existing_event, False
+    trip_checkpoints.require_order(magic_link.itinerary_stops, stop_id, reached_stop_ids(db, magic_link))
 
     event = DriverMagicLinkReachEvent(
         magic_link_id=magic_link.id,
@@ -556,8 +612,9 @@ def add_stop_to_magic_link(
     address: Optional[str] = None,
     latitude: Optional[float] = None,
     longitude: Optional[float] = None,
-    stop_type: str = "facility",
+    is_welfare_facility: bool,
 ) -> DriverMagicLink:
+    trip_checkpoints.require_open_for_stops(reached_stop_ids(db, magic_link))
     existing = _normalize_itinerary_stops(magic_link.booking, magic_link.itinerary_stops)
     used = {str(stop.get("id")) for stop in existing}
     stop_id = next(f"stop_{n}" for n in range(len(existing) + 1, len(existing) + 1000) if f"stop_{n}" not in used)
@@ -567,10 +624,15 @@ def add_stop_to_magic_link(
         "address": (address or "").strip() or None,
         "lat": latitude,
         "lng": longitude,
-        "type": (stop_type or "facility").strip().lower(),
+        "type": "facility" if is_welfare_facility else "waypoint",
+        "is_welfare_facility": is_welfare_facility,
     }
-    # The final port return stays last (F09-09).
-    end = next((i for i, stop in enumerate(existing) if str(stop.get("type") or "").lower() == "trip_end"), len(existing))
+    if is_welfare_facility:
+        new_stop["facility_id"] = trip_checkpoints.known_facility_id(db, magic_link.booking.port_id, name)
+    # Inbound immigration and the final port return stay last (F09-09).
+    end = next((i for i, stop in enumerate(existing)
+                if stop.get("id") == trip_checkpoints.IN_REACHED or str(stop.get("type") or "").lower() == "trip_end"),
+               len(existing))
     existing.insert(end, new_stop)
     magic_link.itinerary_stops = _normalize_itinerary_stops(magic_link.booking, existing)
     db.commit()

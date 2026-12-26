@@ -72,6 +72,7 @@ def test_transport_never_confirms_employment_movement(context, workflow):
         passenger_count=3 if workflow == "OTHER" else None,
         assignment_ids=[] if assignment is None else [assignment.id],
         movement_type="TRANSFER" if workflow == "OTHER" else workflow,
+        trip_direction="OUTBOUND" if workflow == "TRANSFER" else None,
         pickup="Port gate", destination="Airport", travel_at=datetime.now(timezone.utc)+timedelta(hours=2),
         client_request_id="workflow-unique-key")
     offered = routes.create(body, db=db, actor=agent)
@@ -207,7 +208,7 @@ def test_mixed_roster_enforces_movement_and_group_eligibility(context):
 
     def book(kind, *ids):
         return routes.create(routes.TransferIn(vessel_call_id=call.id, provider_id=provider.id,
-            assignment_ids=list(ids), movement_type=kind, pickup="Gate", destination="Airport",
+            assignment_ids=list(ids), movement_type=kind, trip_direction="OUTBOUND" if kind == "TRANSFER" else None, pickup="Gate", destination="Airport",
             travel_at=datetime.now(timezone.utc) + timedelta(hours=1)), db=db, actor=actor)
 
     departed = plan("Kumar", "P7654324")
@@ -289,7 +290,7 @@ def test_onboard_transport_and_prebooked_airport_after_signoff(context):
 
     def offer(kind, destination):
         return routes.create(routes.TransferIn(vessel_call_id=call.id, provider_id=provider.id,
-            assignment_ids=[row.id], movement_type=kind, pickup="Port gate", destination=destination,
+            assignment_ids=[row.id], movement_type=kind, trip_direction="OUTBOUND" if kind == "TRANSFER" else None, pickup="Port gate", destination=destination,
             travel_at=datetime.now(timezone.utc) + timedelta(hours=1)), db=db, actor=actor)
 
     for destination in ("Medical clinic", "Shore leave centre"):

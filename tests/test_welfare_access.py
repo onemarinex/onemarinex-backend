@@ -128,6 +128,29 @@ def test_activation_requires_recorded_verification(db):
     db.rollback()
 
 
+def test_shore_leave_figures_are_scoped_to_the_port_and_its_local_month(db, monkeypatch):
+    from fastapi import HTTPException, Response
+    from app.api.v1 import routes_welfare_calls as routes
+    from app.db.models.vessel_call import VesselCall
+
+    VesselCall.__table__.create(db.bind)
+    db.add(PortRule(port_name="Example", timezone="Asia/Kolkata"))
+    left = lambda n, port, at: VesselCall(id=n, vessel_name="Ship", port_id=port, status="SAILED", started_at=at, ended_at=at)
+    db.add_all([left(1, 1, datetime(2025, 1, 31, 18, 0, tzinfo=timezone.utc)),  # 23:30 on 31 January at the port
+                left(2, 1, datetime(2025, 1, 31, 19, 0, tzinfo=timezone.utc)),  # 00:30 on 1 February
+                left(3, 2, datetime(2025, 1, 15, tzinfo=timezone.utc))])
+    db.flush()
+    seen = {}
+    monkeypatch.setattr(routes, "summarise", lambda db, calls, screened: seen.update(calls=[c.id for c in calls], screened=screened) or {"calls": 1})
+    args = dict(organization_id=1, response=Response(), month="2025-01", port_id=1, db=db, user=db.get(User, 1))
+    assert routes.shore_leave(**args) == {"calls": 1, "live": False} and seen == {"calls": [1], "screened": True}
+    assert args["response"].headers["cache-control"] == "private, no-store"
+    for change in ({"port_id": 2}, {"organization_id": 2}):
+        with pytest.raises(HTTPException) as denied:
+            routes.shore_leave(**{**args, **change})
+        assert denied.value.status_code == 403
+
+
 def test_observed_calls_are_scoped_and_do_not_treat_missing_coverage_as_zero(db):
     from fastapi import HTTPException, Response
     from app.api.v1.routes_welfare_calls import observed_calls

@@ -73,7 +73,7 @@ def test_05_imo_crew_list_reads_people_not_ship_details():
 def trip(world):
     member = world.add()
     row = transfers.create(transfers.TransferIn(vessel_call_id=world.call.id, provider_id=world.provider.id,
-        assignment_ids=[member.assignment_id], movement_type="TRANSFER", pickup="Gate", destination="Clinic",
+        assignment_ids=[member.assignment_id], movement_type="TRANSFER", trip_direction="OUTBOUND", pickup="Gate", destination="Clinic",
         travel_at=NOW + timedelta(hours=1)), db=world.db, actor=world.agent)
     transfers.action(row["id"], transfers.ActionIn(action="accept"), db=world.db, actor=world.provider_user)
     token = transfers.action(row["id"], transfers.ActionIn(action="assign", driver_id=world.driver.id),

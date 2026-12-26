@@ -196,9 +196,6 @@ def operational(
         call_query = calls_query(db, company_id)
     else:
         call_query = db.query(VesselCall)
-    call_query = call_query.filter(
-        port_period_clause(VesselCall.port_id, VesselCall.started_at, start, end, per_port_periods, VesselCall.ended_at),
-    )
     if port_id:
         call_query = call_query.filter(VesselCall.port_id == port_id)
     if vessel_id:
@@ -206,11 +203,19 @@ def operational(
     if call_id is not None:
         call_query = call_query.filter(VesselCall.id == call_id)
     call_query = filter_country(call_query, VesselCall.port_id, country_code)
-    recorded = call_query.count()
+    from app.services.shore_leave_figures import period_calls, summarise
+    # A report on one chosen call covers that call whenever it left.
+    finished, live = (call_query, False) if call_id is not None else period_calls(call_query, start, end, per_port_periods)
+    by_call = {**summarise(db, finished.all(), company_id), "live": live}
+    recorded = call_query.filter(
+        port_period_clause(VesselCall.port_id, VesselCall.started_at, start, end, per_port_periods, VesselCall.ended_at),
+    ).count()
     private_duration = bool(company_id and 0 < len(minutes) < threshold())
     return {
         "metric_states": {"average_time_ashore_minutes": status(sum(minutes)/len(minutes) if minutes else None, suppressed=private_duration), "average_journey_time_ashore_minutes": status(sum(journey_intervals)/len(journey_intervals) if journey_intervals else None, suppressed=bool(company_id and journey_intervals and len(duration_people)<threshold())), "welfare_service_bookings": "unavailable", "distinct_crew": status(len(people) if complete_people else None)},
         "recorded_calls": recorded,
+        # By port call. Every other figure here is by the date the event happened.
+        "shore_leave": by_call,
         "calls_with_shore_leave_share": (
             len(call_ids) * 100 / recorded if recorded else None
         ),

@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, Header
 from sqlalchemy.orm import Session
 from sqlalchemy import func, or_, text
 from typing import List, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 import uuid
 from app.db.session import get_db
@@ -359,6 +359,9 @@ def _driver_ride(ride, driver_id=None):
     )}
     if driver_id is not None and driver_id == (ride.assigned_driver_id or ride.driver_id):
         result["planned_return_time"] = getattr(ride, "planned_return_time", None)
+        # Stops, immigration checkpoints and expenses are recorded on the trip link, not in this app.
+        if ride.status in ("on_trip", "in_progress") and ride.magic_link:
+            result["trip_link"] = f"/magic-link/{ride.magic_link.token}"
     result["crew"] = {"full_name": ride.crew.full_name} if ride.crew else None
     return result
 
@@ -371,7 +374,7 @@ async def get_assigned_rides(
     from app.db.models.cab_booking import CabBooking
     from sqlalchemy.orm import joinedload
     from app.db.models.cab_booking import BookingStatus
-    rides = db.query(CabBooking).options(joinedload(CabBooking.crew)).filter(
+    rides = db.query(CabBooking).options(joinedload(CabBooking.crew), joinedload(CabBooking.magic_link)).filter(
         or_(CabBooking.driver_id == driver.id, CabBooking.assigned_driver_id == driver.id),
         CabBooking.status.in_([
             BookingStatus.DRIVER_ASSIGNED,
@@ -448,15 +451,18 @@ async def driver_arrived(
     if ride.status not in {BookingStatus.DRIVER_ASSIGNED, BookingStatus.DRIVER_ACCEPTED}:
         raise HTTPException(status_code=400, detail="Arrival cannot be recorded in current status")
 
-    ride.arrived_at = datetime.utcnow()
+    first_arrival = ride.arrived_at is None  # the trip link may have recorded it already
+    if first_arrival:
+        ride.arrived_at = datetime.now(timezone.utc)
     ride.status = BookingStatus.ARRIVED
     from app.db.models.booking_timeline import TimelineEventType
     from app.services.timeline_service import create_timeline_event
     create_timeline_event(db, booking_db_id=ride.id, event_type=TimelineEventType.DRIVER_ARRIVED,
                           actor_id=driver.id, actor_type="driver", event_time=ride.arrived_at)
     # F11-03: durable intent commits with the arrival; sent after commit.
-    from app.services.booking_notices import add_notice, deliver
-    add_notice(db, ride.id, "driver_arrived", "crew", ride.crew_id, "crew_driver_arrival", [ride.booking_id])
+    from app.services.booking_notices import add_arrival_notice, deliver
+    if first_arrival:
+        add_arrival_notice(db, ride)
     db.commit()
     deliver(db, booking_id=ride.id)
 

@@ -749,6 +749,7 @@ def get_agent_bookings(
         CabBooking.id,
         CabBooking.booking_id,
         cast(CabBooking.ride_type, String).label("ride_type"),
+        CabBooking.trip_type,
         CabBooking.port,
         CabBooking.pickup_address,
         CabBooking.drop_address,
@@ -823,7 +824,7 @@ def get_agent_bookings(
         label="Agent bookings",
     )
 
-    from app.services.booking_service import fare_breakdowns
+    from app.services.booking_service import TRIP_TYPE_LABELS, fare_breakdowns
     breakdowns = fare_breakdowns(db, [booking.id for booking in bookings])
     response: List[Dict[str, Any]] = []
     for booking in bookings:
@@ -834,7 +835,7 @@ def get_agent_bookings(
                 "id": booking.id,
                 "booking_id": booking.booking_id,
                 "ride_type": ride_type_value,
-                "ride_type_label": "Book a Cab" if booking.id in breakdowns else ride_type_labels.get(ride_type_value),
+                "ride_type_label": TRIP_TYPE_LABELS.get(booking.trip_type) or ride_type_labels.get(ride_type_value),
                 "port": booking.port,
                 "crew": {
                     "id": booking.crew_id,
@@ -1101,11 +1102,17 @@ class ShoreLeaveReportOut(BaseModel):
     crew_onboard: int
     eligible_for_shore_leave: int
     crew_went_ashore: int
-    # Share of the crew who were allowed ashore and actually went. Computed
+    # Passenger journeys ashore over everyone onboard. Computed
     # server-side so the report and any other reader agree.
     shore_leave_utilisation_pct: int = 0
     completed_trips: int
     average_duration_minutes: Optional[float] = None
+    # Between the immigration checkpoints on Foreign-Going vessels; None on reports saved before 26 Dec 2026.
+    average_meaningful_minutes: Optional[float] = None
+    # Passenger journeys whose recorded times allow each average.
+    duration_passengers: Optional[int] = None
+    meaningful_passengers: Optional[int] = None
+    facility_visits: Optional[int] = None
     returned_safely: int
     still_ashore: int
     sos_raised: int
@@ -1335,18 +1342,15 @@ def shore_leave_report(
                     people.add(key)
         return people
 
-    # Every departure ashore, as (person, left_at, came_back_at, is_back).
+    # Every departure ashore, as (person, is_back).
     #
     # "Went ashore" is a count of people, not of paperwork: a trip that
     # actually ran. A shore pass is paperwork, and its legacy out_time is an
     # app-verification stamp, not an exit, so it counts nobody.
     #
-    # is_back is tracked separately from came_back_at because the two answer
-    # different questions. A completed cab ride proves the crew member is back
-    # aboard even on legacy rows that never recorded the timestamps; those rows
-    # can be counted as returned while still contributing no measurable
-    # duration. Treating "no end timestamp" as "still ashore" would strand them
-    # ashore permanently.
+    # A completed cab ride proves the crew member is back aboard even on legacy
+    # rows that never recorded the timestamps. Treating "no end timestamp" as
+    # "still ashore" would strand them ashore permanently.
     #
     # A cancelled booking put nobody ashore. Neither did one still waiting for
     # a driver: crew sitting aboard with a pending booking have not left the
@@ -1373,7 +1377,6 @@ def shore_leave_report(
         if t.status == BookingStatus.CANCELLED:
             continue
         start = t.trip_started_at or t.started_at
-        end = t.trip_completed_at or t.completed_at
         state = booking_ashore_state(t, reached_by_booking.get(t.id, ()))
         finished = state != ASHORE
         if not start and state != RETURNED:
@@ -1381,15 +1384,15 @@ def shore_leave_report(
         named = _trip_crew(t)
         riders = list(named)
         for person in riders:
-            departures.append((person, start, end, finished))
+            departures.append((person, finished))
         seats = max(t.num_passengers or 1, len(riders))
         went_ashore += seats
         returned += seats if state == RETURNED else 0
         completed_trips += t.status == BookingStatus.COMPLETED
 
     # Crew Transfers the agency arranged. Sign-on, sign-off and other passengers
-    # are not shore leave. Reaching the destination is not a return to port, so a
-    # finished transfer adds nobody to "returned".
+    # are not shore leave. An inbound transfer is the way back of a journey that
+    # is already counted. Only a transfer that ends at the port returns anybody.
     from app.db.models.agency_transfer import AgencyTransfer
 
     for transfer in db.query(AgencyTransfer).filter(
@@ -1403,8 +1406,10 @@ def shore_leave_report(
         seats = len(set(transfer.assignment_ids or []))
         if not seats:
             continue
-        went_ashore += seats
-        completed_trips += transfer.status == "COMPLETED"
+        done = transfer.status == "COMPLETED"
+        went_ashore += seats if transfer.trip_direction != "INBOUND" else 0
+        returned += seats if done and transfer.trip_direction in ("INBOUND", "RETURN") else 0
+        completed_trips += done
 
     # Still ashore means an unfinished departure: a cab that started and has
     # not completed. Reading returns off
@@ -1413,44 +1418,14 @@ def shore_leave_report(
     # sign, so the report showed them gone for good beside their own completed
     # trips, which is the "0 / 1 returned" beside "1 still ashore".
     still_ashore_crew = {
-        person for person, _, _, is_back in departures
+        person for person, is_back in departures
         if person is not None and not is_back
     }
-    # Average time ashore, as crew-hours over the crew who actually went.
-    #
-    #     average = total crew-hours ashore / crew who went ashore
-    #
-    # Crew-hours count each person's own time, so a cab carrying four people for
-    # two hours contributes eight crew-hours, not two. Dividing by the crew who
-    # went — not by everyone eligible — answers "how long was a crew member
-    # ashore", and does not sag because most of the ship stayed aboard.
-    #
-    # Crew still ashore have no finished duration to add yet and are left out of
-    # both halves; they are reported separately as `still_ashore`.
-    #
-    # How each person's time is measured. Their departures are merged, then the
-    # merged lengths summed. Merging is what stops two overlapping cab rides
-    # from being counted twice, since the overlap is not extra time off the
-    # ship. Summing the merged pieces — rather than taking the envelope from
-    # first departure to last return — is what stops the hours a crew member
-    # spent back aboard between two separate trips from being billed as shore
-    # leave, which is how four short cab rides came out as "12h 21m".
-    spans: Dict[int, List[tuple]] = {}
-    for person, start, end, _ in departures:
-        if person is None or not start or not end or end < start:
-            continue
-        spans.setdefault(person, []).append((start, end))
+    # The averages come from the same calculation as the company, welfare and
+    # Super Admin views: minutes times passengers, over those passengers.
+    from app.services.shore_leave_figures import summarise
 
-    from app.services.welfare_analytics import merged_minutes as _merged_minutes
-
-    person_minutes = [
-        _merged_minutes(intervals)
-        for person, intervals in spans.items()
-        if person not in still_ashore_crew
-    ]
-    average_minutes = (
-        sum(person_minutes) / len(person_minutes) if person_minutes else None
-    )
+    figures = summarise(db, [call])
 
     sos_scope = (
         CrewSos.vessel_call_id == call.id
@@ -1503,14 +1478,19 @@ def shore_leave_report(
         generated_at=datetime.utcnow(),
         crew_onboard=onboard,
         eligible_for_shore_leave=eligible_count,
+        # Owner, 26 Dec 2026: over everyone onboard, eligible or not.
         # Journeys, not people: crew who go ashore twice can take this past 100.
         shore_leave_utilisation_pct=(
-            round(went_ashore * 100 / eligible_count)
-            if eligible_count else 0
+            round(went_ashore * 100 / onboard)
+            if onboard else 0
         ),
         crew_went_ashore=went_ashore,
         completed_trips=completed_trips,
-        average_duration_minutes=average_minutes,
+        average_duration_minutes=figures["full_duration"]["minutes"],
+        average_meaningful_minutes=figures["meaningful_duration"]["minutes"],
+        duration_passengers=figures["full_duration"]["passengers"],
+        meaningful_passengers=figures["meaningful_duration"]["passengers"],
+        facility_visits=figures["facility_visits"],
         returned_safely=returned,
         still_ashore=still_ashore,
         sos_raised=len(day_sos),
