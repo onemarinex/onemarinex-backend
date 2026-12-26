@@ -22,6 +22,7 @@ from app.db.models.welfare_organization import (
     WelfareOrganization, WelfareScope, WelfareScopePort,
     WelfareOrganizationAudit,
 )
+from app.db.models.port import Port
 from app.db.models.port_geography import PortGeography
 from app.core.config import settings, database_is_local
 from app.services import email as mail
@@ -67,9 +68,126 @@ class RejectionIn(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
 
 
-def output(row):
-    return {"id": row.id, "details": row.payload, "status": row.status,
-            "rejection_reason": row.rejection_reason, "organization_id": row.organization_id, "created_at": row.created_at, "updated_at": row.updated_at}
+# What each module reads: (data category, aggregate level). welfare_access checks all three together.
+MODULE_NEEDS = {
+    "overview": ("calls", "port"),
+    "operations": ("calls", "call"),
+    "facilities": ("facility_registry", "facility"),
+    "participation": ("survey", "port"),
+    "experience": ("survey", "port"),
+}
+REQUIRED_DETAILS = {
+    "legal_name": "the legal name", "organization_type": "the organization type",
+    "country": "the registration country", "registration_number": "the registration number",
+    "contact_name": "the contact name", "contact_email": "the contact email",
+    "evidence_reference": "the evidence reference", "initial_admin_email": "the initial administrator email",
+}
+
+
+def _valid_email(value):
+    try:
+        TypeAdapter(EmailStr).validate_python(value)
+    except ValueError:
+        return False
+    return True
+
+
+def activation_blockers(db, data: DraftIn):
+    """Everything still missing before activation, each tied to the field that fixes it."""
+    found = []
+
+    def block(field, message, **extra):
+        found.append({"field": field, "message": message, **extra})
+
+    for field, label in REQUIRED_DETAILS.items():
+        value = getattr(data, field).strip()
+        if not value:
+            block(field, f"Enter {label}.")
+        elif field.endswith("email") and not _valid_email(value):
+            block(field, "Enter a valid email address.")
+    scope = data.proposed_scope
+    countries = {country.upper() for country in scope.countries}
+    if not countries:
+        block("countries", "Choose at least one country.")
+    if not scope.port_ids:
+        block("port_ids", "Choose at least one port.")
+    else:
+        rows = (db.query(Port.id, Port.name, PortGeography.country_code)
+                .outerjoin(PortGeography, PortGeography.port_id == Port.id)
+                .filter(Port.id.in_(scope.port_ids)).order_by(Port.name).all())
+        if len(rows) != len(scope.port_ids):
+            block("port_ids", "A selected port no longer exists or is listed twice. Choose the ports again.")
+        unmapped = [row for row in rows if not row.country_code]
+        if unmapped:
+            block("port_ids", "Set the country in Port Management for: " + ", ".join(row.name for row in unmapped) + ".",
+                  ports=[{"id": row.id, "name": row.name} for row in unmapped])
+        outside = [row.name for row in rows if row.country_code and row.country_code not in countries]
+        if outside:
+            block("port_ids", "These ports are not in a chosen country: " + ", ".join(outside) + ".")
+    if not scope.modules:
+        block("modules", "Choose at least one module.")
+    unknown = [module for module in scope.modules if module not in MODULE_NEEDS]
+    if unknown:
+        block("modules", "Not a supported module: " + ", ".join(unknown) + ".")
+    needs = [(module, *MODULE_NEEDS[module]) for module in scope.modules if module in MODULE_NEEDS]
+    for field, index in (("data_categories", 1), ("aggregate_levels", 2)):
+        chosen, what = getattr(scope, field), field.replace("_", " ")
+        supported = {need[index - 1] for need in MODULE_NEEDS.values()}
+        if not chosen:
+            block(field, f"Choose the {what}.")
+        elif set(chosen) - supported:
+            block(field, f"Not supported in {what}: " + ", ".join(sorted(set(chosen) - supported)) + ".")
+        for need in needs:
+            if chosen and need[index] not in chosen:
+                block(field, f"{need[0].capitalize()} also needs {need[index].replace('_', ' ')}.")
+    if not scope.effective_from or scope.effective_from.tzinfo is None:
+        block("effective_from", "Choose the start date and time.")
+    if scope.effective_until and (scope.effective_until.tzinfo is None or not scope.effective_from
+                                  or scope.effective_from.tzinfo is None or scope.effective_until <= scope.effective_from):
+        block("effective_until", "The end must be after the start.")
+    return found
+
+
+def _aware(value):
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+DELIVERY_EVENTS = ("ACTIVATED_INVITATION_PREPARED", "INVITATION_RETRIED", "INVITATION_SENT",
+                   "INVITATION_DELIVERY_FAILED", "INVITATION_REVOKED")
+
+
+def invitation_state(db, row):
+    """The initial administrator's latest invitation, reported apart from the organization."""
+    address = str(row.payload.get("initial_admin_email", "")).strip().lower()
+    invitation = (db.query(WelfareInvitation).filter_by(organization_id=row.organization_id, email=address, role="ADMIN")
+                  .order_by(WelfareInvitation.id.desc()).first())
+    if invitation is None:
+        return {"email": address, "status": "NOT_SENT", "expires_at": None}
+    last = (db.query(WelfareOnboardingAudit.action).filter(
+        WelfareOnboardingAudit.draft_id == row.id, WelfareOnboardingAudit.action.in_(DELIVERY_EVENTS))
+        .order_by(WelfareOnboardingAudit.id.desc()).limit(1).scalar())
+    if invitation.accepted_at:
+        status = "ACCEPTED"
+    elif invitation.revoked_at:
+        status = "FAILED" if last == "INVITATION_DELIVERY_FAILED" else "REVOKED"
+    elif _aware(invitation.expires_at) <= datetime.now(timezone.utc):
+        status = "EXPIRED"
+    else:
+        status = "SENT" if last == "INVITATION_SENT" else "PENDING"
+    return {"email": address, "status": status, "expires_at": _aware(invitation.expires_at)}
+
+
+def output(db, row):
+    data = {"id": row.id, "details": row.payload, "status": row.status,
+            "rejection_reason": row.rejection_reason, "organization_id": row.organization_id,
+            "created_at": row.created_at, "updated_at": row.updated_at,
+            "blockers": [], "organization_status": None, "invitation": None}
+    if row.status == "DRAFT":
+        data["blockers"] = activation_blockers(db, DraftIn.model_validate(row.payload))
+    elif row.organization_id:
+        data["organization_status"] = db.get(WelfareOrganization, row.organization_id).status
+        data["invitation"] = invitation_state(db, row)
+    return data
 
 
 def load(db, draft_id, lock=False):
@@ -89,7 +207,7 @@ def record(db, row, actor, action):
 def list_drafts(offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
                 db: Session = Depends(get_db), actor: User = Depends(superadmin)):
     query = db.query(WelfareOnboardingDraft)
-    return {"items": [output(row) for row in query.order_by(WelfareOnboardingDraft.id.desc()).offset(offset).limit(limit)],
+    return {"items": [output(db, row) for row in query.order_by(WelfareOnboardingDraft.id.desc()).offset(offset).limit(limit)],
             "total": query.count(), "offset": offset, "limit": limit}
 
 
@@ -100,12 +218,12 @@ def create_draft(body: DraftIn, db: Session = Depends(get_db), actor: User = Dep
     db.flush()
     record(db, row, actor, "CREATED")
     db.commit()
-    return output(row)
+    return output(db, row)
 
 
 @router.get("/{draft_id}")
 def get_draft(draft_id: int, db: Session = Depends(get_db), actor: User = Depends(superadmin)):
-    return output(load(db, draft_id))
+    return output(db, load(db, draft_id))
 
 
 @router.put("/{draft_id}")
@@ -116,7 +234,7 @@ def update_draft(draft_id: int, body: DraftIn, db: Session = Depends(get_db), ac
     row.payload = body.model_dump(mode="json")
     record(db, row, actor, "UPDATED")
     db.commit()
-    return output(row)
+    return output(db, row)
 
 
 @router.post("/{draft_id}/reject")
@@ -131,7 +249,7 @@ def reject_draft(draft_id: int, body: RejectionIn, db: Session = Depends(get_db)
     row.rejection_reason = reason
     record(db, row, actor, "REJECTED")
     db.commit()
-    return output(row)
+    return output(db, row)
 
 
 @router.get("/{draft_id}/audit")
@@ -143,10 +261,6 @@ def draft_audit(draft_id: int, db: Session = Depends(get_db), actor: User = Depe
 
 class VerifyIn(BaseModel):
     confirm_evidence_reviewed: bool
-
-
-def _aware(value):
-    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
 def _prepare_invitation(db, organization, address, actor):
@@ -185,7 +299,11 @@ def _deliver_invitation(db, invitation_id, token, actor_id, draft_id):
             invitation.revoked_at = datetime.now(timezone.utc)
         db.add(WelfareOnboardingAudit(draft_id=draft_id, actor_id=actor_id, action="INVITATION_DELIVERY_FAILED"))
         db.commit()
-        raise HTTPException(503, "Invitation delivery failed. The organization is active; retry the invitation.")
+        raise HTTPException(503, f"Invitation delivery failed: the email to {invitation.email} was not accepted for sending. "
+            "The organization is active, so do not create it again. Retry the invitation; if it fails again, "
+            "the email login in the server settings needs correcting.")
+    db.add(WelfareOnboardingAudit(draft_id=draft_id, actor_id=actor_id, action="INVITATION_SENT"))
+    db.commit()
 
 
 @router.post("/{draft_id}/complete")
@@ -196,25 +314,12 @@ def complete_draft(draft_id: int, body: VerifyIn, db: Session = Depends(get_db),
     if not body.confirm_evidence_reviewed:
         raise HTTPException(422, "Confirm that the organization's evidence was reviewed.")
     data = DraftIn.model_validate(row.payload)
-    required = (data.legal_name, data.organization_type, data.country, data.registration_number,
-                data.contact_name, data.contact_email, data.evidence_reference, data.initial_admin_email)
-    if any(not value.strip() for value in required):
-        raise HTTPException(422, "Complete identity, contact, registration, evidence and administrator fields.")
-    try:
-        address = str(TypeAdapter(EmailStr).validate_python(data.initial_admin_email)).strip().lower()
-        TypeAdapter(EmailStr).validate_python(data.contact_email)
-    except ValueError:
-        raise HTTPException(422, "Enter valid contact and administrator email addresses.") from None
+    blockers = activation_blockers(db, data)
+    if blockers:
+        raise HTTPException(422, " ".join(item["message"] for item in blockers))
+    address = str(TypeAdapter(EmailStr).validate_python(data.initial_admin_email.strip())).lower()
     scope = data.proposed_scope
-    if (not scope.countries or not scope.port_ids or len(scope.port_ids) != len(set(scope.port_ids))
-        or not scope.modules or not scope.data_categories or not scope.aggregate_levels
-        or not scope.effective_from or scope.effective_from.tzinfo is None
-        or (scope.effective_until and (scope.effective_until.tzinfo is None or scope.effective_until <= scope.effective_from))):
-        raise HTTPException(422, "Provide an explicit scope, reviewed ports and a valid timezone-aware effective interval.")
     countries = {country.upper() for country in scope.countries}
-    geography = db.query(PortGeography).filter(PortGeography.port_id.in_(scope.port_ids)).all()
-    if len(geography) != len(scope.port_ids) or any(port.country_code not in countries for port in geography):
-        raise HTTPException(422, "Every approved port needs reviewed geography within the approved countries.")
     name = " ".join(data.legal_name.split())
     organization = WelfareOrganization(legal_name=name, normalized_name=name.upper(), status="ACTIVE",
         verified_at=datetime.now(timezone.utc), verified_by_user_id=actor.id)
@@ -236,7 +341,7 @@ def complete_draft(draft_id: int, body: VerifyIn, db: Session = Depends(get_db),
         db.rollback()
         raise HTTPException(409, "Organization or invitation changed; review the draft and retry.") from None
     _deliver_invitation(db, invitation.id, token, actor.id, row.id)
-    return output(row)
+    return output(db, row)
 
 
 @router.post("/{draft_id}/invitation/retry")

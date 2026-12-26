@@ -107,7 +107,7 @@ from test_magic_link_assignment_and_bearer import _payload_link, world  # noqa: 
 from app.services import magic_link_service as mls  # noqa: E402
 
 
-def test_magic_link_zone_is_disclosed_only_after_otp(db, world):  # noqa: F811
-    # P0 bearer privacy applies to clock context as well as trip identity.
-    assert "port_timezone" not in mls.serialize_magic_link_bearer_payload(_payload_link(db, world, False))
+def test_magic_link_zone_is_disclosed_for_the_pickup_stop(db, world):  # noqa: F811
+    # Owner decision 25 Dec 2026: pickup is marked before the OTP, and its time needs the port's clock.
+    assert "port_timezone" in mls.serialize_magic_link_bearer_payload(_payload_link(db, world, False))
     assert "port_timezone" in mls.serialize_magic_link_bearer_payload(_payload_link(db, world, True))

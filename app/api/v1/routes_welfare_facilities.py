@@ -503,8 +503,9 @@ def publish_facility(facility_id: int, body: PublishIn, db: Session = Depends(ge
     row = load(db, facility_id, lock=True)
     if row.publication_state != "DRAFT":
         raise HTTPException(409, "Only drafts can be published.")
-    if row.verification_state != "HEYPORTS_VERIFIED" or not db.query(WelfareFacilityPortLink.id).filter_by(facility_id=row.id).first():
-        raise HTTPException(422, "Verified information and at least one port are required to publish.")
+    # Owner, 25 Dec 2026: evidence is optional for the directory; only a "verified" claim needs it.
+    if not db.query(WelfareFacilityPortLink.id).filter_by(facility_id=row.id).first():
+        raise HTTPException(422, "Link at least one port before publishing.")
     previous = output(db, row)
     row.publication_state = "PUBLISHED"
     row.updated_by_user_id = actor.id

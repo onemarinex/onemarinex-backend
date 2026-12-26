@@ -33,7 +33,9 @@ def require_admin(user=Depends(get_current_user)):
 class Settings(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
     enabled: bool = False
+    # Both welfare switches are set in Port Management > Welfare Settings.
     welfare: bool = False
+    welfareQr: bool = False
     # Fixed delivery charges are entered in this currency. Crew always pay in USD.
     chargeCurrency: Literal["INR", "USD"] = "INR"
     autoRate: bool = False
@@ -68,6 +70,11 @@ def port_flags(db, pid):
 
 def welfare_enabled(db, pid):
     return port_flags(db, pid)["welfare"]
+
+
+def welfare_qr_enabled(db, pid):
+    config = db.scalar(text("SELECT config FROM supplies_settings WHERE port_id=:pid"), {"pid": pid}) or {}
+    return config.get("welfareQr") is True
 
 
 def crew_assignment(db, profile, crew_assignment_id=None):
@@ -120,7 +127,7 @@ def port_settings(config):
 def usd_settings(config):
     """Checkout view: every amount in USD, without the internal contact."""
     values = port_settings(config)
-    del values["contactName"], values["contactPhone"]
+    del values["contactName"], values["contactPhone"], values["welfareQr"]
     if values.pop("chargeCurrency") == "INR":
         for key in ("emergency", "fee"):
             if key == "fee" and values["percent"]:
@@ -420,7 +427,7 @@ def configure(db, user, port, action, body):
         # Manual settings retain the pre-Frankfurter JSON shape for rollback.
         persisted = dict(values)
         persisted["currency"] = persisted.pop("chargeCurrency")
-        for key in ("autoRate", "contactName", "contactPhone", "emergencyHours"):
+        for key in ("autoRate", "contactName", "contactPhone", "emergencyHours", "welfareQr"):
             if values[key] == Settings.model_fields[key].default:
                 persisted.pop(key)
         db.execute(text("""INSERT INTO supplies_settings(port_id, config) VALUES (:pid,CAST(:data AS jsonb))

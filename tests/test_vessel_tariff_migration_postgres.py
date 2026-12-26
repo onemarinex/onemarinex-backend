@@ -8,7 +8,7 @@ from test_supplies_migration_postgres import database, _step  # noqa: F401
 
 BEFORE = "d4f6b8c0e2a4"
 AFTER = "e5a7c9d1f3b5"
-HEAD = "b9d1e3f5a7c9"  # Includes planned return time
+HEAD = "d2f4b6c8e0a1"  # Includes Book a Cab
 
 
 def test_populated_tariffs_and_legacy_booking_survive_upgrade_and_rollback(database):

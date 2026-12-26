@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional, Set
 
 from fastapi import APIRouter, Depends, WebSocket, WebSocketDisconnect, HTTPException
+from sqlalchemy import or_
 from sqlalchemy.orm import Session, joinedload
 from starlette.websockets import WebSocketState
 
@@ -250,13 +251,16 @@ def get_channels(db: Session = Depends(get_db), current_user: User = Depends(get
     """List only channels this crew member can enter."""
     if current_user.role != "crew":
         raise HTTPException(status_code=403, detail="Crew access required")
-    candidates = (
-        db.query(VesselCall.port_id)
-        .join(CrewAssignment, CrewAssignment.vessel_call_id == VesselCall.id)
+    selected = db.query(CrewProfile.selected_vessel_id).filter(CrewProfile.user_id == current_user.id)
+    assigned = (
+        db.query(CrewAssignment.vessel_call_id)
         .join(CrewProfile, CrewProfile.id == CrewAssignment.crew_profile_id)
         .filter(CrewProfile.user_id == current_user.id, CrewAssignment.ended_at.is_(None))
-        .distinct()
     )
+    candidates = db.query(VesselCall.port_id).filter(
+        VesselCall.port_id.isnot(None), VesselCall.ended_at.is_(None),
+        or_(VesselCall.id.in_(assigned), VesselCall.vessel_id.in_(selected)),
+    ).distinct()
     eligible = [port_id for (port_id,) in candidates if chat_access(db, current_user, port_id)]
     ports = page_all(
         db.query(Port).filter(Port.is_active.is_(True), Port.id.in_(eligible)),

@@ -7,14 +7,16 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
 from app.api.v1.routes_auth import get_current_user
+from app.api.v1.routes_supplies import audited, configure, port_settings, settings_revision, welfare_qr_enabled
 from app.api.v1.routes_welfare_onboarding import superadmin
 from app.core.config import settings
 from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.crew_profile import CrewProfile
+from app.db.models.port import Port
 from app.db.models.user import User
 from app.db.models.vessel_call import VesselCall
 from app.db.models.welfare_facility import WelfareFacility, WelfareFacilityAudit, WelfareFacilityPortLink
@@ -30,6 +32,8 @@ def enabled():
 
 from app.services.port_time import strict_port_timezone
 
+# Not gated: Super Admin must be able to read why attendance is unavailable.
+settings_router = APIRouter()
 admin_router = APIRouter(dependencies=[Depends(enabled)])
 crew_router = APIRouter(dependencies=[Depends(enabled)])
 
@@ -64,6 +68,24 @@ def _limit(db: Session, user: User):
     return profile_id
 
 
+def _attendance_port(db: Session, facility_id: int):
+    links = db.query(WelfareFacilityPortLink.port_id).filter_by(facility_id=facility_id).distinct()
+    return any(welfare_qr_enabled(db, port_id) for port_id, in links)
+
+
+def qr_blocker(db: Session, facility):
+    """Why a QR cannot be issued for this facility, in words an admin can act on."""
+    if not settings.WELFARE_VISITS_ENABLED:
+        return "QR attendance is switched off on the HeyPorts server, so no port can use it yet."
+    if facility.publication_state != "PUBLISHED" or facility.archived_at is not None:
+        return "Publish this facility first."
+    if facility.verification_state not in ("HEYPORTS_VERIFIED", "SWFS_VERIFIED"):
+        return "QR attendance needs verified information. Withdraw the facility to a draft, verify it against evidence, then publish it again."
+    if not _attendance_port(db, facility.id):
+        return "Turn on QR attendance for this facility's port in Port Management, under Welfare Settings."
+    return None
+
+
 def _published(db: Session, facility):
     return (facility is not None and facility.publication_state == "PUBLISHED" and facility.archived_at is None
             and facility.verification_state in ("HEYPORTS_VERIFIED", "SWFS_VERIFIED")
@@ -79,7 +101,8 @@ def _qr(db: Session, token: str, *, lock=False):
     facility = (facility_query.with_for_update() if lock else facility_query).one_or_none()
     identity_query = db.query(WelfareFacilityQr).filter_by(id=identity.id)
     identity = (identity_query.with_for_update() if lock else identity_query).populate_existing().one_or_none()
-    if identity is None or identity.revoked_at is not None or not _published(db, facility):
+    if (identity is None or identity.revoked_at is not None or not _published(db, facility)
+            or not _attendance_port(db, facility.id)):
         raise HTTPException(404, "QR identity is unavailable.")
     return facility
 
@@ -122,12 +145,61 @@ class ReviewIn(BaseModel):
     comment: Optional[str] = Field(default=None, max_length=4000)
 
 
+class PortWelfareIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    directory: bool = Field(strict=True)
+    qr_attendance: bool = Field(strict=True)
+
+
+def _port_welfare(db: Session, port_id: int):
+    port = db.get(Port, port_id)
+    if port is None:
+        raise HTTPException(404, "Port not found.")
+    # One stored switch per port: the crew directory and Supplies read this same row.
+    saved = port_settings(db.scalar(text("SELECT config FROM supplies_settings WHERE port_id=:pid"), {"pid": port_id}))
+    return port, saved
+
+
+def _port_welfare_output(port, saved):
+    return {"port_id": port.id, "directory": saved["welfare"], "qr_attendance": saved["welfareQr"],
+            "qr_supported": settings.WELFARE_VISITS_ENABLED}
+
+
+@settings_router.get("/port-settings/{port_id}")
+def get_port_welfare(port_id: int, db: Session = Depends(get_db), actor: User = Depends(superadmin)):
+    return _port_welfare_output(*_port_welfare(db, port_id))
+
+
+@settings_router.put("/port-settings/{port_id}")
+def set_port_welfare(port_id: int, body: PortWelfareIn, db: Session = Depends(get_db), actor: User = Depends(superadmin)):
+    db.execute(text("SELECT pg_advisory_xact_lock(71236, :pid)"), {"pid": port_id})  # Shared with Supplies settings.
+    port, saved = _port_welfare(db, port_id)
+    if body.qr_attendance and not saved["welfareQr"] and not settings.WELFARE_VISITS_ENABLED:
+        raise HTTPException(409, "QR attendance is switched off on the HeyPorts server, so it cannot be turned on for a port yet.")
+    audited(db, actor.id, port_id, "settings", lambda: configure(db, actor, port, "settings", {
+        "welfare": body.directory, "welfareQr": body.qr_attendance, "revision": settings_revision(saved)}))
+    db.commit()
+    return _port_welfare_output(*_port_welfare(db, port_id))
+
+
+@settings_router.get("/{facility_id}/qr")
+def qr_status(facility_id: int, db: Session = Depends(get_db), actor: User = Depends(superadmin)):
+    row = db.get(WelfareFacility, facility_id)
+    if row is None:
+        raise HTTPException(404, "Facility not found.")
+    return {"reason": qr_blocker(db, row),
+            "active": db.query(WelfareFacilityQr.id).filter_by(facility_id=facility_id, revoked_at=None).first() is not None}
+
+
 @admin_router.post("/{facility_id}/qr", status_code=201)
 def issue_qr(facility_id: int, response: Response, body: Optional[IssueQrIn] = None,
              db: Session = Depends(get_db), actor: User = Depends(superadmin)):
     facility = db.query(WelfareFacility).filter_by(id=facility_id).with_for_update().one_or_none()
-    if not _published(db, facility):
-        raise HTTPException(409, "A published and verified facility is required.")
+    if facility is None:
+        raise HTTPException(404, "Facility not found.")
+    blocker = qr_blocker(db, facility)
+    if blocker:
+        raise HTTPException(409, blocker)
     existing = db.query(WelfareFacilityQr).filter_by(facility_id=facility_id, revoked_at=None).one_or_none()
     if existing is not None and (body is None or not body.confirm_rotation):
         raise HTTPException(409, "Confirm rotation to invalidate the existing QR identity.")

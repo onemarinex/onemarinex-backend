@@ -59,6 +59,7 @@ from app.services.port_time import (
 from pydantic import AwareDatetime, BaseModel, EmailStr, Field
 
 from app.services.cab_tariff import tariff_class
+from app.services.cab_services import BOOK_A_CAB, BOOK_A_CAB_MINUTES, port_services
 router = APIRouter()
 logger = logging.getLogger(__name__)
 DEFAULT_TRIP_SPEED_KMPH = 28.0
@@ -440,7 +441,7 @@ class CabBookingCreateIn(BaseModel):
     planned_return: Optional[str] = None
     ride_type: str  # flexible_ride | guaranteed_coordinated_ride
     package_duration_minutes: Optional[int] = Field(default=None, gt=0)
-    trip_type: Optional[str] = None  # package_trip | coordinated_transfer
+    trip_type: Optional[str] = None  # package_trip | coordinated_transfer | book_a_cab
     direction: Optional[str] = None  # to_city | return_to_port
     crew_assignment_id: Optional[int] = Field(default=None, gt=0)
     # Temporarily optional for a backend-first deployment. New clients always
@@ -525,6 +526,9 @@ class CabBookingDetailsOut(BaseModel):
     vehicle_name: str
     estimated_price: float
     final_fare: Optional[float] = None
+    trip_type: Optional[str] = None
+    fare_breakdown: Optional[dict] = None
+    pickup_address: Optional[str] = None
     drop_address: str
     num_passengers: int
     driver_name: Optional[str]
@@ -993,7 +997,7 @@ def correct_own_identity(body: PassportCorrectionIn, db: Session = Depends(get_d
     _audit_profile_identity(db, profile, current_user, before, reason=body.reason.strip(),
                             evidence_reference=body.evidence_reference.strip())
     db.commit()
-    return {"message": "Identity evidence corrected"}
+    return {"message": "Identity evidence corrected", "linkage_status": run_signup_linkage(db, profile)}
 
 
 @router.patch("/profile", response_model=dict)
@@ -2174,7 +2178,8 @@ def _resolve_server_side_fare(
     if not pricing_provider_type:
         return None, round(distance_km, 2)
 
-    package_minutes = package_duration_minutes if trip_type == "package_trip" else None
+    package_minutes = (BOOK_A_CAB_MINUTES if trip_type == BOOK_A_CAB
+                       else package_duration_minutes if trip_type == "package_trip" else None)
     if trip_type == "package_trip" and not package_minutes:
         raise HTTPException(422, "Select the package duration explicitly.")
     options = _build_cab_options_for_provider(
@@ -2284,6 +2289,8 @@ def get_cab_options(
         )
 
     duration_minutes = int(round(duration_hours * 60)) if duration_hours and duration_hours > 0 else None
+    if ride_type_code == BOOK_A_CAB:
+        duration_minutes = BOOK_A_CAB_MINUTES
     effective_estimate_minutes = float(duration_minutes if duration_minutes is not None else route_minutes)
 
     ride_type_obj = (
@@ -2338,6 +2345,14 @@ def get_cab_options(
     )
 
 
+@router.get("/cab/services")
+def get_cab_services(crew_assignment_id: Optional[int] = None, db: Session = Depends(get_db),
+                     current_user: User = Depends(get_current_user)):
+    """Which ride services Super Admin has switched on at the crew member's port."""
+    _, port = cab_context(db, current_user, crew_assignment_id)
+    return port_services(db, port.id)
+
+
 @router.get("/cab/ride-availability")
 def get_ride_availability(
     port: Optional[str] = None,
@@ -2384,6 +2399,7 @@ class PickupAvailabilityOut(BaseModel):
     opening_time: Optional[str] = None
     closing_time: Optional[str] = None
     return_drop_address: Optional[str] = None
+    notice: Optional[str] = None
 
 
 def _pickup_availability(
@@ -2413,7 +2429,7 @@ def _pickup_availability(
     try:
         pickup_at = (
             as_port_local(scheduled_time, clock["zone"])
-            if trip_type == "coordinated_transfer" and scheduled_time is not None
+            if trip_type in ("coordinated_transfer", BOOK_A_CAB) and scheduled_time is not None
             else suggested_pickup
         )
     except ValueError as exc:
@@ -2426,8 +2442,12 @@ def _pickup_availability(
         trip_type == "coordinated_transfer" and direction == "return_to_port"
     )
 
-    reason = None
-    if trip_type == "coordinated_transfer" and scheduled_time is not None and pickup_at < port_now:
+    reason = notice = None
+    port = resolve_port_for_pricing(db, port_value)
+    # Crew already ashore can always book the ride back to the port.
+    if port and not is_return_leg and not port_services(db, port.id)[trip_type]:
+        reason = "This service is not available at your port."
+    elif trip_type in ("coordinated_transfer", BOOK_A_CAB) and scheduled_time is not None and pickup_at < port_now:
         reason = "Pickup time cannot be earlier than the current port time."
     elif rule and not is_return_leg:
         reason = _port_closed_reason(
@@ -2443,8 +2463,14 @@ def _pickup_availability(
                 rule.closing_time,
                 PACKAGE_CLOSING_BUFFER_MINUTES,
             )
+    if trip_type == BOOK_A_CAB and rule and rule.closing_time:
+        notice, too_late = _book_a_cab_cutoff(pickup_at, port_now, rule.opening_time, rule.closing_time)
+        # After closing, "closed for today" says more than "the port closed at 23:00".
+        if too_late and (reason is None or reason.startswith("The port closed at")):
+            reason = too_late
 
     return {
+        "notice": notice,
         "available": reason is None,
         "reason": reason,
         "timezone": clock["timezone"],
@@ -2462,6 +2488,25 @@ def _pickup_availability(
     }
 
 
+def _book_a_cab_cutoff(pickup_at, port_now, opening_time, closing_time):
+    """The two-hour rule in the owner's words: (notice, reason when the pickup is too late)."""
+    blocked = port_closing_buffer_reason(pickup_at, opening_time, closing_time, PACKAGE_CLOSING_BUFFER_MINUTES)
+    try:
+        cutoff = (_minutes_from_hhmm(closing_time) - PACKAGE_CLOSING_BUFFER_MINUTES) % (24 * 60)
+    except ValueError:
+        return None, blocked
+    last = f"{cutoff // 60:02d}:{cutoff % 60:02d}"
+    notice = (f"Port closes at {closing_time[:5]}. New cab bookings close at {last}, two hours before port "
+              "closing. Please plan your return accordingly.")
+    if not blocked:
+        return notice, None
+    rule = "New cab bookings close two hours before the port closing time."
+    if port_closing_buffer_reason(port_now, opening_time, closing_time, PACKAGE_CLOSING_BUFFER_MINUTES) \
+            and pickup_at.date() == port_now.date():
+        return notice, f"Bookings closed for today. {rule}"
+    return notice, f"Choose a pickup time before {last}. {rule}"
+
+
 @router.get("/cab/pickup-availability", response_model=PickupAvailabilityOut)
 def get_pickup_availability(
     port: Optional[str] = None,
@@ -2474,7 +2519,7 @@ def get_pickup_availability(
 ):
     if current_user.role != "crew":
         raise HTTPException(status_code=403, detail="Only crew can check pickup availability")
-    if trip_type not in {"coordinated_transfer", "package_trip"}:
+    if trip_type not in {"coordinated_transfer", "package_trip", BOOK_A_CAB}:
         raise HTTPException(status_code=400, detail="Invalid trip type")
     if direction not in TRANSFER_DIRECTIONS:
         raise HTTPException(status_code=400, detail="Invalid transfer direction")
@@ -2637,7 +2682,7 @@ def book_cab(
     resolved_trip_type = body.trip_type or (
         "package_trip" if body.scheduled_time is None else "coordinated_transfer"
     )
-    if resolved_trip_type not in {"coordinated_transfer", "package_trip"}:
+    if resolved_trip_type not in {"coordinated_transfer", "package_trip", BOOK_A_CAB}:
         raise HTTPException(status_code=400, detail="Invalid trip type")
 
     resolved_direction = body.direction or DEFAULT_TRANSFER_DIRECTION
@@ -2651,6 +2696,12 @@ def book_cab(
         # the port, and the server fixes the destination to its main gate.
         resolved_drop_address = _canonical_return_drop_address(db, port_value)
 
+    if resolved_trip_type == BOOK_A_CAB:
+        # The cab stays with the crew and brings them back, so the server sets the destination.
+        resolved_drop_address = _canonical_return_drop_address(db, port_value)
+        body.drop_lat, body.drop_lng, body.distance_km = body.pickup_lat, body.pickup_lng, 0
+        if body.scheduled_time is None:
+            raise HTTPException(400, "Choose a pickup date and time")
     if resolved_trip_type == "coordinated_transfer":
         if body.scheduled_time is None:
             raise HTTPException(
@@ -2905,10 +2956,12 @@ def book_cab(
     # this broadcast; they are sent after commit and replayed if this process dies.
     from app.services.booking_notices import add_notice
 
-    trip_type_label = "Package trip" if resolved_trip_type == "package_trip" else "Coordinated Transfer"
+    trip_type_label = {"package_trip": "Package trip", BOOK_A_CAB: "Book a Cab"}.get(
+        resolved_trip_type, "Coordinated Transfer")
     status_label = STATUS_LABELS.get(new_booking.status, new_booking.status.value)
-    if resolved_trip_type == "package_trip":
-        duration_label = _extract_package_duration_label(new_booking.vehicle_name)
+    if resolved_trip_type != "coordinated_transfer":
+        duration_label = ("5 hours minimum" if resolved_trip_type == BOOK_A_CAB
+                          else _extract_package_duration_label(new_booking.vehicle_name))
         add_notice(db, new_booking.id, "booking_created", "crew", profile.id, "crew_package_trip_state",
                    [status_label, booking_id, trip_type_label, new_booking.pickup_address,
                     new_booking.num_passengers, duration_label])
@@ -3062,6 +3115,9 @@ def get_booking_details(
         vehicle_name=booking.vehicle_name,
         estimated_price=float(booking.estimated_price),
         final_fare=serialized.get("final_fare"),
+        trip_type=booking.trip_type,
+        fare_breakdown=serialized.get("fare_breakdown"),
+        pickup_address=booking.pickup_address,
         drop_address=booking.drop_address,
         num_passengers=booking.num_passengers,
         driver_name=serialized.get("driver_name") or "Not Yet Assigned",

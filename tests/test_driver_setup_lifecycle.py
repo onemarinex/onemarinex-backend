@@ -1,6 +1,6 @@
-"""F09-04 / PD-02: drivers get a single-use, expiring setup code instead of a
-provider-chosen or default password, and stay out of operational routes until
-they enroll. Isolated: in-memory SQLite, email captured by a fake sink."""
+"""Drivers get a generated temporary password from their provider (owner, 25 Dec
+2026) and, when they have an email, a single-use setup code. They stay out of
+operational routes until they choose their own password. Isolated: in-memory SQLite, email captured by a fake sink."""
 import json
 from datetime import datetime, timedelta
 
@@ -79,11 +79,11 @@ def setup(client, email, code, password=NEW_PASSWORD):
     return client.post("/drivers/setup-password", json={"email": email, "code": code, "new_password": password})
 
 
-def test_onboarding_issues_a_single_use_code_and_no_usable_password(env):
+def test_onboarding_issues_a_single_use_code_and_ignores_a_supplied_password(env):
     client, sent, _ = env
     response = create_driver(client)
     body = response.text
-    assert SUPPLIED_PASSWORD not in body and "password" not in response.json()
+    assert SUPPLIED_PASSWORD not in body and "password" not in response.json() and "hashed_password" not in response.json()
     assert len(sent) == 1 and sent[0]["to"] == "driver2@example.test"
     code = sent[0]["code"]
     assert code not in body
@@ -135,7 +135,7 @@ def test_setup_code_is_expired_at_exact_boundary(env, monkeypatch):
         assert db.query(PasswordReset).count() == 1
 
 
-def test_provider_reset_revokes_sessions_and_never_returns_a_password(env):
+def test_provider_reset_revokes_sessions_and_returns_only_a_new_temporary_password(env):
     client, sent, _ = env
     create_driver(client)
     first_code = sent[0]["code"]
@@ -147,7 +147,7 @@ def test_provider_reset_revokes_sessions_and_never_returns_a_password(env):
     reset = client.post(f"/drivers/{driver_id}/reset-password", headers=provider(client),
                         json={"new_password": "provider-picked-1"})
     assert reset.status_code == 200
-    assert set(reset.json()) == {"message", "email_sent"} and reset.json()["email_sent"] is True
+    assert set(reset.json()) == {"message", "email_sent", "sign_in_name", "temporary_password"} and reset.json()["email_sent"] is True
     assert "driver123" not in reset.text and "provider-picked-1" not in reset.text
     reset_code = sent[-1]["code"]
     assert reset_code not in reset.text
@@ -224,3 +224,38 @@ def test_a_setup_code_lifts_the_drivers_login_lockout(env):
     assert client.post("/drivers/setup-password", json={
         "email": "driver2@example.test", "code": sent[-1]["code"], "new_password": NEW_PASSWORD}).status_code == 200
     assert login(client, "driver2@example.test", NEW_PASSWORD).status_code == 200
+
+
+def test_a_driver_without_email_signs_in_with_the_driver_id_and_must_change_password(env):
+    client, sent, engine = env
+    made = client.post("/drivers/", headers=provider(client), json={
+        "name": "No Email", "phone": "+12025550109", "vehicle_number": "QA-009"})
+    assert made.status_code == 200, made.text
+    driver = made.json()
+    assert sent == [] and driver["email_sent"] is False
+
+    def sign_in(password):
+        return client.post("/auth/login-unified", json={"email": driver["hpid"], "password": password})
+
+    first = sign_in(driver["temporary_password"])
+    assert first.status_code == 200 and first.json()["must_change_password"] is True
+    headers = {"Authorization": "Bearer " + first.json()["access_token"]}
+    assert client.get("/drivers/profile", headers=headers).status_code == 403
+    assert client.post("/drivers/update-password", headers=headers, json={
+        "old_password": driver["temporary_password"], "new_password": NEW_PASSWORD}).status_code == 200
+    assert sign_in(driver["temporary_password"]).status_code == 401
+    assert sign_in(NEW_PASSWORD).json()["must_change_password"] is False
+
+    reset = client.post(f"/drivers/{driver['id']}/reset-password", headers=provider(client)).json()
+    assert reset["sign_in_name"] == driver["hpid"]
+    assert sign_in(NEW_PASSWORD).status_code == 401
+    assert sign_in(reset["temporary_password"]).json()["must_change_password"] is True
+
+
+def test_changing_the_temporary_password_kills_the_emailed_code(env):
+    client, sent, _ = env
+    temporary = create_driver(client).json()["temporary_password"]
+    headers = {"Authorization": "Bearer " + login(client, "driver2@example.test", temporary).json()["access_token"]}
+    assert client.post("/drivers/update-password", headers=headers, json={
+        "old_password": temporary, "new_password": NEW_PASSWORD}).status_code == 200
+    assert setup(client, "driver2@example.test", sent[0]["code"], "someone-else-1").status_code == 400

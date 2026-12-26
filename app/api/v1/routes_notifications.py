@@ -185,6 +185,7 @@ def create_notification(
 def list_notifications_admin(
     response: Response,
     limit: Optional[int] = None,
+    port_id: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -207,13 +208,17 @@ def list_notifications_admin(
     # A Super Admin asking for this gets every notification the platform has
     # ever sent. Newest first, so the ceiling drops the oldest. Automatic
     # order updates to one crew member are not messages anybody wrote.
-    rows = capped_response(
-        response,
-        db.query(Notification).filter(
-            func.coalesce(Notification.audience_type, "") != supplies_notices.AUDIENCE
-        ).order_by(Notification.created_at.desc()),
-        limit=limit,
-    )
+    query = db.query(Notification).filter(
+        func.coalesce(Notification.audience_type, "") != supplies_notices.AUDIENCE)
+    if port_id:
+        # No port means it was sent to every port, so it belongs to this one too.
+        from app.db.models.port import Port
+        from app.services.booking_service import port_text_filter
+        port = db.query(Port).filter(Port.id == port_id).first()
+        if port is None:
+            raise HTTPException(status_code=404, detail="Port not found")
+        query = query.filter(or_(Notification.port_name.is_(None), port_text_filter(db, Notification.port_name, port)))
+    rows = capped_response(response, query.order_by(Notification.created_at.desc()), limit=limit)
     return [_serialize_notification(db, row) for row in rows]
 
 

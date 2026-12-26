@@ -1848,6 +1848,7 @@ from app.api.v1 import routes_welfare_calls
 app.include_router(routes_welfare_calls.router, prefix="/api/v1/welfare/organizations/{organization_id}", tags=["welfare-observed-calls"])
 
 from app.api.v1 import routes_welfare_visits
+app.include_router(routes_welfare_visits.settings_router, prefix="/api/v1/superadmin/welfare-facilities", tags=["welfare-settings"])
 app.include_router(routes_welfare_visits.admin_router, prefix="/api/v1/superadmin/welfare-facilities", tags=["welfare-facility-qr"])
 app.include_router(routes_welfare_visits.crew_router, prefix="/api/v1/crew/welfare-visits", tags=["crew-welfare-visits"])
 

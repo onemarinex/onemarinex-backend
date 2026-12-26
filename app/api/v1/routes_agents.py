@@ -823,6 +823,8 @@ def get_agent_bookings(
         label="Agent bookings",
     )
 
+    from app.services.booking_service import fare_breakdowns
+    breakdowns = fare_breakdowns(db, [booking.id for booking in bookings])
     response: List[Dict[str, Any]] = []
     for booking in bookings:
         status_value = (booking.status or "").lower() if booking.status else None
@@ -832,7 +834,7 @@ def get_agent_bookings(
                 "id": booking.id,
                 "booking_id": booking.booking_id,
                 "ride_type": ride_type_value,
-                "ride_type_label": ride_type_labels.get(ride_type_value),
+                "ride_type_label": "Book a Cab" if booking.id in breakdowns else ride_type_labels.get(ride_type_value),
                 "port": booking.port,
                 "crew": {
                     "id": booking.crew_id,
@@ -847,6 +849,7 @@ def get_agent_bookings(
                 "vehicle_category": booking.vehicle_category,
                 "estimated_price": float(booking.estimated_price) if booking.estimated_price else 0,
                 "final_fare": float(booking.final_fare) if booking.final_fare is not None else None,
+                "fare_breakdown": breakdowns.get(booking.id),
                 "num_passengers": booking.num_passengers,
                 "status": status_value,
                 "status_label": status_labels.get(status_value, booking.status),
@@ -1253,7 +1256,7 @@ def shore_leave_report(
     from app.services import crew_linkage
 
     roster = crew_linkage.vessel_call_roster(db, call)
-    eligible_keys = roster.eligible_keys
+    onboard, eligible_count = crew_linkage.onboard_and_eligible(db, call)
 
     # Shore passes are not read here. Their out_time/in_time were only ever
     # stamped by legacy app verification (owner decision, 29 Nov 2026), so they
@@ -1352,6 +1355,9 @@ def shore_leave_report(
     #
     # Movement statistics count identified roster members. Passenger capacity
     # cannot establish who left the vessel or returned.
+    # Owner decision, 25 Dec 2026: "went ashore" and "returned" count passenger
+    # journeys, using the recorded quantity even when the others are not named.
+    went_ashore = returned = completed_trips = 0
     departures: List[tuple] = []
     # Whether a trip's riders are still off the ship is decided by the same
     # per-stop reach events the dashboard tile uses, so the report and the tile
@@ -1359,11 +1365,10 @@ def shore_leave_report(
     # usable reach event is neither ashore nor returned; it is held separately
     # so it inflates neither figure.
     from app.services.crew_ashore import (
-        ASHORE, RETURNED, UNKNOWN, _reached_ids_by_booking, booking_ashore_state,
+        ASHORE, RETURNED, _reached_ids_by_booking, booking_ashore_state,
     )
 
     reached_by_booking = _reached_ids_by_booking(db, day_trips)
-    unknown_crew: set = set()
     for t in day_trips:
         if t.status == BookingStatus.CANCELLED:
             continue
@@ -1377,11 +1382,29 @@ def shore_leave_report(
         riders = list(named)
         for person in riders:
             departures.append((person, start, end, finished))
-        if state == UNKNOWN:
-            unknown_crew.update(riders)
+        seats = max(t.num_passengers or 1, len(riders))
+        went_ashore += seats
+        returned += seats if state == RETURNED else 0
+        completed_trips += t.status == BookingStatus.COMPLETED
 
-    ashore_crew = {person for person, _, _, _ in departures if person is not None}
-    crew_went_ashore = len(ashore_crew)
+    # Crew Transfers the agency arranged. Sign-on, sign-off and other passengers
+    # are not shore leave. Reaching the destination is not a return to port, so a
+    # finished transfer adds nobody to "returned".
+    from app.db.models.agency_transfer import AgencyTransfer
+
+    for transfer in db.query(AgencyTransfer).filter(
+        AgencyTransfer.vessel_call_id == call.id,
+        AgencyTransfer.agency_id == agent_profile.id,
+        AgencyTransfer.movement_type == "TRANSFER",
+        AgencyTransfer.status.in_(["ON_TRIP", "COMPLETED"]),
+        AgencyTransfer.started_at >= day_start,
+        AgencyTransfer.started_at < day_end,
+    ):
+        seats = len(set(transfer.assignment_ids or []))
+        if not seats:
+            continue
+        went_ashore += seats
+        completed_trips += transfer.status == "COMPLETED"
 
     # Still ashore means an unfinished departure: a cab that started and has
     # not completed. Reading returns off
@@ -1393,13 +1416,6 @@ def shore_leave_report(
         person for person, _, _, is_back in departures
         if person is not None and not is_back
     }
-    # Owner decision: a trip with no reach evidence is not counted as ashore and
-    # is not treated as returned either, so it leaves both figures rather than
-    # falling into returns by subtraction.
-    returned_crew = ashore_crew - still_ashore_crew - unknown_crew
-
-    completed_trips = sum(1 for t in day_trips if t.status == BookingStatus.COMPLETED)
-
     # Average time ashore, as crew-hours over the crew who actually went.
     #
     #     average = total crew-hours ashore / crew who went ashore
@@ -1432,7 +1448,6 @@ def shore_leave_report(
         for person, intervals in spans.items()
         if person not in still_ashore_crew
     ]
-    eligible_count = len(eligible_keys)
     average_minutes = (
         sum(person_minutes) / len(person_minutes) if person_minutes else None
     )
@@ -1461,6 +1476,7 @@ def shore_leave_report(
 
     from app.services import incident_taxonomy as tax
 
+    # People, not seats, so this agrees with the dashboard tile.
     still_ashore = len(still_ashore_crew)
     resolved_incidents = sum(
         1 for incident in day_incidents
@@ -1485,18 +1501,17 @@ def shore_leave_report(
         period_start=period_start_label,
         period_end=period_end_label,
         generated_at=datetime.utcnow(),
-        crew_onboard=len(roster),
+        crew_onboard=onboard,
         eligible_for_shore_leave=eligible_count,
-        # Seats are counted per journey, so a crew that rides more than once can
-        # exceed the eligible roster. The printed report should not claim 133%.
+        # Journeys, not people: crew who go ashore twice can take this past 100.
         shore_leave_utilisation_pct=(
-            min(100, round(crew_went_ashore * 100 / eligible_count))
+            round(went_ashore * 100 / eligible_count)
             if eligible_count else 0
         ),
-        crew_went_ashore=crew_went_ashore,
+        crew_went_ashore=went_ashore,
         completed_trips=completed_trips,
         average_duration_minutes=average_minutes,
-        returned_safely=len(returned_crew),
+        returned_safely=returned,
         still_ashore=still_ashore,
         sos_raised=len(day_sos),
         incidents_reported=len(day_incidents),

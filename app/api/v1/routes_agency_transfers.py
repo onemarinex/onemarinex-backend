@@ -7,11 +7,13 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import secrets
 import json
+import jwt
 from fastapi import APIRouter, Depends, HTTPException, Response, Query, Header
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy.orm import Session
 from app.api.v1.routes_auth import get_current_user
 from app.api.v1.routes_agents import _agent_vessel, _movement_out
+from app.core.config import settings
 from app.db.session import get_db
 from app.db.models.agency_transfer import AgencyTransfer, AgencyTransferEvent
 from app.db.models.agent_profile import AgentProfile
@@ -161,12 +163,17 @@ def itinerary(t, events):
     # A reassignment starts the journey again with another provider's driver.
     last_reset = max((e.id for e in events if e.action == "reassign"), default=0)
     events = [e for e in events if e.id > last_reset]
-    reached = {(e.next_state or {}).get("stop_id"): e for e in events if e.action in ("start", "reach_stop", "complete")}
+    reached = {}
+    for e in events:
+        if e.action in ("start", "reach_stop", "complete"):
+            # The first record wins: completing later never moves the drop-off arrival.
+            reached.setdefault((e.next_state or {}).get("stop_id"), e)
     stops = [("pickup", "Pickup", t.pickup, "pickup")]
     stops += [(e.next_state["stop_id"], e.next_state["name"], e.next_state.get("address"), "stop")
               for e in events if e.action == "add_stop"]
     stops.append(("destination", "Destination", t.destination, "drop"))
-    times = {"pickup": t.started_at, "destination": t.completed_at}
+    arrived = reached.get("destination")
+    times = {"pickup": t.started_at, "destination": arrived.created_at if arrived and arrived.action == "reach_stop" else t.completed_at}
     result = []
     for stop_id, name, address, kind in stops:
         event = reached.get(stop_id)
@@ -467,6 +474,28 @@ def transfers(
     return [serialize(t) for t in rows] if actor.role == "aggregator" else operational_rows(db, rows)
 
 
+@router.post("/{transfer_id}/admin-link")
+def open_driver_link(
+    transfer_id: int,
+    response: Response,
+    db: Session = Depends(get_db),
+    actor: User = Depends(get_current_user),
+):
+    """A short-lived link to the driver's page for Super Admin.
+
+    The driver's own token is stored only as a hash and cannot be shown again;
+    issuing a new one would cut the driver off mid-trip.
+    """
+    if actor.role != "superadmin":
+        raise HTTPException(403, "Super Admin access required")
+    token = jwt.encode({"sub": str(transfer_id), "actor": actor.id, "aud": "agency-transfer-admin",
+                        "exp": now() + timedelta(minutes=ADMIN_LINK_MINUTES)},
+                       settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+    driver_transfer(db, token)
+    response.headers["Cache-Control"] = "no-store"
+    return {"token": token}
+
+
 class ActionIn(BaseModel):
     action: str
     provider_id: Optional[int] = None
@@ -576,8 +605,30 @@ def timeline(
     ]
 
 
+ADMIN_LINK_MINUTES = 30
+
+
+def admin_link(token):
+    """The (transfer, Super Admin) a signed Super Admin link names, or None for a driver's own link."""
+    try:
+        claims = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM],
+                            audience="agency-transfer-admin", options={"require": ["exp", "aud", "sub"]})
+        return int(claims["sub"]), int(claims["actor"])
+    except (jwt.PyJWTError, KeyError, ValueError):
+        return None
+
+
 def driver_transfer(db, token, *, lock=False):
-    query = db.query(AgencyTransfer).filter_by(driver_token_hash=digest(token))
+    query = db.query(AgencyTransfer)
+    signed = admin_link(token)
+    if signed:
+        # Only while the driver's own link is live, and only while the account is still a Super Admin.
+        admin = db.get(User, signed[1])
+        if admin is None or admin.role != "superadmin":
+            raise HTTPException(404, "Trip link unavailable")
+        query = query.filter(AgencyTransfer.id == signed[0], AgencyTransfer.driver_token_hash.isnot(None))
+    else:
+        query = query.filter_by(driver_token_hash=digest(token))
     if lock:
         query = query.with_for_update()
     t = query.first()
@@ -632,7 +683,7 @@ def driver_output(db, t):
 @public_router.get("")
 def public_trip(
     response: Response,
-    token: str = Header(..., alias="X-Transfer-Token", min_length=32, max_length=200),
+    token: str = Header(..., alias="X-Transfer-Token", min_length=32, max_length=512),
     db: Session = Depends(get_db),
 ):
     response.headers["Cache-Control"] = "no-store"
@@ -662,7 +713,7 @@ class DriverAction(BaseModel):
 def public_action(
     body: DriverAction,
     response: Response,
-    token: str = Header(..., alias="X-Transfer-Token", min_length=32, max_length=200),
+    token: str = Header(..., alias="X-Transfer-Token", min_length=32, max_length=512),
     db: Session = Depends(get_db),
 ):
     t = driver_transfer(db, token, lock=True)
@@ -685,7 +736,8 @@ def public_action(
         release_driver(db, t)
         detail = {"stop_id": "destination", "location": body.location}
     else:
-        extra = [s for s in itinerary(t, driver_events(db, [t.id]).get(t.id, [])) if s["type"] == "stop"]
+        stops = itinerary(t, driver_events(db, [t.id]).get(t.id, []))
+        extra = [s for s in stops if s["type"] == "stop"]
         if body.action == "add_stop":
             name = (body.name or "").strip()
             if not name:
@@ -694,13 +746,17 @@ def public_action(
                 raise HTTPException(409, "No more stops can be added to this trip")
             detail = {"stop_id": "stop-" + secrets.token_hex(4), "name": name, "address": (body.address or "").strip() or None}
         else:
-            stop = next((s for s in extra if s["id"] == body.stop_id), None)
+            stop = next((s for s in stops if s["id"] == body.stop_id and s["type"] != "pickup"), None)
             if stop is None:
                 raise HTTPException(404, "Stop not found on this trip")
             if stop["reached"]:
                 return driver_output(db, t)
             detail = {"stop_id": body.stop_id, "location": body.location}
-    record(db, t, None, body.action, before, driver=t.driver_id, detail=detail)
+    signed = admin_link(token)
+    if signed:
+        record(db, t, db.get(User, signed[1]), body.action, before, detail=detail)
+    else:
+        record(db, t, None, body.action, before, driver=t.driver_id, detail=detail)
     db.commit()
     response.headers["Cache-Control"] = "no-store"
     return driver_output(db, t)

@@ -12,6 +12,7 @@ from app.db.models.aggregator_profile import AggregatorProfile
 from app.db.models.cab_booking import CabBooking, RideType
 from app.db.models.driver_magic_link import DriverMagicLink
 from app.db.models.driver import Driver
+from app.db.models.provider_profile_request import ProviderProfileRequest
 from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.crew_profile import CrewProfile
 from app.db.models.vessel_call import VesselCall
@@ -19,7 +20,7 @@ from app.db.models.pricing_controls import PricingDuration, PricingRideType, Pri
 from app.db.models.booking_timeline import BookingTimeline, TimelineEventType
 from app.api.v1.routes_auth import get_current_user
 from app.db.models.user import User
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, Field
 from app.services.booking_service import get_eligible_providers_for_ride, frozen_provider_terms
 
 router = APIRouter()
@@ -55,6 +56,7 @@ class BookingDashboardOut(BaseModel):
     provider_tariff: Optional[float] = None
     commission_amount: Optional[float] = None
     final_fare: Optional[float] = None
+    fare_breakdown: Optional[dict] = None
     status: str
     status_label: Optional[str] = None
     created_at: datetime
@@ -124,6 +126,28 @@ def get_aggregator_profile(
 	    }
 
 
+class ProfileRequestIn(BaseModel):
+    message: str = Field(min_length=1, max_length=2000)
+
+
+@router.post("/profile/edit-requests", status_code=201)
+def request_profile_edit(
+    body: ProfileRequestIn,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    profile = current_user.aggregator_profile if current_user.role == "aggregator" else None
+    if profile is None:
+        raise HTTPException(status_code=403, detail="Only transport providers can request a profile edit")
+    message = body.message.strip()
+    if not message:
+        raise HTTPException(status_code=422, detail="Describe the changes you need")
+    row = ProviderProfileRequest(provider_id=profile.id, message=message)
+    db.add(row)
+    db.commit()
+    return {"id": row.id, "status": row.status}
+
+
 @router.get("/pricing-plans")
 def get_pricing_plans(
     db: Session = Depends(get_db),
@@ -143,7 +167,7 @@ def get_pricing_plans(
 
     ride_types = (
         db.query(PricingRideType)
-        .filter(PricingRideType.code.in_(["coordinated_transfer", "package_trip"]))
+        .filter(PricingRideType.code.in_(["coordinated_transfer", "package_trip", "book_a_cab"]))
         .order_by(PricingRideType.sort_order.asc())
         .all()
     )
@@ -245,6 +269,11 @@ def get_pricing_plans(
             serialize_rule(rule)
             for rule in rules
             if ride_type_by_id.get(rule.ride_type_id) and ride_type_by_id[rule.ride_type_id].code == "package_trip"
+        ],
+        "book_a_cab_rules": [
+            serialize_rule(rule)
+            for rule in rules
+            if ride_type_by_id.get(rule.ride_type_id) and ride_type_by_id[rule.ride_type_id].code == "book_a_cab"
         ],
     }
 
@@ -374,6 +403,9 @@ def get_aggregator_dashboard(
         ids = metadata.get("eligible_provider_ids") if isinstance(metadata, dict) else None
         return isinstance(ids, list) and any(type(i) is int and i == agg_profile.id for i in ids)
 
+    from app.services.booking_service import fare_breakdowns
+    breakdowns = fare_breakdowns(db, [row.id for row in rows])
+
     def transform(row: Any) -> BookingDashboardOut:
         ride_type_value = (row.ride_type or "").lower() if row.ride_type else None
         status_value = normalized_status(row)
@@ -390,10 +422,11 @@ def get_aggregator_dashboard(
             vehicle_name=row.vehicle_name,
             vehicle_type=(row.vehicle_type or "").lower() if row.vehicle_type else None,
             ride_type=ride_type_value,
-            ride_type_label=ride_type_labels.get(ride_type_value),
+            ride_type_label="Book a Cab" if row.id in breakdowns else ride_type_labels.get(ride_type_value),
             estimated_price=float(row.estimated_price),
             **frozen_provider_terms(row.quote_snapshot),
             final_fare=float(row.final_fare) if row.final_fare is not None else None,
+            fare_breakdown=breakdowns.get(row.id),
             status=status_value,
             status_label=status_labels.get(status_value, row.status),
             created_at=row.created_at,

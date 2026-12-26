@@ -170,6 +170,32 @@ def vessel_call_roster(db: Session, vessel_call) -> VesselRoster:
     return VesselRoster(members)
 
 
+def onboard_and_eligible(db: Session, vessel_call) -> tuple:
+    """(people aboard, of them shore-leave eligible) now, or when the call closed.
+
+    Departure ends every open assignment, so a closed call is read as it stood
+    at that moment. Planned joiners and anyone signed off earlier are not aboard.
+    """
+    from app.db.models.crew_assignment import CrewAssignment
+    from app.services.crew_identity import normalize_passport_number
+    from app.services.crew_reference import normalize_nationality
+
+    closed = vessel_call.ended_at
+    people = {}
+    for row in db.query(CrewAssignment).filter(
+        CrewAssignment.vessel_call_id == vessel_call.id,
+        ~CrewAssignment.pending_join,
+        or_(CrewAssignment.ended_at.is_(None), CrewAssignment.ended_at >= closed) if closed
+        else CrewAssignment.ended_at.is_(None),
+        or_(CrewAssignment.signed_off_at.is_(None), CrewAssignment.signed_off_at >= closed) if closed
+        else CrewAssignment.signed_off_at.is_(None),
+    ).order_by(CrewAssignment.id):
+        passport = normalize_passport_number(row.passport_number)
+        person = row.crew_profile_id or (passport and (passport, normalize_nationality(row.nationality))) or f"assignment:{row.id}"
+        people[person] = bool(row.shore_pass_eligible)
+    return len(people), sum(people.values())
+
+
 def vessel_matches_record(vessel, stamped_vessel: Optional[str]) -> Optional[bool]:
     """Does a record stamped `stamped_vessel` belong to `vessel`?
 

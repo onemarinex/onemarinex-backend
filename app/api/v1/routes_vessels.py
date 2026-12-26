@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, UploadFile, File
 from pydantic import BaseModel
 from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 from app.db.session import get_db
 from app.db.models.vessel import Vessel
 from app.db.models.vessel_crew import VesselCrew
@@ -20,6 +20,7 @@ from app.db.models.user import User
 from app.api.v1.routes_auth import get_current_user
 from app.services.crew_service import generate_hpid
 from app.services.crew_reference import normalize_nationality, normalize_rank
+from app.services.port_identity import canonical_port_key
 from app.services.crew_identity import (
     CrewIdentityConflict,
     hpids_match,
@@ -140,6 +141,7 @@ class ManifestPreviewOut(BaseModel):
     count: int
     source: str
     warnings: List[str] = []
+    problems: List[str] = []
     crew: List[ManifestCrewRowOut] = []
 
 
@@ -741,7 +743,7 @@ async def preview_crew_manifest(
     The agent confirms the list before it reaches the crew record, so a misread
     file — especially a scanned PDF — is caught before it does any damage.
     """
-    from app.services.crew_manifest import ManifestError, parse_manifest
+    from app.services.crew_manifest import ManifestError, manifest_problems, parse_manifest
 
     vessel = _agent_vessel_or_404(db, vessel_id, current_user)
     data = await file.read()
@@ -757,6 +759,7 @@ async def preview_crew_manifest(
         count=len(parsed.crew),
         source=parsed.source,
         warnings=parsed.warnings,
+        problems=manifest_problems(parsed.crew),
         crew=[ManifestCrewRowOut(**row.model_dump()) for row in parsed.crew],
     )
 
@@ -1296,24 +1299,21 @@ def get_public_vessels(
         from app.api.v1.routes_ports import require_crew_port
         selected_port = require_crew_port(db, port_id=port_id, port_value=port_code)
 
-    # Where each vessel is. A vessel row carries no port of its own — the port
-    # belongs to the call — so this is reported rather than filtered on, and the
-    # caller shows it beside the name so two ships sharing one can be told apart.
+    # Where each vessel is. A vessel row carries no port of its own: the port
+    # belongs to the call. The open call wins; a departed vessel keeps the port
+    # of its last call so its crew can still find it.
     #
     # port_id is the reliable side; port_name is the legacy free string written
     # before the foreign key existed, and matches ports.code for current rows.
-    open_calls = (
-        db.query(VesselCall.vessel_id, Port.code, Port.name, VesselCall.port_name)
+    calls = (
+        db.query(VesselCall.vessel_id, Port.id, Port.code, Port.name, VesselCall.port_name)
         .outerjoin(Port, Port.id == VesselCall.port_id)
-        .filter(VesselCall.ended_at.is_(None))
-        .order_by(VesselCall.id.asc())
+        .order_by(VesselCall.ended_at.is_(None).asc(), VesselCall.started_at.asc(), VesselCall.id.asc())
         .all()
     )
-    port_of = {}
-    for vessel_id, code, name, legacy_name in open_calls:
-        # Ascending, so the newest open call is written last and wins. A vessel
-        # should only ever have one, but a legacy duplicate must not decide this.
-        port_of[vessel_id] = (code or legacy_name, name or legacy_name)
+    # Ascending, so the newest open call, or else the newest closed one, is written last and wins.
+    port_of = {vessel_id: (port_pk, code or legacy_name, name or legacy_name)
+               for vessel_id, port_pk, code, name, legacy_name in calls}
 
     # Every vessel the platform knows, whoever onboarded it and wherever it is.
     #
@@ -1327,21 +1327,28 @@ def get_public_vessels(
     # be honest about what exists and let that decide.
     #
     # Archived is still excluded: it means removed from operations, not sailed.
-    vessels = page_all(
-        db.query(Vessel),
-        collection="routes_vessels.get_public_vessels.1",
-        label="Public vessels",
-    )
+    vessel_query = db.query(Vessel)
+    if selected_port is None:
+        vessels = page_all(
+            vessel_query,
+            collection="routes_vessels.get_public_vessels.1",
+            label="Public vessels",
+        )
+    else:
+        # One port's list is complete: paging before the port filter hid vessels from crew.
+        port_keys = {selected_port.canonical_key, canonical_port_key(selected_port.code),
+                     canonical_port_key(selected_port.name)}
+        at_port = [vessel_id for vessel_id, (port_pk, code, _name) in port_of.items()
+                   if port_pk == selected_port.id
+                   or (port_pk is None and code and canonical_port_key(code) in port_keys)]
+        vessels = (vessel_query.options(selectinload(Vessel.calls)).filter(Vessel.id.in_(at_port))
+                   .order_by(Vessel.name.asc(), Vessel.id.desc()).all())
     out = []
     for v in vessels:
         status = effective_vessel_status(v)
         if status == "Archived":
             continue
-        vessel_port_code, vessel_port_name = port_of.get(v.id, (None, None))
-        if selected_port is not None:
-            from app.api.v1.routes_ports import _same_port
-            if not _same_port(db, vessel_port_code, selected_port.code):
-                continue
+        _port_pk, vessel_port_code, vessel_port_name = port_of.get(v.id, (None, None, None))
         agency = v.agency_name
         if not agency and v.agent and hasattr(v.agent, "agent_profile") and v.agent.agent_profile:
             agency = v.agent.agent_profile.agency_name

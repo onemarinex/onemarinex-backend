@@ -1,0 +1,163 @@
+"""Enhancement 11: Book a Cab. Real calls, prices and PostgreSQL rows; dispatch is simulated."""
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pytest
+from fastapi import HTTPException
+
+from app.api.v1 import routes_bookings, routes_crew as api, routes_pricing_controls as pricing
+from app.db.models.book_a_cab import PortCabService, TripExpense
+from app.db.models.cab_booking import BookingStatus, CabBooking
+from app.db.models.pricing_controls import PricingDuration, PricingRideType, PricingRule
+from app.services.booking_service import fare_breakdown, finalize_fare, package_final_fare, serialize_booking
+from app.services.magic_link_service import _default_itinerary_stops
+from test_call_cab_quotes import env, options, request  # noqa: F401 - pytest fixture
+import test_shore_leave_status_card as fixture
+
+availability = api._pickup_availability  # the shared booking fixture stubs it out
+SEDAN = {"trip_type": "book_a_cab", "quoted_price": 2000, "included_minutes": 300, "extra_hour_rate": 350}
+
+
+@pytest.mark.parametrize("minutes,fare", [(180, 2000), (300, 2000), (310, 2350), (360, 2350), (370, 2700), (430, 3050)])
+def test_owner_fare_table(minutes, fare):
+    start = datetime(2026, 12, 25, 4, tzinfo=timezone.utc)
+    assert package_final_fare(SEDAN, start, start + timedelta(minutes=minutes)) == fare
+
+
+@pytest.mark.parametrize("now,pickup,reason", [
+    ("20:59", "20:59", None),
+    ("21:00", "21:00", "Bookings closed for today. New cab bookings close two hours before the port closing time."),
+    ("23:30", "23:30", "Bookings closed for today. New cab bookings close two hours before the port closing time."),
+    ("12:00", "22:00", "Choose a pickup time before 21:00. New cab bookings close two hours before the port closing time."),
+])
+def test_cutoff_messages(now, pickup, reason):
+    at = lambda hhmm: datetime(2026, 12, 25, int(hhmm[:2]), int(hhmm[3:]))
+    notice, blocked = api._book_a_cab_cutoff(at(pickup), at(now), "06:00", "23:00")
+    assert blocked == reason
+    assert notice == ("Port closes at 23:00. New cab bookings close at 21:00, two hours before port closing. "
+                      "Please plan your return accordingly.")
+    if now == "21:00":  # tomorrow morning can still be booked
+        assert api._book_a_cab_cutoff(at("09:00") + timedelta(days=1), at(now), "06:00", "23:00")[1] is None
+
+
+@pytest.fixture
+def cab(env):
+    e = env
+    ride = e.db.query(PricingRideType).filter_by(code="book_a_cab").first()
+    if ride is None:
+        ride = PricingRideType(code="book_a_cab", name="Book a Cab", supports_duration=True, pricing_mode="package")
+        e.db.add(ride)
+        e.db.flush()
+    term = PricingDuration(port_id=e.port.id, ride_type_id=ride.id, name="First 5 Hours", duration_minutes=300)
+    e.db.add(term)
+    e.db.flush()
+    for cls, base, extra in [("COASTAL", 2000, 350), ("FOREIGN_GOING", 4000, 350)]:
+        rule = PricingRule(port_id=e.port.id, ride_type_id=ride.id, vehicle_category_id=e.vehicle.id,
+                           duration_id=term.id, provider_type="partner_drivers", base_fare=base,
+                           vessel_classification=cls, price_per_extra_hour=extra)
+        e.db.add(rule)
+        e.rules["book_a_cab", cls] = rule
+    e.db.add(PortCabService(port_id=e.port.id, code="book_a_cab", enabled=True))
+    e.call.vessel_classification = "COASTAL"
+    e.db.flush()
+    return e
+
+
+def book(e):
+    body = request(e, "book_a_cab")
+    body.scheduled_time = fixture.NOW + timedelta(hours=1)
+    body.drop_address = ""
+    result = api.book_cab(body, db=e.db, current_user=e.user)
+    return e.db.query(CabBooking).filter_by(booking_id=result.booking_id).one()
+
+
+def test_booking_freezes_the_tariff_and_returns_to_port(cab):
+    booked = book(cab)
+    assert (booked.trip_type, booked.estimated_price) == ("book_a_cab", 2000)
+    assert booked.drop_address.endswith("Main Gate") and (booked.port_id, booked.vessel_call_id) == (cab.port.id, cab.call.id)
+    assert [stop["type"] for stop in _default_itinerary_stops(booked)] == ["pickup", "trip_end"]
+    rule = cab.rules["book_a_cab", "COASTAL"]
+    rule.base_fare, rule.price_per_extra_hour = 9999, 999
+    booked.trip_started_at = fixture.NOW
+    finalize_fare(booked, fixture.NOW + timedelta(hours=7, minutes=10))
+    assert booked.final_fare == 3050
+
+
+def test_switches_are_independent_and_leave_the_way_home_open(cab, monkeypatch):
+    e = cab
+    admin = SimpleNamespace(role="superadmin", email="admin@example.com", id=e.user.id)
+    assert api.get_cab_services(None, e.db, e.user) == {
+        "book_a_cab": True, "coordinated_transfer": True, "package_trip": True}
+    pricing.set_cab_service(e.port.id, pricing.CabServiceIn(code="book_a_cab", enabled=False), e.db, admin)
+    pricing.set_cab_service(e.port.id, pricing.CabServiceIn(code="coordinated_transfer", enabled=False), e.db, admin)
+    assert api.get_cab_services(None, e.db, e.user) == {
+        "book_a_cab": False, "coordinated_transfer": False, "package_trip": True}
+    monkeypatch.setattr(api, "_pickup_availability", availability)
+    with pytest.raises(HTTPException) as refused:
+        book(e)
+    assert refused.value.detail == "This service is not available at your port."
+    assert availability(e.db, e.port.code, None, "coordinated_transfer")["reason"] == refused.value.detail
+    assert availability(e.db, e.port.code, None, "coordinated_transfer", "return_to_port")["available"]
+
+
+def test_expenses_add_up_once_and_super_admin_can_correct_them(cab, monkeypatch):
+    e, booked = cab, book(cab)
+    link = SimpleNamespace(booking=booked, otp_verified_at=fixture.NOW)
+    monkeypatch.setattr(routes_bookings, "_locked_trip_link", lambda db, token: link)
+    monkeypatch.setattr(routes_bookings, "get_magic_link_by_token", lambda db, token: link)
+    monkeypatch.setattr(routes_bookings, "serialize_magic_link_bearer_payload", lambda link: fare_breakdown(link.booking))
+    add = lambda kind, amount, key, remarks="": routes_bookings.add_magic_link_expense(
+        "t", kind, Decimal(amount), key, remarks, None, e.db)
+    with pytest.raises(HTTPException) as early:
+        add("TOLL", "120", "key-early-1")
+    assert early.value.status_code == 409
+    booked.status, booked.trip_started_at = BookingStatus.ON_TRIP, fixture.NOW
+    e.db.flush()
+    add("TOLL", "120", "key-toll-1")
+    add("TOLL", "120", "key-toll-1")  # a retry of the same tap
+    with pytest.raises(HTTPException) as duplicate:
+        add("TOLL", "120.00", "key-toll-2")
+    assert "already recorded" in duplicate.value.detail
+    booked.final_return_at = fixture.NOW + timedelta(hours=7)
+    finalize_fare(booked, booked.final_return_at)
+    # Recorded after the return but before completion: still charged, the clock is not.
+    result = add("PARKING", "80", "key-park-1", "Mall")
+    assert (result["minimum_fare"], result["extra_hours"], result["extra_hours_charge"]) == (2000, 2, 700)
+    assert (result["toll_charges"], result["parking_charges"], result["final_fare"]) == (120, 80, 2900)
+    finalize_fare(booked, fixture.NOW + timedelta(hours=12))
+    assert booked.final_fare == 2900
+
+    toll = e.db.query(TripExpense).filter_by(booking_id=booked.id, kind="TOLL").one()
+    review = routes_bookings.ExpenseReviewIn(approved_amount=0, note="Already in the fare")
+    with pytest.raises(HTTPException) as forbidden:
+        routes_bookings.review_trip_expense(toll.id, review, e.db, e.user)
+    assert forbidden.value.status_code == 403
+    admin = SimpleNamespace(role="superadmin", email="admin@example.com", id=e.user.id)
+    assert routes_bookings.review_trip_expense(toll.id, review, e.db, admin)["final_fare"] == 2780
+    assert toll.amount == 120 and serialize_booking(booked)["final_fare"] == 2780
+
+
+def test_the_other_services_keep_their_fares(env):
+    assert options(env, "package_trip")[0].estimated_price == 900
+    assert fare_breakdown(SimpleNamespace(trip_type="package_trip", quote_snapshot={})) is None
+
+
+def test_super_admin_lists_show_the_final_fare_and_defaults_are_additive(cab, monkeypatch):
+    from app.api.v1 import routes_superadmin
+    from app.db.models.user import User
+    e, booked = cab, book(cab)
+    booked.final_fare = 2350
+    booked.port_id = e.port.id
+    e.db.flush()
+    row = next(r for r in routes_superadmin.track_cab_bookings(
+        db=e.db, current_user=User(role="superadmin", email="admin@example.com"), port_id=e.port.id,
+        status=None, provider_id=None, provider_type=None, date_from=None, date_to=None)
+        if r["booking_id"] == booked.booking_id)
+    assert (row["ride_type_label"], row["final_fare"]) == ("Book a Cab", 2350)
+    monkeypatch.setattr(e.db, "commit", e.db.flush)
+    before = {r.id for r in e.db.query(PricingRule).filter_by(port_id=e.port.id)}
+    terms = e.db.query(PricingDuration).filter_by(port_id=e.port.id).count()
+    pricing.ensure_default_catalog(e.db, e.port.id)
+    assert {r.id for r in e.db.query(PricingRule).filter_by(port_id=e.port.id)} == before
+    assert e.db.query(PricingDuration).filter_by(port_id=e.port.id).count() == terms

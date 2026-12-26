@@ -1,16 +1,21 @@
 from app.services.collection_pages import page_all
+import io
 import logging
+import mimetypes
+import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional
+from decimal import Decimal
+from typing import Any, Dict, List, Literal, Optional
 from types import SimpleNamespace
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import String, cast, func
 from sqlalchemy.orm import Session
 
 from app.api.v1.deps import get_current_driver
 from app.api.v1.routes_auth import get_current_user
+from app.db.models.book_a_cab import TripExpense
 from app.db.models.booking_timeline import BookingTimeline, TimelineEventType
 from app.services import attempt_limits
 from app.services.booking_notices import first_usable_phone
@@ -45,6 +50,8 @@ from app.services.booking_service import (
     begin_trip,
     check_ride_otp,
     ensure_may_start_new_trip,
+    fare_breakdown,
+    finalize_fare,
 )
 from app.services.magic_link_service import (
     add_stop_to_magic_link,
@@ -395,6 +402,93 @@ def add_magic_link_stop(
         stop_type=body.type or "facility",
     )
     return serialize_magic_link_bearer_payload(updated)
+
+
+@router.post("/magic/{token}/expenses")
+def add_magic_link_expense(
+    token: str,
+    kind: Literal["TOLL", "PARKING"] = Form(...),
+    amount: Decimal = Form(..., gt=0, le=100000, max_digits=8, decimal_places=2),
+    client_key: str = Form(..., min_length=8, max_length=64),
+    remarks: str = Form("", max_length=200),
+    receipt: Optional[UploadFile] = File(None),
+    db: Session = Depends(get_db),
+):
+    """Record a toll or parking charge while a Book a Cab trip is under way."""
+    from app.services import storage
+
+    magic_link = _locked_trip_link(db, token)
+    _require_magic_link_otp(magic_link)
+    booking = _lock_booking(db, _require_magic_link_active(magic_link))
+    if booking.trip_type != "book_a_cab" or booking.status not in (BookingStatus.ON_TRIP, BookingStatus.IN_PROGRESS):
+        raise HTTPException(409, "Expenses can be added only during a Book a Cab trip.")
+    remarks = remarks.strip() or None
+    if not any(e.client_key == client_key for e in booking.expenses):
+        if any((e.kind, e.amount, (e.remarks or "").lower()) == (kind, amount, (remarks or "").lower())
+               for e in booking.expenses):
+            raise HTTPException(409, "This expense is already recorded. If it is a second charge, "
+                                     "say so in the remarks.")
+        if len(booking.expenses) >= 30:
+            raise HTTPException(409, "This trip already has 30 expenses. Contact the provider.")
+        receipt_ref = _save_receipt(booking, receipt) if receipt and receipt.filename else None
+        booking.expenses.append(TripExpense(kind=kind, amount=amount, remarks=remarks,
+                                            client_key=client_key, receipt_ref=receipt_ref))
+        if booking.final_return_at:
+            finalize_fare(booking, booking.final_return_at)
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
+            if receipt_ref:
+                storage.delete(receipt_ref)
+            raise
+    return serialize_magic_link_bearer_payload(get_magic_link_by_token(db, token))
+
+
+def _save_receipt(booking, receipt: UploadFile) -> str:
+    from app.api.v1.routes_expenses import ALLOWED_CONTENT_TYPES, MAX_SIZE_BYTES
+    from app.services import storage
+
+    if receipt.content_type not in ALLOWED_CONTENT_TYPES:
+        raise HTTPException(400, "Upload an image (JPG/PNG/WebP/HEIC) or PDF")
+    content = receipt.file.read(MAX_SIZE_BYTES + 1)
+    if len(content) > MAX_SIZE_BYTES:
+        raise HTTPException(413, "File too large (max 10 MB)")
+    key = f"trip_expenses/{booking.booking_id}_{uuid.uuid4().hex}{mimetypes.guess_extension(receipt.content_type) or ''}"
+    return storage.save_fileobj(io.BytesIO(content), key, content_type=receipt.content_type, public=False)
+
+
+class ExpenseReviewIn(BaseModel):
+    approved_amount: Decimal = Field(ge=0, le=100000, max_digits=8, decimal_places=2)
+    note: str = Field(min_length=3, max_length=300)
+
+
+@router.put("/expenses/{expense_id}")
+def review_trip_expense(expense_id: int, body: ExpenseReviewIn, db: Session = Depends(get_db),
+                        current_user: User = Depends(get_current_user)):
+    """Super Admin corrects a disputed expense; the driver's entry is kept and the fare worked out again."""
+    from app.api.v1.routes_pricing_controls import log_audit
+
+    if current_user.role != "superadmin":
+        raise HTTPException(403, "Only Super Admin can review expenses")
+    expense = db.get(TripExpense, expense_id)
+    if expense is None:
+        raise HTTPException(404, "Expense not found")
+    booking = _lock_booking(db, db.get(CabBooking, expense.booking_id))
+    db.refresh(expense)
+    before = {"approved_amount": expense.approved_amount, "note": expense.review_note, "fare": booking.final_fare}
+    expense.approved_amount, expense.review_note = body.approved_amount, body.note.strip()
+    expense.reviewed_at, expense.reviewed_by_id = datetime.now(timezone.utc), current_user.id
+    if booking.final_return_at:
+        finalize_fare(booking, booking.final_return_at)
+    after = {"approved_amount": expense.approved_amount, "note": expense.review_note, "fare": booking.final_fare}
+    log_audit(db, entity_type="trip_expense", entity_id=expense.id, action="review", current_user=current_user,
+              previous_values={k: str(v) if v is not None else None for k, v in before.items()},
+              current_values={k: str(v) if v is not None else None for k, v in after.items()},
+              port_id=booking.port_id)
+    db.commit()
+    db.refresh(booking)
+    return fare_breakdown(booking)
 
 
 @router.post("/magic/{token}/complete-ride")

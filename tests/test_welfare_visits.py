@@ -52,6 +52,7 @@ def api(monkeypatch):
         actor = SimpleNamespace(id=1, role='superadmin')
         app.dependency_overrides[get_current_user] = lambda: actor
         monkeypatch.setattr(settings, 'WELFARE_VISITS_ENABLED', False)
+        monkeypatch.setattr(routes, 'welfare_qr_enabled', lambda db, port_id: True)
         with TestClient(app) as client:
             yield client, db, actor, monkeypatch
     engine.dispose()
@@ -77,6 +78,23 @@ def test_release_gate_is_disabled_by_default(api):
     client, _, _, _ = api
     assert client.post('/admin/facilities/1/qr').status_code == 404
     assert client.get('/crew/visits').status_code == 404
+
+
+def test_qr_blocker_says_what_to_fix_and_the_port_switch_stops_scans(api):
+    client, db, actor, monkeypatch = api
+    facility = db.get(WelfareFacility, 1)
+    assert 'server' in routes.qr_blocker(db, facility)
+    monkeypatch.setattr(settings, 'WELFARE_VISITS_ENABLED', True)
+    token = client.post('/admin/facilities/1/qr').json()['token']
+    monkeypatch.setattr(routes, 'welfare_qr_enabled', lambda db, port_id: False)
+    refused = client.post('/admin/facilities/1/qr', json={'confirm_rotation': True})
+    assert refused.status_code == 409 and 'Welfare Settings' in refused.json()['detail']
+    actor.id, actor.role = 2, 'crew'
+    assert client.post('/crew/visits/resolve', json={'token': token}).status_code == 404
+    facility.verification_state = 'UNVERIFIED'
+    assert 'verified' in routes.qr_blocker(db, facility)
+    facility.publication_state = 'DRAFT'
+    assert routes.qr_blocker(db, facility) == 'Publish this facility first.'
 
 
 def test_explicit_visit_retry_checkout_review_and_ownership(api):

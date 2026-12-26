@@ -15,6 +15,7 @@ from app.db.models.agent_profile import AgentProfile
 from app.db.models.driver import Driver
 from app.db.models.email_verification import EmailVerification
 from app.db.models.login_event import LoginEvent
+from app.db.models.password_reset import PasswordReset
 from app.db.models.user import User
 from app.db.session import get_db
 from app.services.auth import create_access_token, get_password_hash
@@ -23,7 +24,7 @@ from app.services.auth import create_access_token, get_password_hash
 @pytest.fixture
 def client():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    for table in (User.__table__, AggregatorProfile.__table__, Driver.__table__, AgentProfile.__table__, AuthSession.__table__, LoginEvent.__table__, EmailVerification.__table__):
+    for table in (User.__table__, AggregatorProfile.__table__, Driver.__table__, AgentProfile.__table__, AuthSession.__table__, LoginEvent.__table__, EmailVerification.__table__, PasswordReset.__table__):
         table.create(engine)
     with Session(engine) as db:
         db.add(User(email="crew-fixture@example.com", hashed_password=get_password_hash("fixture-password"), role="crew"))

@@ -111,6 +111,51 @@ def test_activation_invites_and_acceptance_requires_same_identity(api, monkeypat
     assert client.post("/invitations/accept", json={"token": tokens[0]}).status_code == 410
 
 
+def test_blockers_name_the_field_and_the_unmapped_port(api):
+    client, _, db = api
+    db.add(Port(id=2, name="Unmapped Port", code="unmapped", canonical_key="unmapped"))
+    db.commit()
+    draft = complete_draft(client)
+    assert client.get(f"/drafts/{draft}").json()["blockers"] == []
+    details = client.get(f"/drafts/{draft}").json()["details"]
+    details["contact_email"] = "not-an-email"
+    details["proposed_scope"].update(port_ids=[1, 2], modules=["overview", "facilities"], effective_from=None)
+    blockers = client.put(f"/drafts/{draft}", json=details).json()["blockers"]
+    assert {item["field"] for item in blockers} == {
+        "contact_email", "port_ids", "data_categories", "aggregate_levels", "effective_from"}
+    port, = [item for item in blockers if item["field"] == "port_ids"]
+    assert "Unmapped Port" in port["message"] and port["ports"] == [{"id": 2, "name": "Unmapped Port"}]
+    refused = client.post(f"/drafts/{draft}/complete", json={"confirm_evidence_reviewed": True})
+    assert refused.status_code == 422 and "Unmapped Port" in refused.json()["detail"]
+    details["proposed_scope"].update(modules=["overviews"])
+    assert any("overviews" in item["message"] for item in client.put(f"/drafts/{draft}", json=details).json()["blockers"])
+
+
+def test_invitation_status_is_reported_apart_from_the_organization(api, monkeypatch):
+    client, _, db = api
+    monkeypatch.setattr(routes.mail, "is_configured", lambda: True)
+    monkeypatch.setattr(routes.mail, "send_email", lambda *args: False)
+    draft = complete_draft(client)
+    failed = client.post(f"/drafts/{draft}/complete", json={"confirm_evidence_reviewed": True})
+    assert "invited@example.com" in failed.json()["detail"]
+
+    def state():
+        row = client.get(f"/drafts/{draft}").json()
+        assert row["organization_status"] == "ACTIVE" and row["invitation"]["email"] == "invited@example.com"
+        return row["invitation"]["status"]
+    assert state() == "FAILED"
+    monkeypatch.setattr(routes.mail, "send_email", lambda *args: True)
+    assert client.post(f"/drafts/{draft}/invitation/retry").status_code == 200
+    assert state() == "SENT" and db.query(WelfareOrganization).count() == 1
+    latest = db.query(WelfareInvitation).order_by(WelfareInvitation.id.desc()).first()
+    latest.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+    db.commit()
+    assert state() == "EXPIRED"
+    latest.accepted_at = datetime.now(timezone.utc)
+    db.commit()
+    assert state() == "ACCEPTED"
+
+
 def test_delivery_failure_rolls_back_and_retry_invalidates_old_token(api, monkeypatch):
     client, app, db = api
     tokens = []
@@ -156,7 +201,7 @@ def test_revoked_expired_and_suspended_invitations_cannot_grant_access(api, monk
     assert client.post(f"/drafts/{draft}/suspend", json={"reason": "Review"}).status_code == 200
     assert client.post(f"/drafts/{draft}/recover", json={"reason": "Reviewed"}).status_code == 200
     assert len(tokens) == 3
-    assert [event["action"] for event in client.get(f"/drafts/{draft}/audit").json()][-2:] == ["SUSPENDED", "RECOVERED"]
+    assert [event["action"] for event in client.get(f"/drafts/{draft}/audit").json()][-3:] == ["SUSPENDED", "RECOVERED", "INVITATION_SENT"]
     app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=2, email="invited@example.com", role="crew")
     assert client.post("/invitations/accept", json={"token": tokens[-1]}).status_code == 200
 

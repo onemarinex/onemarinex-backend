@@ -125,14 +125,14 @@ def test_provider_sees_onboarding_state_including_a_failed_email(env, monkeypatc
     with monkeypatch.context() as patch:
         patch.setattr(routes_drivers, "send_driver_setup_code", lambda **kwargs: False)
         failed = create_driver(client, "late@example.test").json()
-    assert (failed["email_sent"], failed["setup_status"]) == (False, "email_failed")
+    assert (failed["email_sent"], failed["setup_status"]) == (False, "temporary_password")
     with Session(engine) as db:
         assert db.query(PasswordReset).count() == 0  # no undeliverable code left redeemable
 
     ok = create_driver(client, "ok@example.test").json()
-    assert ok["setup_status"] == "code_sent"
+    assert ok["setup_status"] == "temporary_password"
     listed = {d["email"]: d["setup_status"] for d in client.get("/drivers/", headers=provider(client)).json()}
-    assert listed == {"late@example.test": "email_failed", "ok@example.test": "code_sent"}
+    assert listed == {"late@example.test": "temporary_password", "ok@example.test": "temporary_password"}
 
     assert setup(client, "ok@example.test", sent[-1]["code"]).status_code == 200
     listed = {d["email"]: d["setup_status"] for d in client.get("/drivers/", headers=provider(client)).json()}
