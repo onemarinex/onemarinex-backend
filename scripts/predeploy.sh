@@ -11,10 +11,10 @@ from app.db.session import engine
 if engine.dialect.name != 'postgresql':
     raise SystemExit('Expected PostgreSQL')
 scripts = ScriptDirectory('alembic')
-target = 'd2f4b6c8e0a1'
-previous = 'b9d1e3f5a7c9'
+target = 'e3a5c7d9f1b2'
+previous = 'd2f4b6c8e0a1'
 start = 's0t1u2v3w4x5'
-if scripts.get_heads() != [target] or len(list(scripts.iterate_revisions(target, start))) != 60:
+if scripts.get_heads() != [target] or len(list(scripts.iterate_revisions(target, start))) != 61:
     raise SystemExit('Unexpected migration graph')
 with engine.connect() as conn:
     conn.execute(text('SET TRANSACTION READ ONLY'))
@@ -27,6 +27,6 @@ python - <<'PY'
 from sqlalchemy import text
 from app.db.session import engine
 with engine.connect() as conn:
-    if conn.execute(text('SELECT version_num FROM alembic_version')).scalars().all() != ['d2f4b6c8e0a1']:
+    if conn.execute(text('SELECT version_num FROM alembic_version')).scalars().all() != ['e3a5c7d9f1b2']:
         raise SystemExit('Ledger mismatch after migration')
 PY

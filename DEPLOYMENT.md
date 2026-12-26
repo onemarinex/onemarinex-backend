@@ -16,7 +16,7 @@ A healthy process can still have a stale ledger. This plan changes no app settin
    web service's database binding and required secrets. Verify the revision
    before starting the job. Adding a job to the previous build can trigger the
    wrong migrator. Stop if the job or any reconciliation check fails.
-3. Verify the deployed SHA, job logs, single ledger head `d2f4b6c8e0a1`,
+3. Verify the deployed SHA, job logs, single ledger head `e3a5c7d9f1b2`,
    replica health, `/health` and the same record comparisons. Check a mixed
    roster for `movement_status`, `rank`, `onward_eligible`, agency isolation
    and browser access to `X-Result-Truncated`. The previous API can leave
@@ -112,6 +112,7 @@ values for older installations. None of these last three changes rewrites a row.
 Then `c1e3a5b7d9f0` (new `provider_profile_requests` table) → `d2f4b6c8e0a1`
 (new `port_cab_services` and `trip_expenses` tables for Book a Cab). Both only
 add tables; startup `create_all` may already have built them.
+Then `e3a5c7d9f1b2` (nullable `agency_transfers.trip_direction`); no row is rewritten.
 
 ### Port-by-port class pricing (founder decision 17 Dec 2026)
 
