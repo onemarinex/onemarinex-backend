@@ -14,7 +14,7 @@ import os
 import shutil
 import uuid
 from sqlalchemy.orm import Session
-from sqlalchemy import String, cast, func, literal, or_, select, union_all
+from sqlalchemy import String, cast, func, inspect, literal, or_, select, text, union_all
 from typing import Any, Dict, List, Literal, Optional
 
 from app.services.result_limits import capped_response
@@ -562,13 +562,10 @@ def get_dashboard_stats(
     query_crew = db.query(CrewProfile)
 
     if port_id:
+        from app.services.booking_service import port_text_filter
         port_obj = db.query(Port).filter(Port.id == port_id).first()
-        port_name = port_obj.name if port_obj else None
-
-        if port_name:
-            query_crew = query_crew.filter(
-                CrewProfile.current_port.ilike(f"%{port_name}%")
-            )
+        if port_obj:
+            query_crew = query_crew.filter(port_text_filter(db, CrewProfile.current_port, port_obj))
 
     total_crew = query_crew.count()
 
@@ -813,6 +810,8 @@ def track_cab_bookings(
         CabBooking.vehicle_name,
         CabBooking.vehicle_category,
         CabBooking.estimated_price,
+        CabBooking.final_fare,
+        CabBooking.trip_type,
         CabBooking.num_passengers,
         cast(CabBooking.status, String).label("status"),
         CabBooking.provider_id,
@@ -869,9 +868,8 @@ def track_cab_bookings(
     if status:
         query = query.filter(cast(CabBooking.status, String) == status.lower())
     if port_id:
-        port_obj = db.query(Port).filter(Port.id == port_id).first()
-        if port_obj:
-            query = query.filter(CabBooking.port.ilike(f"%{port_obj.name}%"))
+        from app.services.booking_service import booking_port_filter
+        query = query.filter(booking_port_filter(db, port_id))
     if provider_id:
         query = query.filter(
             or_(
@@ -902,7 +900,7 @@ def track_cab_bookings(
                 "id": booking.id,
                 "booking_id": booking.booking_id,
                 "ride_type": ride_type_value,
-                "ride_type_label": ride_type_labels.get(ride_type_value),
+                "ride_type_label": "Book a Cab" if booking.trip_type == "book_a_cab" else ride_type_labels.get(ride_type_value),
                 "port": booking.port,
                 "port_timezone": frozen_port_timezone(booking.quote_snapshot, booking.call_port_timezone),
                 "crew": {
@@ -918,6 +916,7 @@ def track_cab_bookings(
                 "vehicle_name": booking.vehicle_name,
                 "vehicle_category": booking.vehicle_category,
                 "estimated_price": float(booking.estimated_price),
+                "final_fare": float(booking.final_fare) if booking.final_fare is not None else None,
                 "num_passengers": booking.num_passengers,
                 "status": status_value,
                 "status_label": status_labels.get(status_value, booking.status),
@@ -946,6 +945,7 @@ def track_cab_bookings(
 @router.get("/tracking/magic-links")
 def track_magic_links(
     search: Optional[str] = None,
+    port_id: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -967,6 +967,8 @@ def track_magic_links(
             CabBooking.driver_name,
             CabBooking.pickup_address,
             CabBooking.drop_address,
+            CabBooking.estimated_price,
+            CabBooking.final_fare,
             CrewProfile.full_name.label("crew_name"),
             # HP-02: opaque assignment reference, not the legacy alias.
             CrewAssignment.public_ref.label("crew_hpid"),
@@ -982,6 +984,9 @@ def track_magic_links(
         )
     )
 
+    if port_id:
+        from app.services.booking_service import booking_port_filter
+        link_query = link_query.filter(booking_port_filter(db, port_id))
     if search:
         pattern = f"%{search}%"
         link_query = link_query.filter(
@@ -1051,6 +1056,8 @@ def track_magic_links(
                 "port_timezone": frozen_port_timezone(row.quote_snapshot, row.call_port_timezone),
                 "aggregator_name": row.aggregator_name,
                 "driver_name": row.driver_name,
+                "estimated_price": float(row.estimated_price),
+                "final_fare": float(row.final_fare) if row.final_fare is not None else None,
                 "crew_name": row.crew_name,
                 "crew_hpid": row.crew_hpid,
                 "pickup_address": row.pickup_address,
@@ -1071,13 +1078,17 @@ def track_magic_links(
 @router.get("/tracking/drivers")
 def track_drivers(
     response: Response,
+    port_id: Optional[int] = None,
     limit: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     verify_superadmin(current_user)
-    return with_review_counts(db, capped_response(
-        response, db.query(Driver).order_by(Driver.id.desc()), limit=limit))
+    query = db.query(Driver).order_by(Driver.id.desc())
+    if port_id:
+        query = query.join(AggregatorProfile, AggregatorProfile.id == Driver.aggregator_id).filter(
+            AggregatorProfile.operating_port_id == port_id)
+    return with_review_counts(db, capped_response(response, query, limit=limit))
 
 @router.get("/tracking/aggregators")
 def track_aggregators(
@@ -1244,16 +1255,17 @@ def track_aggregators(
 @router.get("/tracking/incidents")
 def track_incidents(
     response: Response,
+    port_id: Optional[int] = None,
     limit: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
     verify_superadmin(current_user)
-    return capped_response(
-        response,
-        db.query(Incident).order_by(Incident.created_at.desc()),
-        limit=limit,
-    )
+    query = db.query(Incident).order_by(Incident.created_at.desc())
+    if port_id:
+        from app.services.booking_service import record_port_filter
+        query = query.filter(record_port_filter(db, Incident, Incident.port_name, port_id))
+    return capped_response(response, query, limit=limit)
 
 @router.get("/tracking/crew")
 def track_crew(
@@ -1290,6 +1302,42 @@ def track_service_requests(
         db.query(PortServiceRequest).order_by(PortServiceRequest.created_at.desc()),
         limit=limit,
     )
+
+@router.get("/provider-profile-requests")
+def list_provider_profile_requests(
+    port_id: Optional[int] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    verify_superadmin(current_user)
+    from app.db.models.provider_profile_request import ProviderProfileRequest
+    query = db.query(ProviderProfileRequest, AggregatorProfile.company_name).join(
+        AggregatorProfile, AggregatorProfile.id == ProviderProfileRequest.provider_id)
+    if port_id:
+        query = query.filter(AggregatorProfile.operating_port_id == port_id)
+    rows = query.order_by((ProviderProfileRequest.status == "OPEN").desc(),
+                          ProviderProfileRequest.id.desc()).limit(500).all()
+    return [{"id": row.id, "provider_id": row.provider_id, "provider_name": name, "message": row.message,
+             "status": row.status, "created_at": row.created_at, "resolved_at": row.resolved_at}
+            for row, name in rows]
+
+
+@router.post("/provider-profile-requests/{request_id}/resolve")
+def resolve_provider_profile_request(
+    request_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    verify_superadmin(current_user)
+    from app.db.models.provider_profile_request import ProviderProfileRequest
+    row = db.query(ProviderProfileRequest).filter_by(id=request_id).with_for_update().first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Request not found")
+    if row.status == "OPEN":
+        row.status, row.resolved_at, row.resolved_by_id = "RESOLVED", datetime.now(timezone.utc), current_user.id
+        db.commit()
+    return {"id": row.id, "status": row.status, "resolved_at": row.resolved_at}
+
 
 @router.get("/contact-messages")
 def list_contact_messages(
@@ -1565,11 +1613,18 @@ class SuperAdminAgentOut(BaseModel):
 @router.get("/agents", response_model=List[SuperAdminAgentOut])
 def list_agents_superadmin(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_user),
+    port_id: Optional[int] = None,
 ):
     verify_superadmin(current_user)
+    agent_query = db.query(User).filter(User.role == "agent")
+    if port_id:
+        from app.services.booking_service import port_text_filter
+        port = db.query(Port).filter(Port.id == port_id).first()
+        agent_query = agent_query.join(AgentProfile, AgentProfile.user_id == User.id).filter(
+            port_text_filter(db, AgentProfile.assigned_port, port) if port else literal(False))
     agents = page_all(
-        db.query(User).filter(User.role == "agent"),
+        agent_query,
         collection="routes_superadmin.list_agents_superadmin.0",
         label="Agents superadmin",
     )
@@ -1819,6 +1874,7 @@ def list_all_vessels_superadmin(
     vessel_type: Optional[str] = None,
     lifecycle: Optional[Literal["Active", "Scheduled", "Departing", "History"]] = None,
     vessel_classification: Optional[Literal["COASTAL", "FOREIGN_GOING", "UNCLASSIFIED"]] = None,
+    port_id: Optional[int] = None,
 ):
     verify_superadmin(current_user)
     from app.services.superadmin_vessel_search import display_status_expression, searchable_agency_expression
@@ -1841,6 +1897,19 @@ def list_all_vessels_superadmin(
                             VesselCall.id.desc()).limit(1).correlate(Vessel).scalar_subquery())
         query = query.filter(latest.is_(None) if vessel_classification == "UNCLASSIFIED"
                              else latest == vessel_classification)
+    if port_id:
+        # The port of the vessel's latest call; text covers calls saved before port ids.
+        from app.db.models.vessel_call import VesselCall
+        from app.services.booking_service import port_text_filter
+        port = db.query(Port).filter(Port.id == port_id).first()
+        latest_call = (select(VesselCall.id).where(VesselCall.vessel_id == Vessel.id)
+                       .order_by(VesselCall.ended_at.is_(None).desc(),
+                                 func.coalesce(VesselCall.started_at, VesselCall.created_at).desc(),
+                                 VesselCall.id.desc()).limit(1).correlate(Vessel).scalar_subquery())
+        query = query.filter(latest_call.in_(select(VesselCall.id).where(or_(
+            VesselCall.port_id == port_id,
+            VesselCall.port_id.is_(None) & port_text_filter(db, VesselCall.port_name, port),
+        )))) if port else query.filter(literal(False))
     if lifecycle:
         expected = ("Departed", "Archived") if lifecycle == "History" else (lifecycle,)
         query = query.filter(display_status_expression().in_(expected))
@@ -2399,9 +2468,8 @@ def list_all_reviews(
     if review_type:
         query = query.filter(BookingReview.review_type == review_type)
     if port_id:
-        port_obj = db.query(Port).filter(Port.id == port_id).first()
-        if port_obj:
-            query = query.filter(CabBookingModel.port.ilike(f"%{port_obj.name}%"))
+        from app.services.booking_service import booking_port_filter
+        query = query.filter(booking_port_filter(db, port_id))
 
     rows = page_all(
         query.order_by(BookingReview.created_at.desc()),
@@ -2498,6 +2566,7 @@ class AdminBillOut(BaseModel):
 @router.get("/expense-bills", response_model=List[AdminBillOut])
 def admin_list_expense_bills(
     crew_id: Optional[int] = None,
+    port_id: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -2507,6 +2576,15 @@ def admin_list_expense_bills(
     q = db.query(ExpenseBill).order_by(ExpenseBill.created_at.desc())
     if crew_id is not None:
         q = q.filter(ExpenseBill.crew_id == crew_id)
+    if port_id:
+        # A bill has no port of its own: the trip it was filed against decides.
+        from app.db.models.vessel_call import VesselCall
+        from app.services.booking_service import booking_port_filter
+        q = q.filter(or_(
+            ExpenseBill.cab_booking_id.in_(select(CabBooking.id).where(booking_port_filter(db, port_id))),
+            ExpenseBill.shore_pass_id.in_(select(ShorePass.id).join(
+                VesselCall, VesselCall.id == ShorePass.vessel_call_id).where(VesselCall.port_id == port_id)),
+        ))
     bills = q.limit(500).all()
 
     crew_names = {
@@ -2744,6 +2822,7 @@ def list_unresolved_historical_context(
     record_offset: int = 0,
     vessel_call_limit: int = 500,
     vessel_call_offset: int = 0,
+    port_id: Optional[int] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -2780,6 +2859,19 @@ def list_unresolved_historical_context(
         if len(record_selects) > 1
         else record_selects[0].subquery()
     )
+    without_port = 0
+    if port_id:
+        from app.services.booking_service import port_text_filter
+        port = db.query(Port).filter(Port.id == port_id).first()
+        call_port = select(VesselCall.port_id).where(VesselCall.id == unresolved.c.vessel_call_id).scalar_subquery()
+        record_port = func.coalesce(unresolved.c.port_id, call_port)
+        # Unknown ports stay countable here so they are never silently hidden.
+        without_port = db.execute(select(func.count()).select_from(unresolved).where(
+            record_port.is_(None), unresolved.c.port_name.is_(None))).scalar_one()
+        unresolved = select(unresolved).where(or_(
+            record_port == port_id,
+            record_port.is_(None) & port_text_filter(db, unresolved.c.port_name, port),
+        ) if port else literal(False)).subquery()
     record_total = db.execute(select(func.count()).select_from(unresolved)).scalar_one()
     record_rows = db.execute(
         select(unresolved)
@@ -2826,6 +2918,7 @@ def list_unresolved_historical_context(
             for row in record_rows
         ],
         "record_total": record_total,
+        "records_without_port": without_port,
         "vessel_calls": [
             {
                 "id": call.id,
@@ -3036,3 +3129,64 @@ def identity_audit_page(
         "offset": offset,
         "limit": limit,
     }
+
+
+@router.get("/pending-counts")
+def pending_counts(
+    port_id: Optional[int] = None,
+    contact_after: int = 0,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Sidebar badges, keyed by section. Each clears when its own work is done.
+
+    Sections about companies, people or accounts have no port and count globally.
+    """
+    verify_superadmin(current_user)
+    from app.db.models.company_disclosure import CompanyDisclosureRequest
+    from app.db.models.company_fleet_change import CompanyFleetChange
+    from app.db.models.crew_identity_conflict import CrewIdentityConflictRecord
+    from app.db.models.crew_sos import CrewSos
+    from app.db.models.data_deletion import DataDeletionRequest
+    from app.db.models.incident import IncidentStatus
+    from app.db.models.provider_profile_request import ProviderProfileRequest
+    from app.db.models.shipping_company import SensitiveAccessRequest, ShippingCompany, VesselRoleClaim
+    from app.db.models.vendor_profile import VendorProfile
+    from app.services import company_sensitive_access, data_deletion, vendor_verification
+    from app.services.booking_service import get_dashboard_metrics, record_port_filter
+
+    def count(model, *conditions):
+        return db.query(func.count(model.id)).filter(*conditions).scalar()
+
+    def at_port(model, text_column):
+        return [record_port_filter(db, model, text_column, port_id)] if port_id else []
+
+    claims = count(VesselRoleClaim, VesselRoleClaim.status.in_(("SUBMITTED", "UNDER_REVIEW", "MORE_EVIDENCE")),
+                   VesselRoleClaim.revoked_at.is_(None))
+    profile_requests = db.query(func.count(ProviderProfileRequest.id)).filter(ProviderProfileRequest.status == "OPEN")
+    if port_id:
+        profile_requests = profile_requests.join(
+            AggregatorProfile, AggregatorProfile.id == ProviderProfileRequest.provider_id
+        ).filter(AggregatorProfile.operating_port_id == port_id)
+    result = {
+        "sos-alerts": count(CrewSos, CrewSos.status == "ACTIVE", *at_port(CrewSos, CrewSos.port_name)),
+        "incidents": count(Incident, Incident.status == IncidentStatus.ACTIVE, *at_port(Incident, Incident.port_name)),
+        "bookings": get_dashboard_metrics(db, port_id=port_id)["pending_provider_response"],
+        "fleet-providers": profile_requests.scalar(),
+        "identity-conflicts": count(CrewIdentityConflictRecord, CrewIdentityConflictRecord.status == "OPEN"),
+        "fleet-change-review": claims + count(CompanyFleetChange, CompanyFleetChange.status == "REQUESTED"),
+        "disclosure-review": count(CompanyDisclosureRequest, CompanyDisclosureRequest.status == "REQUESTED"),
+        "company-review": count(ShippingCompany, ShippingCompany.status == "PENDING_VERIFICATION") + count(
+            SensitiveAccessRequest, SensitiveAccessRequest.status.in_(company_sensitive_access.OPEN_STATUSES)),
+        "vendor-review": count(VendorProfile, or_(
+            VendorProfile.verification_status.is_(None),
+            VendorProfile.verification_status.in_((vendor_verification.PENDING, vendor_verification.UNDER_REVIEW)))),
+        "data-deletion": count(DataDeletionRequest, DataDeletionRequest.status.in_(
+            data_deletion.OPEN_STATUSES + ("APPROVED",))),
+        "contact-messages": count(ContactMessage, ContactMessage.id > contact_after),
+    }
+    if inspect(db.get_bind()).has_table("supplies_orders"):
+        result["supplies"] = db.execute(text(
+            "SELECT count(*) FROM supplies_orders WHERE NOT delivered AND resolution IS NULL"
+            " AND (:port IS NULL OR port_id = CAST(:port AS integer))"), {"port": port_id}).scalar()
+    return {"counts": result, "contact_latest": db.query(func.max(ContactMessage.id)).scalar() or 0}

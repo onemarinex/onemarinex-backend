@@ -180,11 +180,13 @@ def send_password_reset_code(*, to: str, name: Optional[str], code: str) -> bool
 
 
 def send_driver_setup_code(*, to: str, name: Optional[str], code: str, hours: int) -> bool:
+    from app.core.config import settings
+
     body = (
         f"Hi {name or 'there'},\n\n"
         "Your transport provider has set up (or reset) your HeyPorts driver account.\n\n"
         f"Your one-time setup code is: {code}\n\n"
-        "Open the HeyPorts login page, choose \"Driver setup code?\", and "
+        f"Open {settings.APP_PUBLIC_BASE_URL.rstrip('/')}/driver-setup, enter this email address and the code, and "
         f"choose your own password. The code works once and expires in {hours} hours.\n\n"
         "— HeyPorts"
     )

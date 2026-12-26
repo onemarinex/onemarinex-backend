@@ -39,6 +39,9 @@ def _issue_setup_code(db: Session, driver: Driver) -> bool:
     """Replace any earlier code with a fresh single-use one and email it.
     The code is stored hashed and never returned in a response."""
     db.query(PasswordReset).filter(PasswordReset.driver_id == driver.id).delete()
+    if not driver.email:
+        db.commit()
+        return False
     code = f"{secrets.randbelow(1_000_000):06d}"
     db.add(PasswordReset(
         driver_id=driver.id,
@@ -87,10 +90,12 @@ def _with_setup_status(db: Session, drivers: List[Driver]) -> List[Driver]:
     for d in drivers:
         if d.id not in pending:
             d.setup_status = None
+        elif d.hashed_password:
+            d.setup_status = "temporary_password"
         elif d.id in codes:
             d.setup_status = "code_sent" if codes[d.id] >= now else "code_expired"
         else:
-            d.setup_status = "email_failed" if d.hashed_password is None else "temporary_password"
+            d.setup_status = "email_failed"
     return with_review_counts(db, drivers)
 
 class DriverBase(BaseModel):
@@ -104,8 +109,8 @@ class DriverBase(BaseModel):
     profile_image: Optional[str] = None
 
 class DriverCreate(DriverBase):
-    # No password: the driver chooses one with an emailed single-use code (F09-04 / PD-02).
-    email: str = Field(..., min_length=3, pattern=r"^[^@\s]+@[^@\s]+$")
+    # Many drivers have no usable email; without one they sign in with their Driver ID.
+    email: Optional[str] = Field(None, min_length=3, pattern=r"^[^@\s]+@[^@\s]+$")
 
 class DriverResponse(DriverBase):
     id: int
@@ -156,6 +161,7 @@ async def get_drivers(
 
 class DriverCreated(DriverResponse):
     email_sent: bool
+    temporary_password: str  # shown once to the provider, who hands it to the driver
 
 
 @router.post("/", response_model=DriverCreated)
@@ -167,7 +173,9 @@ async def create_driver(
     aggregator = _active_provider(db, current_user)
 
     driver_data = driver_in.model_dump()
-    driver_data["email"] = _claim_driver_email(db, driver_data["email"])
+    if driver_data["email"]:
+        driver_data["email"] = _claim_driver_email(db, driver_data["email"])
+    temporary_password = secrets.token_urlsafe(9)
 
     if driver_data.get("vehicle_type"):
         vehicle_category = (
@@ -190,7 +198,7 @@ async def create_driver(
     
     driver = Driver(
         **driver_data,
-        hashed_password=None,  # no usable password until the driver enrolls
+        hashed_password=get_password_hash(temporary_password),
         aggregator_id=aggregator.id,
         is_temp_password=1
     )
@@ -203,7 +211,8 @@ async def create_driver(
     db.flush()
     email_sent = _issue_setup_code(db, driver)
     _with_setup_status(db, [driver])
-    return DriverCreated(**DriverResponse.model_validate(driver).model_dump(), email_sent=email_sent)
+    return DriverCreated(**DriverResponse.model_validate(driver).model_dump(), email_sent=email_sent,
+                         temporary_password=temporary_password)
 
 class DriverLoginIn(BaseModel):
     email: str
@@ -287,6 +296,7 @@ async def update_password(
 
     current_driver.hashed_password = get_password_hash(body.new_password)
     current_driver.is_temp_password = 0
+    db.query(PasswordReset).filter(PasswordReset.driver_id == current_driver.id).delete()
     revoke_other_sessions(db, current_driver.id, "driver", authorization)
     db.commit()
     return {"message": "Password updated successfully"}
@@ -621,15 +631,16 @@ async def reset_driver_password(
     if driver.status == RETIRED:
         raise HTTPException(status_code=409, detail="Driver is retired")
 
-    if not driver.email:
-        raise HTTPException(status_code=400, detail="Add the driver's email before resetting access")
-
     # Any provider-chosen value in the body is ignored; the old password and every session stop working.
-    driver.hashed_password = None
+    temporary_password = secrets.token_urlsafe(9)
+    driver.hashed_password = get_password_hash(temporary_password)
+    record_success(driver, fields=AUTH)  # the lockout guarded the old password
+    if not driver.hpid:
+        driver.hpid = f"HPID-D-{uuid.uuid4().hex[:6].upper()}"
     revoke_all_sessions(db, driver.id, "driver")
     driver.is_temp_password = 1
     driver.is_reset_requested = 0
 
     email_sent = _issue_setup_code(db, driver)
-    message = "A one-time setup code was emailed to the driver." if email_sent else "Access reset, but the setup email could not be sent. Try again shortly."
-    return {"message": message, "email_sent": email_sent}
+    return {"message": "Access reset. Give the driver this temporary password.", "email_sent": email_sent,
+            "sign_in_name": driver.email or driver.hpid, "temporary_password": temporary_password}

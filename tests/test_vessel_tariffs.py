@@ -20,7 +20,7 @@ def api():
     engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
     Port.__table__.create(engine)
     for table in list(Port.metadata.tables.values()):
-        if table.name.startswith("pricing_") or table.name == "port_class_pricing":
+        if table.name.startswith("pricing_") or table.name in ("port_class_pricing", "port_cab_services"):
             table.create(engine)
     with Session(engine) as db:
         for i in (1, 2):

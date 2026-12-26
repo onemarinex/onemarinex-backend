@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
+from app.services import cab_services
 from app.api.v1 import routes_crew
 from app.services.port_time import (
     port_clock_snapshot,
@@ -152,8 +153,9 @@ class PickupAvailabilityTests(unittest.TestCase):
             patch.object(
                 routes_crew,
                 "resolve_port_for_pricing",
-                return_value=SimpleNamespace(name=port_name),
+                return_value=SimpleNamespace(id=1, name=port_name),
             ),
+            patch.object(routes_crew, "port_services", return_value=cab_services.DEFAULTS),
         ):
             return routes_crew._pickup_availability(
                 object(), "port_visakhapatnam", scheduled_time, trip_type, direction

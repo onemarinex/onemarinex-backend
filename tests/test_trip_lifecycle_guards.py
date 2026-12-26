@@ -392,7 +392,8 @@ def test_unverified_bearer_contains_only_generic_verification_fields(db, world):
     link = _return_link(db, world)
     link.otp_verified_at = None
     result = serialize_magic_link_bearer_payload(link)
-    assert set(result) == {"otp_verified", "status", "branding", "description", "instruction"}
+    assert set(result) == {"otp_verified", "status", "branding", "description", "instruction",
+                           "port_timezone", "pickup_stop"}
     assert result["status"] == "verification_required"
 
 

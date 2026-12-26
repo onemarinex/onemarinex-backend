@@ -283,7 +283,7 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         self.assertEqual(result.average_duration_minutes, 150)
 
     def test_a_crew_member_on_two_trips_counts_their_whole_time_once(self):
-        """The same person out twice is one head, with both stretches summed.
+        """The same person out twice is two journeys, with both stretches summed.
 
         Their four hours ashore are four hours, not two trips of two averaged
         back down — and the gap they spent aboard between the two is not leave.
@@ -294,7 +294,7 @@ class ShoreLeaveAverageTests(unittest.TestCase):
 
         result = self.report()
 
-        self.assertEqual(result.crew_went_ashore, 1)
+        self.assertEqual(result.crew_went_ashore, 2)
         self.assertEqual(result.average_duration_minutes, 240)
 
     def test_crew_still_ashore_are_left_out_of_the_average(self):
@@ -386,7 +386,7 @@ class ShoreLeaveAverageTests(unittest.TestCase):
 
         result = self.report()
 
-        self.assertEqual(result.crew_went_ashore, 1)
+        self.assertEqual(result.crew_went_ashore, 2)
         # Two hours and 21 minutes ashore, not the 12h 21m envelope.
         self.assertEqual(result.average_duration_minutes, 141)
 
@@ -669,10 +669,9 @@ class ResolvedSafetyRecordTests(ShoreLeaveAverageTests):
 
 
 class SeatsTakenTests(ShoreLeaveAverageTests):
-    """Anonymous seats never create named crew movement.
+    """The booked passenger quantity counts, named or not (owner, 25 Dec 2026).
 
-    Capacity can exceed the named passengers. Only crew resolved on this call
-    contribute to shore-leave counts, returns, utilisation and duration.
+    Average time ashore still comes from crew resolved on this call.
     """
 
     def test_a_four_seat_cab_puts_four_ashore(self):
@@ -682,7 +681,7 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         result = self.report()
 
-        self.assertEqual(result.crew_went_ashore, 1)
+        self.assertEqual(result.crew_went_ashore, 4)
 
     def test_the_unnamed_seats_come_back_when_the_trip_completes(self):
         booker = self.crew()
@@ -691,12 +690,12 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         result = self.report()
 
-        self.assertEqual(result.returned_safely, 1)
+        self.assertEqual(result.returned_safely, 4)
         self.assertEqual(result.still_ashore, 0)
         self.assertTrue(result.all_returned)
 
     def test_the_kr_and_sons_shape(self):
-        """Two named bookers on a 24-crew ship stay two named movements."""
+        """Two cabs of four on a 24-crew ship are eight passenger journeys."""
         for _ in range(2):
             self.trip_for(self.crew(), started=_at(10), completed=_at(13), seats=4)
         for _ in range(22):
@@ -705,10 +704,10 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
         result = self.report()
 
         self.assertEqual(result.crew_onboard, 24)
-        self.assertEqual(result.crew_went_ashore, 2)
-        self.assertEqual(result.returned_safely, 2)
+        self.assertEqual(result.crew_went_ashore, 8)
+        self.assertEqual(result.returned_safely, 8)
         self.assertEqual(result.completed_trips, 2)
-        self.assertEqual(result.shore_leave_utilisation_pct, 8)
+        self.assertEqual(result.shore_leave_utilisation_pct, 33)
 
     def test_seats_carry_the_trips_own_time_into_the_average(self):
         """The named booker's two-hour journey is not multiplied by capacity."""
@@ -731,7 +730,7 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         result = self.report()
 
-        self.assertEqual(result.crew_went_ashore, 1)
+        self.assertEqual(result.crew_went_ashore, 3)
         self.assertEqual(result.still_ashore, 1)
         self.assertFalse(result.all_returned)
 
@@ -764,7 +763,7 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         result = self.report()
 
-        self.assertEqual(result.returned_safely, 1)
+        self.assertEqual(result.returned_safely, 3)
         self.assertEqual(result.still_ashore, 0)
         self.assertTrue(result.all_returned)
 
@@ -809,8 +808,8 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         self.assertEqual(result.crew_went_ashore, 4)
 
-    def test_utilisation_never_exceeds_the_whole_crew(self):
-        """Repeated bookings do not turn one identified crew member into extra people."""
+    def test_repeat_journeys_can_exceed_the_crew(self):
+        """Journeys are counted, so repeat trips can take utilisation past 100%."""
         booker = self.crew()
 
         self.trip_for(booker, started=_at(8), completed=_at(9), seats=4)
@@ -818,8 +817,8 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         result = self.report()
 
-        self.assertEqual(result.crew_went_ashore, 1)
-        self.assertEqual(result.shore_leave_utilisation_pct, 100)
+        self.assertEqual(result.crew_went_ashore, 8)
+        self.assertEqual(result.shore_leave_utilisation_pct, 800)
 
 
 if __name__ == "__main__":

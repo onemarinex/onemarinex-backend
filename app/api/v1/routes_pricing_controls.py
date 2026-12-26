@@ -24,11 +24,13 @@ from app.db.models.pricing_controls import (
 )
 from app.db.models.user import User
 from app.db.session import get_db
+from app.db.models.book_a_cab import PortCabService
+from app.services.cab_services import BOOK_A_CAB, BOOK_A_CAB_MINUTES, port_services
 
 router = APIRouter()
 
 PROVIDER_TYPES = ["partner_drivers", "aggregators"]
-SUPPORTED_RIDE_TYPE_CODES = ["coordinated_transfer", "package_trip"]
+SUPPORTED_RIDE_TYPE_CODES = ["coordinated_transfer", "package_trip", "book_a_cab"]
 
 DEFAULT_RIDE_TYPES = [
     {
@@ -50,6 +52,16 @@ DEFAULT_RIDE_TYPES = [
         "supports_adjustments": True,
         "is_active": True,
         "sort_order": 2,
+    },
+    {
+        "code": BOOK_A_CAB,
+        "name": "Book a Cab",
+        "description": "First five hours, then each started hour.",
+        "pricing_mode": "package",
+        "supports_duration": True,
+        "supports_adjustments": True,
+        "is_active": True,
+        "sort_order": 3,
     },
 ]
 
@@ -327,6 +339,12 @@ def ensure_default_catalog(db: Session, port_id: int) -> None:
             )
             created = True
 
+    cab_ride = get_ride_type_or_404(db, BOOK_A_CAB)
+    if not db.query(PricingDuration).filter_by(port_id=port_id, ride_type_id=cab_ride.id).count():
+        db.add(PricingDuration(port_id=port_id, ride_type_id=cab_ride.id, name="First 5 Hours",
+                               duration_minutes=BOOK_A_CAB_MINUTES, is_active=True, sort_order=1))
+        created = True
+
     existing_durations = (
         db.query(PricingDuration)
         .filter(
@@ -548,6 +566,7 @@ def get_pricing_bootstrap(
 
     return {
         "provider_types": PROVIDER_TYPES,
+        "services": port_services(db, port_id),
         "ride_types": [serialize_model(item) for item in ride_types],
         "vehicle_categories": [serialize_model(item) for item in vehicle_categories],
         "durations": [serialize_model(item) for item in durations],
@@ -557,6 +576,27 @@ def get_pricing_bootstrap(
         "duration_visibility": [serialize_model(item) for item in duration_visibility],
         "vehicle_visibility": [serialize_model(item) for item in vehicle_visibility],
     }
+
+
+class CabServiceIn(BaseModel):
+    code: Literal["book_a_cab", "coordinated_transfer", "package_trip"]
+    enabled: bool
+
+
+@router.put("/pricing-controls/services/{port_id}")
+def set_cab_service(port_id: int, payload: CabServiceIn, db: Session = Depends(get_db),
+                    current_user: User = Depends(get_current_user)):
+    """Show or hide one crew ride service at this port. Rates and existing bookings are untouched."""
+    verify_superadmin(current_user)
+    get_port_or_404(db, port_id)
+    before = port_services(db, port_id)
+    db.merge(PortCabService(port_id=port_id, code=payload.code, enabled=payload.enabled))
+    db.flush()
+    after = port_services(db, port_id)
+    log_audit(db, entity_type="cab_service", entity_id=port_id, action="update", current_user=current_user,
+              previous_values=before, current_values=after, port_id=port_id)
+    db.commit()
+    return after
 
 
 @router.get("/pricing-controls/vehicle-categories")

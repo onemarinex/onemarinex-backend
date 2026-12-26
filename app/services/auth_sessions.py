@@ -26,7 +26,7 @@ def _hash(token):
 def _tokens(session, subject, now):
     # F05-01/F09-01: the signed claims name the principal kind and immutable id, not just an email.
     kind = "driver" if session.driver_id is not None else "user"
-    claims = {"sub": subject, "sid": session.id, "pk": kind, "pid": session.driver_id if kind == "driver" else session.user_id}
+    claims = {"sub": subject or "", "sid": session.id, "pk": kind, "pid": session.driver_id if kind == "driver" else session.user_id}
     access = jwt.encode({**claims, "type": "access", "exp": min(_utc(session.expires_at), now + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES))}, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     refresh = jwt.encode({**claims, "type": "refresh", "exp": _utc(session.expires_at), "jti": secrets.token_urlsafe(32)}, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
     session.refresh_hash = _hash(refresh)
@@ -76,7 +76,7 @@ def resolve_session(db, token, kind, token_type="access", *, lock=False, require
         return None
     model = User if kind == "user" else Driver
     principal = db.query(model).filter(model.id == principal_id).populate_existing().first()
-    if principal is None or principal.email != claims.get("sub"):
+    if principal is None or (principal.email or "") != claims.get("sub"):
         return None
     if kind == "user" and require_active:
         require_active_account(db, principal)

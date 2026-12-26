@@ -42,6 +42,7 @@ class TripDetailsOut(BaseModel):
     vehicle_name: str
     estimated_price: float
     final_fare: Optional[float] = None
+    fare_breakdown: Optional[dict] = None
     # Present so the agent's Trips table can carry the same columns as the
     # superadmin bookings page.
     port: Optional[str] = None
@@ -171,7 +172,8 @@ def get_trip_monitoring(
     ).all()
     rows = note("trip_monitoring", rows, page_offset, page_limit, label="Trips")
 
-    from app.services.booking_service import frozen_port_timezone
+    from app.services.booking_service import fare_breakdowns, frozen_port_timezone
+    breakdowns = fare_breakdowns(db, [row.id for row in rows])
 
     ongoing = []
     requested = []
@@ -220,6 +222,7 @@ def get_trip_monitoring(
             vehicle_name=row.vehicle_name,
             estimated_price=float(row.estimated_price) if row.estimated_price else 0,
             final_fare=float(row.final_fare) if row.final_fare is not None else None,
+            fare_breakdown=breakdowns.get(row.id),
             driver_name=row.driver_name,
             driver_phone=row.driver_phone,
             driver_plate=row.driver_plate,

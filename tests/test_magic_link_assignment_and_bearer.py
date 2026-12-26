@@ -160,7 +160,10 @@ def _payload_link(db, world, otp_verified):
 
 def test_pre_otp_payload_is_minimal(db, world):
     payload = mls.serialize_magic_link_bearer_payload(_payload_link(db, world, False))
-    assert set(payload) == {"branding", "description", "instruction", "status", "otp_verified"}
+    # Owner decision 25 Dec 2026: the driver marks pickup before the OTP, so only that stop is shown.
+    assert set(payload) == {"branding", "description", "instruction", "status", "otp_verified",
+                            "port_timezone", "pickup_stop"}
+    assert payload["pickup_stop"] is None or set(payload["pickup_stop"]) == {"id", "name", "address", "reached", "reached_at"}
     assert payload["status"] == "verification_required"
     assert payload["otp_verified"] is False
 

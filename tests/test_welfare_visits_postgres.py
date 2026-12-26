@@ -80,6 +80,7 @@ def pg(monkeypatch):
         app.dependency_overrides[get_db] = db_session
         app.dependency_overrides[get_current_user] = actor
         monkeypatch.setattr(settings, 'WELFARE_VISITS_ENABLED', True)
+        monkeypatch.setattr(routes, 'welfare_qr_enabled', lambda db, port_id: True)
         yield app, engine
     finally:
         if engine is not None:

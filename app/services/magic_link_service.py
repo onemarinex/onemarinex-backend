@@ -23,6 +23,12 @@ def _split_compound_stop_parts(name: str, address: str) -> List[str]:
 
 
 def _default_itinerary_stops(booking: CabBooking) -> List[Dict[str, Any]]:
+    # Book a Cab has no destination: the cab stays with the crew and comes back.
+    return [stop for stop in _booked_stops(booking)
+            if stop["type"] != "drop" or getattr(booking, "trip_type", None) != "book_a_cab"]
+
+
+def _booked_stops(booking: CabBooking) -> List[Dict[str, Any]]:
     return [
         {
             "id": "pickup",
@@ -353,7 +359,7 @@ def _stop_reach_lookup(magic_link: DriverMagicLink) -> Dict[str, DriverMagicLink
 
 
 def serialize_magic_link_public_payload(magic_link: DriverMagicLink) -> Dict[str, Any]:
-    from app.services.booking_service import _booking_port_timezone
+    from app.services.booking_service import _booking_port_timezone, fare_breakdown
 
     booking = magic_link.booking
     if not booking:
@@ -398,6 +404,7 @@ def serialize_magic_link_public_payload(magic_link: DriverMagicLink) -> Dict[str
             "estimated_price": float(booking.estimated_price) if booking.estimated_price else None,
             # PD-05 Final Fare to Collect, set once at the first port return.
             "final_fare": float(booking.final_fare) if getattr(booking, "final_fare", None) is not None else None,
+            "breakdown": fare_breakdown(booking),
             "distance_km": float(booking.distance_km) if booking.distance_km else None,
             "vehicle_type": enum_or_value(booking.vehicle_type),
             "vehicle_name": booking.vehicle_name,
@@ -454,10 +461,11 @@ def serialize_magic_link_public_payload(magic_link: DriverMagicLink) -> Dict[str
 
 
 def serialize_magic_link_bearer_payload(magic_link: DriverMagicLink) -> Dict[str, Any]:
-    """Only generic verification content is public before crew OTP verification.
+    """Before crew OTP verification the bearer sees only the pickup stop.
 
-    Staff views use the full payload directly. The bearer receives trip
-    identifiers, locations, people and fares after OTP verification.
+    The driver records arrival there before the crew hand over the OTP (owner
+    decision, 25 Dec 2026). Trip identifiers, people, other stops and fares
+    follow after verification. Staff views use the full payload directly.
     """
     full = serialize_magic_link_public_payload(magic_link)
     if full["otp_verified"]:
@@ -468,6 +476,10 @@ def serialize_magic_link_bearer_payload(magic_link: DriverMagicLink) -> Dict[str
         "branding": "HeyPorts",
         "description": "Secure driver trip access",
         "instruction": "Enter the crew-provided OTP to view this trip.",
+        "port_timezone": full["port_timezone"],
+        "pickup_stop": next(
+            ({key: stop[key] for key in ("id", "name", "address", "reached", "reached_at")}
+             for stop in full["itinerary"] if str(stop["type"] or "").strip().lower() == "pickup"), None),
     }
 
 

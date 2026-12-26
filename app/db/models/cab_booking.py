@@ -109,7 +109,7 @@ class CabBooking(Base):
     distance_km = Column(Float, nullable=False)
 
     ride_type = Column(SQLEnum(RideType), nullable=True)
-    # "package_trip" or "coordinated_transfer" — distinguishes the two booking
+    # "package_trip", "coordinated_transfer" or "book_a_cab" — distinguishes the booking
     # flows for WhatsApp template selection (independent of ride_type, which
     # is about the fulfilling provider, not the trip shape).
     trip_type = Column(String(32), nullable=True)
@@ -198,6 +198,8 @@ class CabBooking(Base):
         uselist=False,
         cascade="all, delete-orphan",
     )
+
+    expenses = relationship("TripExpense", cascade="all, delete-orphan", order_by="TripExpense.id")
 
     reviews = relationship(
         "BookingReview",

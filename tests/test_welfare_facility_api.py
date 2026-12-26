@@ -43,7 +43,6 @@ def test_draft_evidence_verification_publication_and_edit_invalidation(api):
     facility_id = created.json()["id"]
     assert created.json()["publication_state"] == "DRAFT"
     assert created.json()["verification_state"] == "UNVERIFIED"
-    assert client.post(f"/facilities/{facility_id}/publish", json={"confirm_publish": True}).status_code == 422
     assert client.post(f"/facilities/{facility_id}/evidence", json={"kind": "DOCUMENT", "storage_reference": "http://example.org/document", "source_reference": "https://example.org/source"}).status_code == 422
     evidence = client.post(f"/facilities/{facility_id}/evidence", json={"kind": "DOCUMENT", "storage_reference": "https://example.org/document", "source_reference": "https://example.org/source"})
     assert evidence.status_code == 201
@@ -59,9 +58,13 @@ def test_draft_evidence_verification_publication_and_edit_invalidation(api):
     assert client.post(f"/facilities/{facility_id}/withdraw", json={"confirm_withdraw": True, "reason": "Correct address"}).status_code == 200
     edited = client.put(f"/facilities/{facility_id}", json={**body, "address": "Updated"})
     assert edited.json()["verification_state"] == "UNVERIFIED"
-    assert client.post(f"/facilities/{facility_id}/publish", json={"confirm_publish": True}).status_code == 422
+    # Routine publication needs no evidence, but never claims verification.
+    republished = client.post(f"/facilities/{facility_id}/publish", json={"confirm_publish": True})
+    assert (republished.json()["publication_state"], republished.json()["verification_state"]) == ("PUBLISHED", "UNVERIFIED")
+    unlinked = client.post("/facilities", json={**body, "port_links": []}).json()["id"]
+    assert client.post(f"/facilities/{unlinked}/publish", json={"confirm_publish": True}).status_code == 422
     actions = [event["action"] for event in client.get(f"/facilities/{facility_id}/audit").json()]
-    assert actions == ["CREATE_DRAFT", "ADD_EVIDENCE", "VERIFY_INFORMATION", "PUBLISH", "WITHDRAW", "UPDATE_DRAFT"]
+    assert actions == ["CREATE_DRAFT", "ADD_EVIDENCE", "VERIFY_INFORMATION", "PUBLISH", "WITHDRAW", "UPDATE_DRAFT", "PUBLISH"]
     assert client.get(f"/facilities/{facility_id}/audit").json()[4]["reason"] == "Correct address"
 
 
@@ -243,7 +246,7 @@ def test_crew_directory_only_projects_public_fields_at_its_assigned_port(api, mo
     assert "secret" not in response.text and "operator" not in response.text
     assert "tariff" not in response.text and "source_reference" not in response.text
     facilities = response.json()["facilities"]
-    assert {f["name"] for f in facilities} == {"Published", "Partner verified"}
+    assert {f["name"] for f in facilities} == {"Published", "Partner verified", "Unverified"}
     published = next(f for f in facilities if f["name"] == "Published")
     assert published["public_image_urls"] == ["https://example.org/public.jpg"]
     assert [l["terminal"] for l in published["port_links"]] == ["Gate A"]

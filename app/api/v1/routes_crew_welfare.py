@@ -1,4 +1,4 @@
-"""Crew-facing directory drawn from the verified institutional registry."""
+"""Crew-facing directory of the facilities a Super Admin has published."""
 from datetime import datetime, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -71,7 +71,6 @@ def directory(response: Response, crew_assignment_id: Optional[int] = None,
     ).join(Link, Link.facility_id == Facility.id).filter(
         Link.port_id == port.id,
         Facility.publication_state == "PUBLISHED",
-        Facility.verification_state.in_(("HEYPORTS_VERIFIED", "SWFS_VERIFIED")),
         Facility.archived_at.is_(None),
     ).order_by(Facility.canonical_name, Facility.id, Link.id)
     facilities = {}

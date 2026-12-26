@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, func, cast, String
+from sqlalchemy import and_, or_, false, func, cast, String
 from sqlalchemy.orm import Session, joinedload
 
 from app.db.models.aggregator_profile import AggregatorProfile
@@ -483,7 +483,8 @@ def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> 
         "id": booking.id,
         "booking_id": booking.booking_id,
         "ride_type": booking.ride_type.value if booking.ride_type else None,
-        "ride_type_label": RIDE_TYPE_LABELS.get(booking.ride_type)
+        "ride_type_label": "Book a Cab" if getattr(booking, "trip_type", None) == "book_a_cab"
+        else RIDE_TYPE_LABELS.get(booking.ride_type)
         if booking.ride_type
         else None,
         "port": booking.port,
@@ -517,6 +518,8 @@ def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> 
            if viewer and viewer.role in ("aggregator", "superadmin") else {}),
         "estimated_price": float(booking.estimated_price),
         "final_fare": float(booking.final_fare) if booking.final_fare is not None else None,
+        "trip_type": getattr(booking, "trip_type", None),
+        "fare_breakdown": fare_breakdown(booking),
         "num_passengers": booking.num_passengers,
         "status": booking.status.value,
         "status_label": STATUS_LABELS.get(booking.status, booking.status.value),
@@ -1036,7 +1039,7 @@ def package_final_fare(snapshot: Optional[Dict[str, Any]], started_at: Optional[
     """
     from decimal import Decimal, ROUND_HALF_UP
 
-    if not isinstance(snapshot, dict) or snapshot.get("trip_type") != "package_trip":
+    if not isinstance(snapshot, dict) or snapshot.get("trip_type") not in ("package_trip", "book_a_cab"):
         return None
     started, returned = _as_utc(started_at), _as_utc(returned_at)
     if started is None or returned is None:
@@ -1053,12 +1056,63 @@ def package_final_fare(snapshot: Optional[Dict[str, Any]], started_at: Optional[
 
 
 def finalize_fare(booking: CabBooking, returned_at: Optional[datetime]) -> None:
-    """Compute and persist the final fare once; a later return never changes it. Caller holds the row lock."""
-    if booking.final_fare is not None:
+    """Compute and persist the final fare once; a later return never changes it. Caller holds the row lock.
+
+    A Book a Cab fare also carries its tolls and parking, so it is worked out
+    again when an expense is added or reviewed, always to the first return.
+    """
+    is_cab = getattr(booking, "trip_type", None) == "book_a_cab"
+    if booking.final_fare is not None and not is_cab:
         return
-    fare = package_final_fare(booking.quote_snapshot, booking.trip_started_at or booking.started_at, returned_at)
+    fare = package_final_fare(booking.quote_snapshot, booking.trip_started_at or booking.started_at,
+                              (booking.final_return_at if is_cab else None) or returned_at)
     if fare is not None:
-        booking.final_fare = fare
+        booking.final_fare = fare + (sum(map(charged_amount, booking.expenses)) if is_cab else 0)
+
+
+def charged_amount(expense):
+    return expense.amount if expense.approved_amount is None else expense.approved_amount
+
+
+def fare_breakdown(booking) -> Optional[Dict[str, Any]]:
+    """Book a Cab's itemised fare from its frozen tariff; None for every other service."""
+    snapshot = getattr(booking, "quote_snapshot", None)
+    if getattr(booking, "trip_type", None) != "book_a_cab" or not isinstance(snapshot, dict):
+        return None
+    from app.services import storage
+
+    minimum, rate = float(snapshot["quoted_price"]), float(snapshot["extra_hour_rate"])
+    started, returned = _as_utc(booking.trip_started_at or booking.started_at), _as_utc(booking.final_return_at)
+    metered = package_final_fare(snapshot, started, returned)
+    extra = float(metered) - minimum if metered is not None else None
+    totals = {kind: float(sum(charged_amount(e) for e in booking.expenses if e.kind == kind))
+              for kind in ("TOLL", "PARKING")}
+    return {
+        "minimum_fare": minimum,
+        "included_minutes": snapshot["included_minutes"],
+        "extra_hour_rate": rate,
+        "actual_minutes": int((returned - started).total_seconds() // 60) if started and returned else None,
+        "extra_hours": round(extra / rate) if extra and rate else 0 if extra is not None else None,
+        "extra_hours_charge": extra,
+        "toll_charges": totals["TOLL"],
+        "parking_charges": totals["PARKING"],
+        "final_fare": float(booking.final_fare) if booking.final_fare is not None else None,
+        "expenses": [{
+            "id": e.id, "kind": e.kind, "amount": float(e.amount), "remarks": e.remarks,
+            "receipt_url": storage.resolve(e.receipt_ref) if e.receipt_ref else None, "created_at": e.created_at,
+            "approved_amount": float(e.approved_amount) if e.approved_amount is not None else None,
+            "review_note": e.review_note,
+        } for e in booking.expenses],
+    }
+
+
+def fare_breakdowns(db: Session, booking_ids) -> Dict[int, Dict[str, Any]]:
+    """The same breakdown for list screens that read columns instead of bookings."""
+    from sqlalchemy.orm import selectinload
+
+    rows = db.query(CabBooking).options(selectinload(CabBooking.expenses)).filter(
+        CabBooking.id.in_(list(booking_ids)), CabBooking.trip_type == "book_a_cab")
+    return {row.id: fare_breakdown(row) for row in rows}
 
 
 def trip_end_stop(magic_link: DriverMagicLink, booking: CabBooking) -> Dict[str, Any]:
@@ -1280,12 +1334,50 @@ def list_bookings_for_user(
     return query.order_by(CabBooking.created_at.desc(), CabBooking.id.desc()).all()
 
 
+def port_text_filter(db: Session, column, port: Port):
+    """Rows whose stored port text is any spelling of this port's code or name."""
+    from app.services.port_identity import canonical_port_key
+
+    keys = {port.canonical_key, canonical_port_key(port.code), canonical_port_key(port.name)} - {None, ""}
+    return column.in_([
+        text for (text,) in db.query(column).filter(column.isnot(None)).distinct()
+        if canonical_port_key(text) in keys or text.strip() == str(port.id)
+    ])
+
+
+def record_port_filter(db: Session, model, port_text, port_id: int):
+    """One port's records, for any table stamped with a port, a call and port text.
+
+    The port recorded on the record decides, then its vessel call's port, so
+    history stays put when the crew member joins another ship. Older rows with
+    neither fall back to the port text they stored.
+    """
+    from app.db.models.vessel_call import VesselCall
+
+    port = db.query(Port).filter(Port.id == port_id).first()
+    if port is None:
+        return false()
+    known = db.query(VesselCall.id).filter(VesselCall.port_id.isnot(None))
+    return or_(
+        model.port_id == port_id,
+        and_(model.port_id.is_(None), model.vessel_call_id.in_(known.filter(VesselCall.port_id == port_id))),
+        and_(
+            model.port_id.is_(None),
+            or_(model.vessel_call_id.is_(None), model.vessel_call_id.notin_(known)),
+            port_text_filter(db, port_text, port),
+        ),
+    )
+
+
+def booking_port_filter(db: Session, port_id: int):
+    """Every Super Admin view of one port's cab bookings filters through this."""
+    return record_port_filter(db, CabBooking, CabBooking.port, port_id)
+
+
 def get_dashboard_metrics(db: Session, port_id: Optional[int] = None) -> Dict[str, int]:
     query = db.query(CabBooking)
     if port_id:
-        port_obj = db.query(Port).filter(Port.id == port_id).first()
-        if port_obj:
-            query = query.filter(CabBooking.port.ilike(f"%{port_obj.name}%"))
+        query = query.filter(booking_port_filter(db, port_id))
 
     return {
         "pending_provider_response": query.filter(

@@ -12,7 +12,7 @@ from fastapi import (
     Response,
 )
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import case, func
+from sqlalchemy import case, func, or_
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
@@ -149,6 +149,10 @@ class LoginIn(BaseModel):
     password: str
 
 
+class UnifiedLoginIn(LoginIn):
+    email: str = Field(max_length=255)  # or a driver's HPID-D- number
+
+
 # Unified auth response for both signup & login
 class AuthOut(BaseModel):
     access_token: str
@@ -262,7 +266,7 @@ def login(body: LoginIn, db: Session = Depends(get_db)):
     )
 
 @router.post("/login-unified")
-def login_unified(body: LoginIn, db: Session = Depends(get_db)):
+def login_unified(body: UnifiedLoginIn, db: Session = Depends(get_db)):
     """The one sign-in for every role: checks the users table, then drivers."""
     from app.db.models.driver import RETIRED, Driver
 
@@ -270,7 +274,7 @@ def login_unified(body: LoginIn, db: Session = Depends(get_db)):
 
     # First, check the users table (crew, agent, aggregator, superadmin)
     user = db.query(User).filter(User.email == email).with_for_update().first()
-    driver = (db.query(Driver).filter(func.lower(Driver.email) == email)
+    driver = (db.query(Driver).filter(or_(func.lower(Driver.email) == email, func.lower(Driver.hpid) == email))
               .order_by(case((Driver.status == RETIRED, 1), else_=0), Driver.id.desc()).with_for_update().first())
     # An email can belong to both a user and a driver. The driver's own correct
     # password must not count as a failed attempt against the user account.
@@ -294,7 +298,7 @@ def login_unified(body: LoginIn, db: Session = Depends(get_db)):
             raise HTTPException(status_code=403, detail="Driver account retired")
         token, refresh_token = create_session(db, driver, "driver")
         db.commit()
-        record_login(db, role="driver", email=driver.email, driver_id=driver.id)
+        record_login(db, role="driver", email=driver.email or driver.hpid, driver_id=driver.id)
         return {
             "access_token": token,
             "refresh_token": refresh_token,

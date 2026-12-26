@@ -3,7 +3,7 @@
 ## PR #98 release order
 
 **Hold both drafts.** Main deploys automatically. The December 20 read-only
-check found no pre-deploy job and a ledger 58 revisions behind the candidate.
+check found no pre-deploy job and a ledger 60 revisions behind the candidate.
 A healthy process can still have a stale ledger. This plan changes no app settings.
 
 1. Follow [the rollout checks](#before-any-rollout) on a complete, sanitized
@@ -16,7 +16,7 @@ A healthy process can still have a stale ledger. This plan changes no app settin
    web service's database binding and required secrets. Verify the revision
    before starting the job. Adding a job to the previous build can trigger the
    wrong migrator. Stop if the job or any reconciliation check fails.
-3. Verify the deployed SHA, job logs, single ledger head `b9d1e3f5a7c9`,
+3. Verify the deployed SHA, job logs, single ledger head `d2f4b6c8e0a1`,
    replica health, `/health` and the same record comparisons. Check a mixed
    roster for `movement_status`, `rank`, `onward_eligible`, agency isolation
    and browser access to `X-Result-Truncated`. The previous API can leave
@@ -109,6 +109,9 @@ The release chain ends at `c3e5a7b9d1f2` → `d4f6b8c0e2a4` → `e5a7c9d1f3b5` �
 `cab_bookings.planned_return_time`, local HH:MM). A compatible legacy
 planned-return column is retained. Downgrading preserves that column and its
 values for older installations. None of these last three changes rewrites a row.
+Then `c1e3a5b7d9f0` (new `provider_profile_requests` table) → `d2f4b6c8e0a1`
+(new `port_cab_services` and `trip_expenses` tables for Book a Cab). Both only
+add tables; startup `create_all` may already have built them.
 
 ### Port-by-port class pricing (founder decision 17 Dec 2026)
 
@@ -184,7 +187,7 @@ keys on a restored copy before deploying. Automatic alias merging is disabled.
 2. From the release checkout run `python -m alembic heads` and
    `python -m alembic current`. On a populated database, stop for a missing,
    unknown or unexpected revision. The previously observed `s0t1u2v3w4x5`
-   stamp is 58 revisions behind this head, including 53 pre-Supplies revisions.
+   stamp is 60 revisions behind this head, including 53 pre-Supplies revisions.
    Confirm the actual ledger independently of the schema-only rehearsal.
    Inspect that entire path, existing objects and data on the restored copy.
    Reconcile drift separately before rollout. Do not stamp head to bypass

@@ -268,7 +268,7 @@ def test_s12_audit_migration_refuses_to_drop_records(request):
     from test_empty_database_build import alembic, current, python
     url, engine = request.getfixturevalue("database")
     python(url, "-m", "app.db.migrate")
-    assert current(url) == {"b9d1e3f5a7c9"}
+    assert current(url) == {"d2f4b6c8e0a1"}
     with engine.begin() as conn:
         pid = conn.scalar(text("INSERT INTO ports (name,code,canonical_key) VALUES ('P','P','p') RETURNING id"))
         uid = conn.scalar(text("INSERT INTO users (email,hashed_password) VALUES ('a@example.invalid','x') RETURNING id"))
@@ -418,3 +418,29 @@ def test_out_of_stock_product_may_have_no_image(env):
     assert save(stock=True).status_code == 422
     assert save(visibility="Hidden").status_code == 200  # still editable without an image
     assert save(stock=True, gallery=[IMAGE]).status_code == 200
+
+
+def test_welfare_settings_are_one_switch_shared_with_supplies(env, monkeypatch):
+    from app.api.v1 import routes_welfare_visits as welfare
+    from app.core.config import settings
+
+    api = FastAPI()
+    api.include_router(welfare.settings_router, prefix="/w")
+    api.dependency_overrides[routes.get_current_user] = lambda: SimpleNamespace(role="superadmin", id=env.admins[0])
+    client, path = TestClient(api), f"/w/port-settings/{env.pid}"
+    monkeypatch.setattr(settings, "WELFARE_VISITS_ENABLED", False)
+    assert client.get(path).json() == {"port_id": env.pid, "directory": False, "qr_attendance": False, "qr_supported": False}
+    assert client.put(path, json={"directory": True, "qr_attendance": True}).status_code == 409
+    assert client.put(path, json={"directory": True, "qr_attendance": False}).json()["directory"] is True
+    assert port_state(env.a, env.pid)["welfare"] is True
+    monkeypatch.setattr(settings, "WELFARE_VISITS_ENABLED", True)
+    assert client.put(path, json={"directory": False, "qr_attendance": True}).json()["qr_attendance"] is True
+    with env.Session() as db:
+        assert routes.welfare_qr_enabled(db, env.pid) and not routes.welfare_enabled(db, env.pid)
+        assert "welfareQr" not in routes.usd_settings({"welfareQr": True})
+    # A Supplies save must leave both welfare switches as they are.
+    port = port_state(env.a, env.pid)
+    body = {k: v for k, v in settings_body(port, rate=90).items() if k != "welfare"}
+    assert env.a.post(f"/s/{env.pid}/actions/settings", json=body).status_code == 200
+    assert client.get(path).json()["qr_attendance"] is True
+    assert events(env)[-2]["summary"]["changed"] == {"welfare": [True, False], "welfareQr": [False, True]}

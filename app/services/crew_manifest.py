@@ -42,6 +42,7 @@ import csv
 import io
 import logging
 import os
+import re
 from datetime import datetime
 from typing import List, Optional
 
@@ -151,50 +152,142 @@ def _parse_date(value) -> Optional[datetime]:
     return None
 
 
+# "Name of ship", "Name of master" and "Nationality of ship" sit above the crew table on printed forms.
+_NOT_CREW_HEADING = re.compile(r"\b(ship|vessel|master|agent|company|port|voyage|flag|father|mother|kin)\b")
+_DOCUMENT_HEADING = re.compile(r"\b(passport|(identity|travel|id) (document|doc|card)|document (no|number))\b")
+_NOT_A_NUMBER_HEADING = re.compile(r"\b(expir\w*|valid\w*|issu\w*|date|state|country|place|seaman'?s book)\b")
+_SUB_HEADING = re.compile(r"(family|given|first|last|sur) ?names?|nature.*|type.*|number|no\.?|issu.*|expir.*|date.*|place.*")
+_SIGNATURE = re.compile(r"\bsignature\b|\bsigned by\b|\bauthori[sz]ed (agent|officer)\b", re.I)
+_OTHER_DOCUMENT = re.compile(r"seaman|seafarer|\bcdc\b|discharge", re.I)
+_PASSPORT_PREFIX = re.compile(r"^(?:seaman'?s\s+)?(?:passport|pp)\b[\s:.,/-]*(?:(?:no|number)\b[\s:.]*)?", re.I)
+
+
+def _heading(value) -> str:
+    """A heading in lower case without the form's own numbering ("8. Family name")."""
+    return re.sub(r"^\(?\d+(\.\d+)*[.)]*\s*", "", " ".join(_clean(value).lower().split()))
+
+
 def _column_index(headers: List[str], field: str) -> int:
     for alias in COLUMN_ALIASES[field]:
         if alias in headers:
             return headers.index(alias)
-    # Fall back to a contains match, which catches "8. Family name, given name"
-    # and similar numbered headings on printed forms.
+    # Fall back to a whole-word match, which catches "Family name, given names"
+    # and similar headings on printed forms.
     for alias in COLUMN_ALIASES[field]:
         for idx, header in enumerate(headers):
-            if alias and alias in header:
-                return idx
+            if not re.search(rf"\b{re.escape(alias.strip())}(?!\w)", header):
+                continue
+            if field in ("name", "rank", "nationality") and _NOT_CREW_HEADING.search(header):
+                continue
+            if field.startswith("shore_pass") and _DOCUMENT_HEADING.search(header):
+                continue
+            if field == "passport_number" and _NOT_A_NUMBER_HEADING.search(header):
+                continue
+            return idx
+    if field == "passport_number":
+        # IMO FAL Form 5 prints "Nature and number of identity document" instead.
+        documents = [i for i, h in enumerate(headers)
+                     if _DOCUMENT_HEADING.search(h) and not _NOT_A_NUMBER_HEADING.search(h)]
+        return next((i for i in documents if re.search(r"\b(no|number)\b", headers[i])), -1)
     return -1
 
 
-def _rows_to_manifest(headers: List[str], rows, source: str) -> ParsedManifest:
-    headers = [_clean(h).lower() for h in headers]
-    idx = {field: _column_index(headers, field) for field in COLUMN_ALIASES}
+def _name_columns(headers: List[str]) -> List[int]:
+    """The columns that make up a full name: given names then family name, or the one name column."""
+    def find(pattern, without):
+        return next((i for i, h in enumerate(headers)
+                     if re.search(pattern, h) and not re.search(without, h)), None)
 
-    if idx["name"] == -1:
+    family = find(r"\b(family name|surname|last name)\b", r"\b(given|first|forename)")
+    given = find(r"\b(given names?|first names?|forenames?)\b", r"\b(family|surname|last)\b")
+    if family is not None and given is not None:
+        return [given, family]
+    single = _column_index(headers, "name")
+    return [] if single == -1 else [single]
+
+
+def _find_table(rows):
+    """Split a sheet into its crew headings and the rows below them.
+
+    Printed forms put the ship and voyage details above the table and may use two
+    heading rows, so the best match wins rather than the first cell saying "name".
+    """
+    best = (0, [_heading(c) for c in rows[0]], 1)
+    for i, row in enumerate(rows[:40]):
+        headers = [_heading(c) for c in row]
+        options = [(headers, i + 1)]
+        below = [_heading(c) for c in rows[i + 1]] if i + 1 < len(rows) else []
+        if any(_SUB_HEADING.fullmatch(cell) for cell in below):
+            merged, group = [], ""
+            for col in range(max(len(headers), len(below))):
+                top = headers[col] if col < len(headers) else ""
+                sub = below[col] if col < len(below) else ""
+                group = top or group
+                merged.append(f"{group} {sub}".strip() if sub else top)
+            options.append((merged, i + 2))
+        for candidate, start in options:
+            if not _name_columns(candidate):
+                continue
+            score = 1 + sum(_column_index(candidate, f) != -1 for f in ("rank", "nationality", "passport_number"))
+            if score > best[0]:
+                best = (score, candidate, start)
+    return best[1], rows[best[2]:]
+
+
+def _passport(value, nature: str = "") -> Optional[str]:
+    """The passport number from a document cell, or None when it is another document."""
+    text = _clean(value)
+    if _OTHER_DOCUMENT.search(f"{nature} {text}") and "passport" not in f"{nature} {text}".lower():
+        return None
+    return _PASSPORT_PREFIX.sub("", text).strip() or None
+
+
+def _rows_to_manifest(rows, source: str) -> ParsedManifest:
+    headers, body = _find_table(rows)
+    idx = {field: _column_index(headers, field) for field in COLUMN_ALIASES}
+    names = _name_columns(headers)
+    nature = next((i for i, h in enumerate(headers) if i != idx["passport_number"]
+                   and _DOCUMENT_HEADING.search(h) and re.search(r"\b(nature|type)\b", h)), -1)
+
+    if not names:
         raise ManifestError(
             "Could not find a crew name column. "
             f"Columns found: {', '.join(h for h in headers if h) or 'none'}"
         )
 
-    def cell(row, field):
-        i = idx[field]
+    def at(row, i):
         return row[i] if i != -1 and len(row) > i else None
 
-    crew, warnings, skipped = [], [], 0
-    for row in rows:
-        if not row:
+    def cell(row, field):
+        return at(row, idx[field])
+
+    crew, warnings, skipped, blank = [], [], 0, 0
+    for row in body:
+        texts = [_clean(c) for c in row]
+        # Blank lines and form lines carrying only a serial number are not crew.
+        if not any(re.search(r"[^\W\d_]", text) for text in texts):
+            blank += 1
             continue
-        name = _clean(cell(row, "name"))
-        if not name:
+        if any(_SIGNATURE.search(text) for text in texts):
+            break
+        name = " ".join(filter(None, (" ".join(_clean(at(row, i)).split()) for i in names)))
+        if not re.search(r"[^\W\d_]", name):
             skipped += 1
             continue
+        if _heading(at(row, names[0])) == headers[names[0]]:
+            continue  # the headings repeated on the next printed page
         crew.append(ParsedCrewRow(
             name=name,
             rank=_clean(cell(row, "rank")) or None,
             nationality=_clean(cell(row, "nationality")) or None,
-            passport_number=(_clean(cell(row, "passport_number")) or None),
+            passport_number=_passport(cell(row, "passport_number"), _clean(at(row, nature))),
             shore_pass_eligible=_clean(cell(row, "shore_pass_eligible")).lower() in TRUTHY,
             shore_pass_valid_upto=_parse_date(cell(row, "shore_pass_valid_upto")),
         ))
 
+    # Simple lists report gaps; a printed form's unused lines are expected.
+    if source == "csv":
+        skipped += blank
     if skipped:
         warnings.append(f"{skipped} row(s) had no crew name and were skipped.")
     for field in ("rank", "passport_number"):
@@ -202,6 +295,22 @@ def _rows_to_manifest(headers: List[str], rows, source: str) -> ParsedManifest:
             warnings.append(f"No {field.replace('_', ' ')} column found; left blank.")
 
     return ParsedManifest(crew=crew, source=source, warnings=warnings)
+
+
+def manifest_problems(crew: List[ParsedCrewRow]) -> List[str]:
+    """What stops these rows being saved, in the words the save itself would use."""
+    from app.services.crew_identity import CrewIdentityConflict, validate_passport_number
+    from app.services.crew_reference import normalize_nationality
+
+    problems = []
+    for row in crew:
+        try:
+            validate_passport_number(row.passport_number)
+            if not normalize_nationality(row.nationality, strict=bool(row.nationality)):
+                raise ValueError("Nationality is required")
+        except (CrewIdentityConflict, ValueError) as exc:
+            problems.append(f"{row.name}: {exc}")
+    return problems
 
 
 # --------------------------------------------------------------------------
@@ -217,12 +326,10 @@ def _parse_csv(data: bytes) -> ParsedManifest:
         except Exception as exc:  # pragma: no cover — defensive
             raise ManifestError("Could not read the CSV. Save it as UTF-8 and try again.") from exc
 
-    reader = csv.reader(io.StringIO(decoded))
-    try:
-        headers = next(reader)
-    except StopIteration:
+    rows = [row for row in csv.reader(io.StringIO(decoded)) if row]
+    if not rows:
         raise ManifestError("The CSV file is empty.")
-    return _rows_to_manifest(headers, list(reader), "csv")
+    return _rows_to_manifest(rows, "csv")
 
 
 def _parse_excel(data: bytes) -> ParsedManifest:
@@ -244,17 +351,7 @@ def _parse_excel(data: bytes) -> ParsedManifest:
     if not rows:
         raise ManifestError("The Excel sheet is empty.")
 
-    # Printed manifests often carry a title or blank lines above the table, so
-    # the header row is not always the first one. Use the first row that names
-    # a crew column.
-    header_row = 0
-    for i, row in enumerate(rows[:15]):
-        lowered = [_clean(c).lower() for c in row]
-        if _column_index(lowered, "name") != -1:
-            header_row = i
-            break
-
-    return _rows_to_manifest(rows[header_row], rows[header_row + 1:], "excel")
+    return _rows_to_manifest(rows, "excel")
 
 
 _PDF_PROMPT = (
