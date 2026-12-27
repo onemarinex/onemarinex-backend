@@ -8,7 +8,9 @@ from sqlalchemy.orm import Session
 
 from app.api.v1.routes_superadmin import CallActualIn, archive_vessel_superadmin, list_all_vessels_superadmin, record_call_actual
 from app.api.v1.routes_vessels import VesselIn, create_vessel, get_vessels, unlink_vessel_from_agent, update_vessel
+from app.db.models.agency_transfer import AgencyTransfer
 from app.db.models.agent_profile import AgentProfile
+from app.db.models.cab_booking import CabBooking
 from app.db.models.crew_assignment import CrewAssignment
 from app.db.models.port_geography import PortGeography
 from app.db.models.port_rule import PortRule
@@ -24,7 +26,7 @@ from app.services.vessel_lifecycle import call_is_current, current_call_predicat
 def test_estimates_and_returns_never_replace_recorded_events_or_end_crew():
     engine = create_engine("sqlite://")
     for model in (User, AgentProfile, Port, PortRule, PortGeography, Vessel, VesselCall, VesselCallActual, CrewAssignment, VesselCrew,
-                  PricingAuditLog):
+                  PricingAuditLog, CabBooking, AgencyTransfer):
         model.__table__.create(engine)
     with Session(engine) as db:
         crew_agent = User(email="agent@example.test", role="agent", hashed_password="x")

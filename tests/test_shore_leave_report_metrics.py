@@ -274,9 +274,9 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         first = [self.crew() for _ in range(4)]
         second = [self.crew() for _ in range(4)]
         self.trip_for(first[0], started=_at(9), completed=_at(11),
-                      passengers=[c.hpid for c in first[1:]])
+                      passengers=[c.hpid for c in first[1:]], seats=4)
         self.trip_for(second[0], started=_at(13), completed=_at(16),
-                      passengers=[c.hpid for c in second[1:]])
+                      passengers=[c.hpid for c in second[1:]], seats=4)
 
         result = self.report()
 
@@ -348,7 +348,7 @@ class ShoreLeaveAverageTests(unittest.TestCase):
 
         self.trip_for(
             booker, started=_at(10), completed=_at(12),
-            passengers=[registered.hpid, unregistered_hpid],
+            passengers=[registered.hpid, unregistered_hpid], seats=3,
         )
 
         result = self.report()
@@ -464,7 +464,7 @@ class GroupBookingPassengerTests(ShoreLeaveAverageTests):
         passenger = self.crew()
         self.trip_for(
             booker, started=_at(10), completed=_at(12),
-            passengers=[passenger.hpid],
+            passengers=[passenger.hpid], seats=2,
         )
 
         result = self.report()
@@ -645,12 +645,12 @@ class ResolvedSafetyRecordTests(ShoreLeaveAverageTests):
         self.assertEqual(result.safety_resolved, 1)
         self.assertEqual(result.outstanding_issues, 1)
 
-    def test_a_cancelled_sos_counts_as_resolved(self):
+    def test_a_cancelled_sos_is_neither_resolved_nor_outstanding(self):
         self.sos("CANCELLED")
 
         result = self.report()
 
-        self.assertEqual(result.safety_resolved, 1)
+        self.assertEqual(result.safety_resolved, 0)
         self.assertEqual(result.outstanding_issues, 0)
 
     def test_the_incident_only_figure_is_left_untouched(self):
@@ -728,7 +728,7 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
         result = self.report()
 
         self.assertEqual(result.crew_went_ashore, 3)
-        self.assertEqual(result.still_ashore, 1)
+        self.assertEqual(result.still_ashore, 3)
         self.assertFalse(result.all_returned)
 
     def test_a_running_trip_with_no_reach_event_is_neither_ashore_nor_returned(self):
@@ -739,15 +739,19 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
         """
         booker = self.crew()
 
-        self.trip_for(
+        trip = self.trip_for(
             booker, started=_at(10), completed=None, seats=3,
             status=BookingStatus.ON_TRIP,
         )
+        trip.arrived_at = None  # the pickup was never marked
+        self.db.flush()
 
         result = self.report()
 
         self.assertEqual(result.still_ashore, 0)
         self.assertEqual(result.returned_safely, 0)
+        self.assertEqual(result.returns_not_recorded, 3)
+        self.assertFalse(result.all_returned)
 
     def test_reaching_the_port_again_returns_the_seats(self):
         booker = self.crew()
@@ -776,8 +780,8 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         self.assertEqual(result.crew_went_ashore, 0)
 
-    def test_naming_more_crew_than_seats_does_not_subtract_anyone(self):
-        """A booker who under-declared the seat count still took three ashore."""
+    def test_the_booked_quantity_counts_not_the_names_beside_it(self):
+        """Owner specification, 25 Dec 2026: the passenger count is the source. The form no longer takes names."""
         booker = self.crew()
         one = self.crew()
         two = self.crew()
@@ -789,7 +793,7 @@ class SeatsTakenTests(ShoreLeaveAverageTests):
 
         result = self.report()
 
-        self.assertEqual(result.crew_went_ashore, 3)
+        self.assertEqual(result.crew_went_ashore, 1)
 
     def test_named_passengers_are_not_double_counted_as_seats(self):
         """Four seats, all four named: four people, not eight."""
@@ -844,8 +848,8 @@ class TileAndReportAgreeTests(SeatsTakenTests):
     """
 
     def _tile(self, *crew):
-        from app.services.crew_ashore import crew_ashore_count
-        return crew_ashore_count(self.db, [c.id for c in crew])
+        self.db.expire(self.vessel)
+        return self.vessel.crew_ashore_count
 
     def test_they_agree_while_the_crew_are_ashore(self):
         booker = self.crew()
@@ -871,10 +875,12 @@ class TileAndReportAgreeTests(SeatsTakenTests):
     def test_they_agree_when_the_evidence_is_missing(self):
         """Both must decline to claim, rather than one guessing."""
         booker = self.crew()
-        self.trip_for(
+        trip = self.trip_for(
             booker, started=_at(10), completed=None, seats=3,
             status=BookingStatus.ON_TRIP,
         )
+        trip.arrived_at = None  # the pickup was never marked
+        self.db.flush()
 
         self.assertEqual(self.report().still_ashore, self._tile(booker))
         self.assertEqual(self._tile(booker), 0)

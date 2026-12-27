@@ -102,13 +102,14 @@ class DemoReports(unittest.TestCase):
         good = self.preview()
         self.assertEqual(self.client.post("/reports/demo/render", json={"token": good["token"], "payload": {"company_name": "Injected"}}).status_code, 422)
 
-    def test_shared_statistics_deduplicate_synthetic_people_across_months(self):
+    def test_shared_statistics_count_people_once_and_answers_per_call(self):
         fixture = create_demo_data(self.anchor)
         result = survey_statistics(fixture["surveys"])
         self.assertEqual(result["respondents"], 40)
         self.assertEqual(result["responses"], 120)
-        self.assertEqual(result["satisfaction"]["denominator"], 34)
-        self.assertEqual(result["satisfaction"]["numerator"], 28)
+        ratings = [row["satisfaction"] for row in fixture["surveys"] if row["satisfaction"] is not None]
+        self.assertEqual(result["satisfaction"]["denominator"], len(ratings))  # one answer per person and call
+        self.assertEqual(result["satisfaction"]["numerator"], sum(rating >= 4 for rating in ratings))
         report = prepare(self.params, self.anchor)
         driver = next(g for g in report["service_reviews"]["groups"] if g["type"] == "driver")
         self.assertEqual(driver["respondents"], 26)
@@ -170,9 +171,10 @@ class DemoReports(unittest.TestCase):
         self.assertTrue(reducer.call_args.kwargs["suppress"])
         self.assertEqual(reducer.call_args.kwargs["publication_ids"]["population"], {row["id"] for row in source})
         self.assertEqual(result["respondents"], 40)
-        self.assertEqual(result["satisfaction"]["denominator"], 34)
-        self.assertEqual(result["satisfaction"]["numerator"], 28)
-        self.assertEqual(result["unable_to_go_ashore"]["numerator"], 6)
+        ratings = [row["satisfaction"] for row in fixture["surveys"] if row["satisfaction"] is not None]
+        self.assertEqual(result["satisfaction"]["denominator"], len(ratings))  # one answer per person and call
+        self.assertEqual(result["satisfaction"]["numerator"], sum(rating >= 4 for rating in ratings))
+        self.assertEqual(result["unable_to_go_ashore"]["numerator"], sum(not row["went_ashore"] for row in source))
 
     def test_public_demo_rows_keep_distinct_minima_and_complement_protection(self):
         from copy import deepcopy

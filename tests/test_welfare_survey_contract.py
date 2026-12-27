@@ -167,9 +167,10 @@ def test_participation_and_money_denominators_keep_legacy_and_voluntary_separate
     rows.append(SimpleNamespace(id=7, user_id=7, updated_at=now,
         answers={"survey_version": 2, "went_ashore": "NO"}))
     result = statistics(rows)
-    for metric in ("unable_to_go_ashore", "attempted_and_denied", "did_not_attempt", "personal_choice"):
-        assert result[metric]["numerator"] == 1
-        assert result[metric]["denominator"] == 6
+    # Every outcome shares one sample: the five answers that fit a single outcome. Unable is denied plus could not.
+    for metric, count in (("went_ashore", 1), ("wanted_but_could_not", 1), ("attempted_and_denied", 1),
+                          ("did_not_attempt", 1), ("personal_choice", 1), ("unable_to_go_ashore", 2)):
+        assert (result[metric]["numerator"], result[metric]["denominator"]) == (count, 5)
     assert result["extra_charge_requested"]["numerator"] == 5
     assert result["extra_charge_paid"]["numerator"] == 1
     assert result["extra_charge_paid"]["denominator"] == 5
@@ -206,11 +207,46 @@ def test_latest_ambiguous_answer_does_not_fall_back_to_older_outcome():
     from datetime import timedelta
     from app.api.v1.routes_welfare import statistics
     now = datetime.now(timezone.utc)
-    rows = [SimpleNamespace(id=1, user_id=1, updated_at=now-timedelta(days=1),
+    rows = [SimpleNamespace(id=1, user_id=1, vessel_call_id=1, updated_at=now-timedelta(days=1),
         answers={"survey_version": 3, "went_ashore": "NO"}),
-        SimpleNamespace(id=2, user_id=1, updated_at=now,
+        SimpleNamespace(id=2, user_id=1, vessel_call_id=1, updated_at=now,
         answers={"survey_version": 2, "went_ashore": "NO"})]
     result = statistics(rows)
     assert result["unable_to_go_ashore"]["denominator"] == 0
     assert result["unable_to_go_ashore"]["numerator"] == 0
     assert result["legacy_unable_or_denied"]["numerator"] == 1
+
+
+def test_the_specification_survey_examples():
+    """Master welfare specification, 25 Dec 2026, sections 12-14 and 27."""
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from app.api.v1.routes_welfare import CODES, statistics
+
+    at = datetime(2026, 12, 25, tzinfo=timezone.utc)
+
+    def response(number, person=None, call=1, hours=0, **answers):
+        return SimpleNamespace(id=number, user_id=person or number, vessel_call_id=call, updated_at=at + timedelta(hours=hours),
+                               answers={"survey_version": 3, **answers})
+
+    def answered(key, *groups):
+        values = [value for count, value in groups for _ in range(count)]
+        return statistics([response(n, **{key: value}) for n, value in enumerate(values, 1)])
+
+    access = answered("went_ashore", (12, "YES"), (3, "ATTEMPTED_DENIED"), (1, "NO"), (2, "DID_NOT_ATTEMPT"), (2, "PERSONAL_CHOICE"))
+    assert [access[key]["percent"] for key in ("went_ashore", "unable_to_go_ashore", "attempted_and_denied")] == [60, 20, 15]
+    outcomes = ("went_ashore", "attempted_and_denied", "wanted_but_could_not", "did_not_attempt", "personal_choice")
+    assert sum(access[key]["numerator"] for key in outcomes) == 20
+    assert answered("difficulty", (14, "NONE"), (4, "DELAYED"), (2, "PREVENTED"))["obstacles"]["percent"] == 30
+    charges = answered("extra_charge", (15, "NOT_REQUESTED"), (2, "REQUESTED_NOT_PAID"), (3, "PAID"), (5, "PREFER_NOT_TO_SAY"))
+    assert (charges["extra_charge_requested"]["percent"], charges["extra_charge_paid"]["percent"]) == (25, 15)
+    satisfaction = answered("satisfaction", (6, 4), (2, 2), (2, None))["satisfaction"]
+    assert (satisfaction["percent"], satisfaction["denominator"]) == (75, 8)
+
+    # An edit replaces the whole submission: the barrier and the rating it dropped do not come back.
+    code = sorted(CODES)[0]
+    edited = statistics([response(1, person=7, barriers=[code], satisfaction=5), response(2, person=7, hours=1, barriers=[])])
+    assert edited["barriers"] == [] and edited["satisfaction"]["denominator"] == 0
+    # The same person on two calls is two answers, but one respondent.
+    twice = statistics([response(1, person=7, barriers=[code]), response(2, person=7, call=2, barriers=[code])])
+    assert (twice["respondents"], twice["responses"], twice["barriers"][0]["respondents"], twice["barriers"][0]["percent"]) == (1, 2, 2, 100)

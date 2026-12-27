@@ -24,7 +24,7 @@ COVERAGE = (
     "Voluntary crew-reported shore-leave surveys, not a port population estimate or facility visit rating. "
     "Only frozen, closed port-local months after publication activation are eligible. "
     "Older, open-month and privacy-protected responses remain withheld. "
-    "Latest answers use the local experience month then frozen within-month order."
+    "Each respondent counts once for every port call they answered about."
 )
 
 
@@ -43,7 +43,7 @@ def _projection(rows, module, publication):
     summary = {key: result.get(key) for key in keys}
     summary["questions"] = {key: result["questions"][key] for key in MODULE_QUESTIONS[module]}
     if module == "participation":
-        summary.update({key: result.get(key) for key in ("obstacles", "unable_to_go_ashore", "extra_charge_requested", "extra_charge_paid", "attempted_and_denied", "did_not_attempt", "personal_choice", "legacy_nonattempt_or_choice", "legacy_unable_or_denied", "barriers")})
+        summary.update({key: result.get(key) for key in ("obstacles", "went_ashore", "wanted_but_could_not", "unable_to_go_ashore", "extra_charge_requested", "extra_charge_paid", "attempted_and_denied", "did_not_attempt", "personal_choice", "legacy_nonattempt_or_choice", "legacy_unable_or_denied", "barriers")})
     else:
         summary["satisfaction"] = result.get("satisfaction")
     return summary

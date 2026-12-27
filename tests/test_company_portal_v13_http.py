@@ -307,7 +307,7 @@ class PortalAcceptanceHTTP(unittest.TestCase):
         self.request("POST", path, self.admin, body, 403)
 
     def test_report_templates_have_real_distinct_compositions_and_frozen_csv(self):
-        self.booking()
+        self.booking(status="driver_assigned")
         body = {
             "start": fixture.JAN.isoformat(),
             "end": (fixture.NOW + timedelta(days=1)).isoformat(),
@@ -336,7 +336,7 @@ class PortalAcceptanceHTTP(unittest.TestCase):
         saved = self.request(
             "POST", "/api/v1/shipping-company/report-centre", self.admin, body, 201
         ).json()
-        self.booking()
+        self.booking(status="driver_assigned")
         csv = self.request(
             "GET",
             f"/api/v1/shipping-company/report-centre/{saved['id']}/export?format=csv",

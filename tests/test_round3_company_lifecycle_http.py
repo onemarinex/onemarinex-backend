@@ -50,8 +50,8 @@ class CompanyLifecycleHTTP(unittest.TestCase):
         self.assertEqual(self.api("/calls?active=false").json()["total"], 0)
 
     def test_period_activity_is_separate_from_current_snapshot(self):
-        self.booking(created_at=fixture.NOW-timedelta(days=3))
-        self.booking(created_at=fixture.NOW-timedelta(hours=1))
+        self.booking(created_at=fixture.NOW-timedelta(days=3), status="driver_assigned")
+        self.booking(created_at=fixture.NOW-timedelta(hours=1), status="driver_assigned")
         params = urlencode({"period_start": (fixture.NOW-timedelta(days=1)).isoformat(), "period_end": fixture.NOW.isoformat()})
         data = self.api("/overview?"+params).json()
         self.assertEqual(data["metrics"]["active_vessels"], 1)

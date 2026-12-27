@@ -8,7 +8,7 @@ from app.db.models.shipping_company import CompanyAuditEvent
 from app.db.models.user import User
 from app.services.company_access import covering_claim
 
-STATUS = {"ACTIVE": "OPEN", "REPORTED": "OPEN", "ACKNOWLEDGED": "INVESTIGATING", "INVESTIGATING": "INVESTIGATING", "IN_PROGRESS": "INVESTIGATING", "RESOLVED": "RESOLVED", "CLOSED": "CLOSED", "CANCELLED": "CLOSED"}
+STATUS = {"ACTIVE": "OPEN", "REPORTED": "OPEN", "ACKNOWLEDGED": "INVESTIGATING", "INVESTIGATING": "INVESTIGATING", "IN_PROGRESS": "INVESTIGATING", "RESOLVED": "RESOLVED", "CLOSED": "CLOSED", "CANCELLED": "CANCELLED"}
 EVENTS = {"created":"Report received", "reported":"Report received", "received":"Report received", "acknowledged":"Operator acknowledged report", "investigating":"Investigation started", "resolved":"Resolution recorded", "closed":"Operator closed case", "cancelled":"Operator cancelled case", "reopened":"Case reopened"}
 ACTIONS = {"ACKNOWLEDGE":"Company acknowledged", "COMMENT":"Company comment", "CLARIFY":"Clarification requested", "FLAG":"Unresolved concern flagged"}
 

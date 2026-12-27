@@ -17,7 +17,7 @@ from app.db.models.crew_assignment import CrewAssignment
 from app.services.company_access import covering_claim
 from app.services.company_fleet_identity import claim_matches_vessel, identity_key
 from app.api.v1.routes_shipping_company import current_company_member
-from app.services.company_aggregates import tenure_scoped, _ashore_snapshot, Period
+from app.services.company_aggregates import tenure_scoped, Period
 from app.services.event_origin import resolved_origin
 from app.services.vessel_lifecycle import current_call_predicate, call_is_current
 
@@ -137,54 +137,7 @@ def booking_query(
 
 
 def call_metrics(db, company_id, call, reporting_period=None):
-    now = datetime.now(UTC)
-    end = min(aware(call.ended_at), now) if call.ended_at else now
-    if reporting_period:
-        end = min(end, aware(reporting_period.end) - timedelta(microseconds=1))
-    period = Period(aware(call.started_at), end + timedelta(microseconds=1))
-    seats, unknown = _ashore_snapshot(
-        db, company_id, period, vessel_call_id=call.id, include_declared=True
-    )
-    started = booking_query(
-        db,
-        company_id,
-        call,
-        CabBooking.trip_started_at,
-        reporting_period,
-        include_declared=True,
-    )
-    return {
-        "crew_ashore": seats if unknown == 0 else None,
-        "ashore_recorded_seats": seats,
-        "ashore_uncertain_seats": unknown,
-        "active_rides": (
-            booking_query(
-                db, company_id, call, CabBooking.trip_started_at, include_declared=True
-            )
-            .filter(
-                CabBooking.trip_started_at <= end,
-                or_(
-                    CabBooking.trip_completed_at.is_(None),
-                    CabBooking.trip_completed_at > end,
-                ),
-            )
-            .count()
-        ),
-        "crew_participation": started.filter(CabBooking.trip_started_at <= end)
-        .with_entities(func.coalesce(func.sum(CabBooking.num_passengers), 0))
-        .scalar(),
-        "total_booked_rides": booking_query(
-            db,
-            company_id,
-            call,
-            CabBooking.created_at,
-            reporting_period,
-            include_declared=True,
-        ).count(),
-        "as_of": end,
-        "participation_unit": "Passenger seats on started rides. Repeat trips count again.",
-        "ashore_unit": "Tracked passenger seats. This is not a verified headcount.",
-    }
+    return call_metrics_many(db, company_id, [call], reporting_period)[call.id]
 
 
 def call_out(db, company_id, call, metrics=True, reporting_period=None):
@@ -226,28 +179,36 @@ def call_out(db, company_id, call, metrics=True, reporting_period=None):
 
 
 def call_metrics_many(db, company_id, calls, reporting_period=None):
-    """Skip per-call reducers only where there are no source booking rows.
+    """Activity per call at the cutoff, from the calculation every other portal uses.
 
-    The existence read cannot release data: it only chooses whether to run the
-    normal tenure-scoped reducers. Calls with any booking retain those checks.
+    Bookings and participation are by the date they happened, so a period keeps
+    only its own. Crew ashore and active rides are the state at the cutoff.
     """
+    from app.services.shore_leave_figures import collect_journeys
+
     calls = list(calls)
-    with_bookings = {row[0] for row in db.query(CabBooking.vessel_call_id).filter(
-        CabBooking.vessel_call_id.in_([c.id for c in calls])).distinct()}
-    result = {}
     now = datetime.now(UTC)
+    until = min(now, aware(reporting_period.end) - timedelta(microseconds=1)) if reporting_period else now
+    since = aware(reporting_period.start) if reporting_period else None
+    by_call = {call.id: [] for call in calls}
+    for journey in collect_journeys(db, calls, company_id, until):
+        by_call[journey.call_id].append(journey)
+    result = {}
     for call in calls:
-        if call.id in with_bookings:
-            result[call.id] = call_metrics(db, company_id, call, reporting_period)
-            continue
-        end = min(aware(call.ended_at), now) if call.ended_at else now
-        if reporting_period:
-            end = min(end, aware(reporting_period.end) - timedelta(microseconds=1))
-        result[call.id] = {"crew_ashore": 0, "ashore_recorded_seats": 0,
-            "ashore_uncertain_seats": 0, "active_rides": 0, "crew_participation": 0,
-            "total_booked_rides": 0, "as_of": end,
-            "participation_unit": "Passenger seats on started rides. Repeat trips count again.",
-            "ashore_unit": "Tracked passenger seats. This is not a verified headcount."}
+        mine = by_call[call.id]
+        unclear = sum(j.unclear for j in mine)
+        ashore = sum(j.ashore for j in mine)
+        result[call.id] = {
+            "crew_ashore": ashore if unclear == 0 else None,
+            "ashore_recorded_seats": ashore,
+            "ashore_uncertain_seats": unclear,
+            "active_rides": sum(j.active for j in mine),
+            "crew_participation": sum(j.seats for j in mine if since is None or (j.started_at and j.started_at >= since)),
+            "total_booked_rides": sum(j.booked > 0 for j in mine if since is None or (j.booked_at and j.booked_at >= since)),
+            "as_of": min(aware(call.ended_at), until) if call.ended_at else until,
+            "participation_unit": "Passenger seats on started journeys, cabs and agency crew transfers. Repeat trips count again.",
+            "ashore_unit": "Tracked passenger seats. This is not a verified headcount.",
+        }
     return result
 
 

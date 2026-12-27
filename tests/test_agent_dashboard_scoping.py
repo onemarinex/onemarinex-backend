@@ -130,6 +130,7 @@ class AgentDashboardScopingTests(unittest.TestCase):
                     estimated_price=100,
                     distance_km=5,
                     status=BookingStatus.ON_TRIP,
+                    trip_started_at=datetime.utcnow() - timedelta(hours=1),
                 )
             )
         self.db.add_all(bookings)

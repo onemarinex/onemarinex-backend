@@ -496,7 +496,7 @@ def statistics(rows, suppress=False, publication_ids=None):
     publication_coverage = {
         "coverage_status": "partial_withheld" if suppress else "all_recorded",
         "coverage_note": (
-            "Frozen closed port-local month survey cohorts only. Older and open months are withheld. Latest answers use the local experience month then frozen within-month order. Company tenure must cover the full local month; exact-call survey results are withheld. Figures may exclude protected responses and are not source totals."
+            "Frozen closed port-local month survey cohorts only. Older and open months are withheld. Each respondent counts once for every port call they answered about. Company tenure must cover the full local month; exact-call survey results are withheld. Figures may exclude protected responses and are not source totals."
             if suppress else
             "All recorded survey responses in the authorized source scope. Missing answers are excluded per question."
         ),
@@ -504,9 +504,30 @@ def statistics(rows, suppress=False, publication_ids=None):
     # Canonical publication leaves prevent totals disclosing excluded cells.
     if suppress:
         rows = [r for r in rows if r.id in publication_ids["population"]] if publication_ids is not None else eligible_rows(rows)
-    # One respondent per question. For repeated calls, use the latest answer.
-    ordered = sorted(rows, key=lambda r: (aware(r.updated_at), r.id), reverse=True)
+    # One answer per person and port call, always from their latest submission, so
+    # an answer or barrier they removed never comes back. A published row already
+    # stands for one group on one call.
+    latest_by_call = {}
+    for r in sorted(rows, key=lambda r: (aware(r.updated_at), r.id)):
+        call = getattr(r, "vessel_call_id", None)
+        latest_by_call[(r.user_id, call) if call else ("response", r.id)] = r
+    latest = list(latest_by_call.values())
     weights = {r.user_id: getattr(r, "weight", 1) for r in rows}
+
+    def answer(r, key):
+        return participation_code(r.answers or {}) if key == "went_ashore" else (r.answers or {}).get(key)
+
+    def total(chosen):
+        return sum(weights[r.user_id] for r in chosen)
+
+    def too_few(chosen):
+        # Privacy is about people, however many calls each of them answered for.
+        return 0 < sum(weights[person] for person in {r.user_id for r in chosen}) < threshold()
+
+    def split(answered, chosen):
+        chosen_ids = {r.id for r in chosen}
+        return too_few(chosen) or too_few([r for r in answered if r.id not in chosen_ids])
+
     people = set(weights)
     people_count = sum(weights.values())
     if suppress and people_count < threshold():
@@ -524,28 +545,15 @@ def statistics(rows, suppress=False, publication_ids=None):
             "coverage": "Survey results are withheld under privacy rules.",
         }
 
+    def hidden_somewhere(name, key):
+        return suppress and publication_ids is not None and any(
+            r.id not in publication_ids[name + key] for r in rows if (r.answers or {}).get(key) is not None)
+
     def share(key, positive, *, exclude_values=()):
-        answers = {}
-        for r in ordered:
-            value = participation_code(r.answers or {}) if key == "went_ashore" else (r.answers or {}).get(key)
-            if value is not None and r.user_id not in answers:
-                answers[r.user_id] = value
-        # Keep the latest answer before excluding ambiguous legacy categories,
-        # so an older answer cannot replace a newer unclassifiable response.
-        answers = {person: value for person, value in answers.items() if value not in exclude_values}
-        # Each question also has its own privacy boundary.
-        globally_hidden = suppress and publication_ids is not None and any(r.id not in publication_ids["rate:"+key] for r in rows if (r.answers or {}).get(key) is not None)
-        n = sum(weights[person] for person in answers)
-        if suppress and (n < threshold() or globally_hidden):
-            return {
-                "numerator": None,
-                "denominator": None,
-                "percent": None,
-                "suppressed": True,
-                "status": "insufficient_sample",
-            }
-        count = sum(weights[person] for person, value in answers.items() if value in positive)
-        if suppress and any(0 < size < threshold() for size in (count, n-count)):
+        answered = [r for r in latest if answer(r, key) is not None and answer(r, key) not in exclude_values]
+        chosen = [r for r in answered if answer(r, key) in positive]
+        n, count = total(answered), total(chosen)
+        if suppress and (not answered or too_few(answered) or hidden_somewhere("rate:", key) or split(answered, chosen)):
             return {"numerator": None, "denominator": None, "percent": None, "suppressed": True, "status": "insufficient_sample"}
         return {
             "numerator": count,
@@ -555,12 +563,24 @@ def statistics(rows, suppress=False, publication_ids=None):
             "status": status(count, empty=not n),
         }
 
+    # Older surveys mixed two outcomes in one answer, so they cannot be placed in any single one.
+    unclassified = {"LEGACY_UNABLE_OR_DENIED", "LEGACY_NONATTEMPT_OR_CHOICE"}
+    access = {name: share("went_ashore", codes, exclude_values=unclassified) for name, codes in (
+        ("went_ashore", {"YES"}), ("attempted_and_denied", {"ATTEMPTED_DENIED"}), ("wanted_but_could_not", {"NO"}),
+        ("did_not_attempt", {"DID_NOT_ATTEMPT"}), ("personal_choice", {"PERSONAL_CHOICE"}))}
+    access["unable_to_go_ashore"] = share("went_ashore", {"NO", "ATTEMPTED_DENIED"}, exclude_values=unclassified)
+    # The five outcomes add up to the whole, so one hidden outcome could be found by subtracting the others.
+    if any(item["suppressed"] for item in access.values()):
+        access = {name: {"numerator": None, "denominator": None, "percent": None, "suppressed": True,
+                         "status": "insufficient_sample"} for name in access}
+
+    barrier_answers = [r for r in latest if answer(r, "barriers") is not None]
     barriers = []
     for code in sorted(CODES):
-        n = sum(weights[person] for person in
-            {r.user_id for r in rows if code in ((r.answers or {}).get("barriers") or [])})
-        if suppress and ((publication_ids is not None and any(r.id not in publication_ids["question:barriers"] for r in rows)) or 0 < n < threshold() or 0 < people_count-n < threshold()):
+        chosen = [r for r in barrier_answers if code in answer(r, "barriers")]
+        if suppress and (hidden_somewhere("question:", "barriers") or too_few(barrier_answers) or split(barrier_answers, chosen)):
             continue
+        n = total(chosen)
         barriers.append(
             {
                 "code": code,
@@ -568,22 +588,22 @@ def statistics(rows, suppress=False, publication_ids=None):
                     group[code] for group in BARRIERS.values() if code in group
                 ),
                 "respondents": n,
+                "sample": total(barrier_answers),
+                "percent": round(n * 100 / total(barrier_answers), 1) if barrier_answers else None,
             }
         )
     questions = {}
     for key in QUESTIONS:
-        latest = {}
-        for r in ordered:
-            value = participation_code(r.answers or {}) if key == "went_ashore" else (r.answers or {}).get(key)
-            if value is not None and r.user_id not in latest:
-                latest[r.user_id] = value
-        counts = {}
-        latest_n = sum(weights[person] for person in latest)
-        for person, value in latest.items():
+        answered = [r for r in latest if answer(r, key) is not None]
+        chosen = {}
+        for r in answered:
+            value = answer(r, key)
             for item in (set(value) if isinstance(value, list) else [value]):
-                counts[str(item)] = counts.get(str(item), 0) + weights[person]
-        hidden = suppress and ((publication_ids is not None and any(r.id not in publication_ids["question:"+key] for r in rows if (r.answers or {}).get(key) is not None)) or latest_n < threshold() or any(0 < n < threshold() or 0 < latest_n-n < threshold() for n in counts.values()))
-        questions[key] = {"status": status(latest_n, suppressed=hidden, empty=not latest), "applicable_respondents": None if hidden else latest_n, "distribution": [] if hidden else [{"answer": key, "respondents": n} for key, n in sorted(counts.items())]}
+                chosen.setdefault(str(item), []).append(r)
+        latest_n = total(answered)
+        hidden = suppress and (hidden_somewhere("question:", key) or not answered or too_few(answered)
+                               or any(split(answered, group) for group in chosen.values()))
+        questions[key] = {"status": status(latest_n, suppressed=hidden, empty=not answered), "applicable_respondents": None if hidden else latest_n, "distribution": [] if hidden else [{"answer": item, "respondents": total(group)} for item, group in sorted(chosen.items())]}
     return {
         **publication_coverage,
         "suppressed": False,
@@ -591,19 +611,16 @@ def statistics(rows, suppress=False, publication_ids=None):
         "questions": questions,
         "field_map": FIELD_MAP,
         "respondents": people_count,
-        "responses": sum(getattr(row, "weight", 1) for row in rows),
+        "responses": total(latest),
         "obstacles": share("difficulty", {"DELAYED", "PREVENTED"}),
-        "extra_charge_requested": share("extra_charge", {"REQUESTED_NOT_PAID", "PAID"}),
-        "extra_charge_paid": share("extra_charge", {"PAID"}),
-        "attempted_and_denied": share("went_ashore", {"ATTEMPTED_DENIED"}, exclude_values={"LEGACY_UNABLE_OR_DENIED"}),
-        "did_not_attempt": share("went_ashore", {"DID_NOT_ATTEMPT"}, exclude_values={"LEGACY_NONATTEMPT_OR_CHOICE"}),
-        "personal_choice": share("went_ashore", {"PERSONAL_CHOICE"}, exclude_values={"LEGACY_NONATTEMPT_OR_CHOICE"}),
+        "extra_charge_requested": share("extra_charge", {"REQUESTED_NOT_PAID", "PAID"}, exclude_values={"PREFER_NOT_TO_SAY"}),
+        "extra_charge_paid": share("extra_charge", {"PAID"}, exclude_values={"PREFER_NOT_TO_SAY"}),
+        **access,
         "legacy_nonattempt_or_choice": share("went_ashore", {"LEGACY_NONATTEMPT_OR_CHOICE"}),
-        "unable_to_go_ashore": share("went_ashore", {"NO"}, exclude_values={"LEGACY_UNABLE_OR_DENIED"}),
         "legacy_unable_or_denied": share("went_ashore", {"LEGACY_UNABLE_OR_DENIED"}),
         "satisfaction": share("satisfaction", {4, 5}),
         "barriers": sorted((row for row in barriers if row["respondents"] > 0), key=lambda row: (-row["respondents"], row["code"])),
-        "coverage": "Survey respondents only. Missing answers are excluded per question. Allegations are unverified. Category selections can overlap.",
+        "coverage": "Survey respondents only, one answer for each person and port call. Missing and refused answers are excluded per question. Allegations are unverified. Category selections can overlap.",
     }
 
 

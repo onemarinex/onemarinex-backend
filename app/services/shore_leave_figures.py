@@ -1,12 +1,13 @@
 """Shore leave by port call: one calculation for agency, company, welfare and Super Admin views.
 
-Owner specification, 26 Dec 2026. Raw totals are added up first and divided
+Owner specification, 25 and 26 Dec 2026. Raw totals are added up first and divided
 once, so ports and vessels are never averaged against each other.
 """
+from collections import Counter
 from datetime import datetime, timezone
 from typing import NamedTuple, Optional
 
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import selectinload
 
 from app.db.models.agency_transfer import AgencyTransfer
@@ -29,6 +30,19 @@ class Journey(NamedTuple):
     meaningful: Optional[float]  # the same, or between immigration checkpoints on Foreign-Going vessels
     facilities: tuple  # one entry per welfare facility stop reached
     ashore: int = 0  # passengers picked up and not yet recorded back; a ride back counts too
+    booked: int = 0  # passengers on a confirmed journey, started or not
+    returned: int = 0  # passengers whose Return to Port is recorded; a completed status alone is not a return
+    unclear: int = 0  # passengers who started, but the records show them neither ashore nor back
+    classification: Optional[str] = None
+    active: bool = False  # started, with no return and no recorded end
+    booked_at: Optional[datetime] = None
+    started_at: Optional[datetime] = None
+    returned_at: Optional[datetime] = None
+
+
+# A request nobody has accepted yet is not a booked ride.
+CONFIRMED_BOOKINGS = (BookingStatus.PROVIDER_ACCEPTED, BookingStatus.DRIVER_ASSIGNED, BookingStatus.DRIVER_ACCEPTED,
+                      BookingStatus.CONFIRMED, BookingStatus.ARRIVED)
 
 
 def _utc(value):
@@ -56,60 +70,126 @@ def _facilities(stops, reached):
                  for s in stops if s["id"] in reached)
 
 
-def _bookings(db, calls, company_id):
+def _visible(db, company_id, until):
+    """seen(vessel, moment): the moment, or None after the cutoff or outside the company's own tenure."""
+    from app.db.models.shipping_company import VesselRoleClaim
+    from app.services.company_access import covering_claim
+
+    # Only a role that has an end can hide the later part of a journey it saw start.
+    ending = bool(company_id) and db.query(VesselRoleClaim.id).filter(
+        VesselRoleClaim.company_id == company_id, VesselRoleClaim.effective_end.isnot(None)).first() is not None
+
+    def seen(vessel_id, moment):
+        moment = _utc(moment)
+        if moment is None or moment > until:
+            return None
+        return moment if not ending or covering_claim(
+            db, company_id=company_id, vessel_id=vessel_id, occurred_at=moment, include_declared=True) else None
+    return seen
+
+
+def _after_departure(call, started):
+    from app.services.vessel_lifecycle import departed_at
+
+    left = departed_at(call)
+    return bool(started and left and started > left)
+
+
+def _bookings(db, calls, company_id, until=None):
     from app.services.booking_service import pickup_reached_at
     from app.services.crew_ashore import ENDED_TRIP_STATUSES
     from app.services.event_origin import resolved_origin
 
+    until = until or datetime.now(timezone.utc)
     query = db.query(CabBooking).filter(
         CabBooking.vessel_call_id.in_(list(calls)), resolved_origin(CabBooking),
-        CabBooking.status != BookingStatus.CANCELLED, CabBooking.trip_started_at.isnot(None),
+        CabBooking.status != BookingStatus.CANCELLED,
+        or_(CabBooking.trip_started_at.isnot(None), CabBooking.status.in_(CONFIRMED_BOOKINGS)),
     ).options(selectinload(CabBooking.magic_link).selectinload(DriverMagicLink.reach_events))
     if company_id:
         from app.services.company_aggregates import tenure_scoped
         query = tenure_scoped(db, query, company_id=company_id, vessel_column=CabBooking.vessel_id,
-                              occurred_column=CabBooking.trip_started_at, include_declared=True)
+                              occurred_column=func.coalesce(CabBooking.trip_started_at, CabBooking.created_at), include_declared=True)
+    see = _visible(db, company_id, until)
     for b in query:
+        call, seen = calls[b.vessel_call_id], lambda moment, vessel=b.vessel_id: see(vessel, moment)
+        started, booked_at = seen(b.trip_started_at), _utc(b.created_at)
+        if _after_departure(call, started) or (not started and booked_at and booked_at > until):
+            continue
+        seats = max(b.num_passengers or 1, 1)
+        if not started:
+            yield Journey(b.vessel_call_id, 0, frozenset(), None, None, (), booked=seats,
+                          classification=call.vessel_classification, booked_at=booked_at)
+            continue
         link = b.magic_link
         stops = [s for s in (link.itinerary_stops if link else None) or [] if isinstance(s, dict)]
-        reached = {e.stop_id: _utc(e.reached_at) for e in link.reach_events} if link else {}
-        returned = _utc(b.final_return_at) or next((reached[s["id"]] for s in stops if s.get("type") == "trip_end" and s.get("id") in reached), None)
+        reached = {e.stop_id: at for e in link.reach_events if (at := seen(e.reached_at))} if link else {}
+        pickup = seen(pickup_reached_at(b))
+        returned = seen(b.final_return_at) or next((reached[s["id"]] for s in stops if s.get("type") == "trip_end" and s.get("id") in reached), None)
         # A ride back to the port on its own is not a whole journey ashore, so it has no duration.
         ride_back = (b.quote_snapshot or {}).get("transfer_direction") == "return_to_port"
-        full, meaningful = (None, None) if ride_back else _durations(
-            calls[b.vessel_call_id].vessel_classification, pickup_reached_at(b), returned, reached)
-        seats = max(b.num_passengers or 1, 1)
-        out = returned is None and b.status not in ENDED_TRIP_STATUSES and pickup_reached_at(b) is not None
+        full, meaningful = (None, None) if ride_back else _durations(call.vessel_classification, pickup, returned, reached)
+        over = b.status in ENDED_TRIP_STATUSES and (b.trip_completed_at is None or _utc(b.trip_completed_at) <= until)
+        active = returned is None and not over
+        out = seats * (active and pickup is not None)
+        back = seats * (returned is not None)
         yield Journey(b.vessel_call_id, seats, frozenset([b.crew_id or f"booking:{b.id}"]), full, meaningful,
-                      _facilities([s for s in stops if s.get("type") == "facility"], reached), seats * out)
+                      _facilities([s for s in stops if s.get("type") == "facility"], reached), out,
+                      seats, back, seats - out - back, call.vessel_classification, active, booked_at, started, returned)
 
 
-def _transfers(db, calls, company_id):
+def _transfers(db, calls, company_id, until=None):
     from app.api.v1.routes_agency_transfers import driver_events, itinerary
 
+    until = until or datetime.now(timezone.utc)
     query = db.query(AgencyTransfer).join(VesselCall).filter(
         AgencyTransfer.vessel_call_id.in_(list(calls)), AgencyTransfer.movement_type == "TRANSFER",
-        AgencyTransfer.passenger_count.is_(None), AgencyTransfer.status.in_(("ON_TRIP", "COMPLETED")),
+        AgencyTransfer.passenger_count.is_(None),
+        AgencyTransfer.status.in_(("ACCEPTED", "DRIVER_ASSIGNED", "ON_TRIP", "COMPLETED")),
         AgencyTransfer.agency_id == VesselCall.agency_id)
     if company_id:
         from app.services.company_aggregates import tenure_scoped
         query = tenure_scoped(db, query, company_id=company_id, vessel_column=VesselCall.vessel_id,
-                              occurred_column=AgencyTransfer.started_at, include_declared=True)
+                              occurred_column=func.coalesce(AgencyTransfer.started_at, AgencyTransfer.created_at), include_declared=True)
     rows = query.all()
     events = driver_events(db, [t.id for t in rows])
+    see = _visible(db, company_id, until)
     for t in rows:
         people = frozenset(f"assignment:{i}" for i in t.assignment_ids or [])
-        if not people:
+        call = calls[t.vessel_call_id]
+        started, booked_at = see(call.vessel_id, t.started_at), _utc(t.created_at)
+        if not people or _after_departure(call, started) or (not started and booked_at and booked_at > until):
             continue
-        stops = itinerary(t, events.get(t.id, []), calls[t.vessel_call_id])
-        reached = {s["id"]: _utc(s["reached_at"]) for s in stops if s["reached"]}
-        # Only a transfer booked as a return trip ends back at the port.
-        full, meaningful = _durations(calls[t.vessel_call_id].vessel_classification, reached.get("pickup"),
-                                      reached.get("destination"), reached) if t.trip_direction == "RETURN" else (None, None)
         # An inbound transfer is the way back of a journey already counted.
-        yield Journey(t.vessel_call_id, len(people) * (t.trip_direction != "INBOUND"), people, full, meaningful,
-                      _facilities([s for s in stops if s["is_welfare_facility"]], reached),
-                      len(people) * (t.status == "ON_TRIP" and "pickup" in reached and "destination" not in reached))
+        seats = len(people) * (t.trip_direction != "INBOUND")
+        if not started:
+            yield Journey(t.vessel_call_id, 0, frozenset(), None, None, (), booked=seats,
+                          classification=call.vessel_classification, booked_at=booked_at)
+            continue
+        stops = itinerary(t, events.get(t.id, []), call)
+        reached = {s["id"]: at for s in stops if s["reached"] and (at := see(call.vessel_id, s["reached_at"]))}
+        ends_at_port = t.trip_direction in ("RETURN", "INBOUND")
+        # Only a transfer booked as a return trip is a whole journey ashore.
+        full, meaningful = _durations(call.vessel_classification, reached.get("pickup"),
+                                      reached.get("destination"), reached) if t.trip_direction == "RETURN" else (None, None)
+        over = "destination" in reached or (t.status == "COMPLETED" and (t.completed_at is None or _utc(t.completed_at) <= until))
+        out = len(people) * (not over and "pickup" in reached)
+        back = len(people) * (ends_at_port and "destination" in reached)
+        yield Journey(t.vessel_call_id, seats, people, full, meaningful,
+                      _facilities([s for s in stops if s["is_welfare_facility"]], reached), out, seats, back,
+                      len(people) - out - back if ends_at_port or not over else 0, call.vessel_classification, not over, booked_at, started,
+                      reached.get("destination") if ends_at_port else None)
+
+
+def _gap(journey, field):
+    """Why a started journey has no time in this average."""
+    if journey.active:
+        return "still_ashore"
+    if not journey.returned:
+        return "no_return_recorded"
+    if journey.full is None or field == "full":
+        return "times_missing"
+    return "immigration_missing" if journey.classification == marks.FOREIGN_GOING else "vessel_class_missing"
 
 
 def _average(journeys, field, screened):
@@ -120,7 +200,17 @@ def _average(journeys, field, screened):
     seats = sum(j.seats for j in rows)
     withheld = bool(screened and rows and len(frozenset().union(*(j.people for j in rows))) < threshold())
     return {"minutes": sum(getattr(j, field) for j in rows) / len(rows) if rows and not withheld else None,
-            "journeys": None if withheld else len(rows), "passengers": None if withheld else seats, "withheld": withheld}
+            "journeys": None if withheld else len(rows), "passengers": None if withheld else seats, "withheld": withheld,
+            "excluded": None if withheld else dict(Counter(_gap(j, field) for j in journeys if j.seats and getattr(j, field) is None))}
+
+
+def _by_class(journeys, screened):
+    """Both averages for each vessel class, or None when a hidden one could be found by subtracting."""
+    parts = {name: {field: _average([j for j in journeys if j.classification == name], key, screened)
+                    for field, key in (("full_duration", "full"), ("meaningful_duration", "meaningful"))}
+             for name in ("COASTAL", marks.FOREIGN_GOING, None)}
+    unknown = parts.pop(None)
+    return None if any(a["withheld"] for part in (*parts.values(), unknown) for a in part.values()) else parts
 
 
 def crew_size(db, call):
@@ -133,13 +223,15 @@ def crew_size(db, call):
     return (onboard, eligible, False) if onboard else None
 
 
-def collect(db, calls, company_id=None):
-    """Everything the figures need, read once: the journeys, and (onboard, eligible, estimated) per call or None."""
+def collect_journeys(db, calls, company_id=None, until=None) -> list:
     calls = {call.id: call for call in calls}
-    crew = {}
-    for call in calls.values():
-        crew[call.id] = crew_size(db, call)
-    return [*_bookings(db, calls, company_id), *_transfers(db, calls, company_id)] if calls else [], crew
+    return [*_bookings(db, calls, company_id, until), *_transfers(db, calls, company_id, until)] if calls else []
+
+
+def collect(db, calls, company_id=None, until=None):
+    """Everything the figures need, read once: the journeys, and (onboard, eligible, estimated) per call or None."""
+    calls = list(calls)
+    return collect_journeys(db, calls, company_id, until), {call.id: crew_size(db, call) for call in calls}
 
 
 def figures(journeys, crew, screened=False) -> dict:
@@ -147,29 +239,64 @@ def figures(journeys, crew, screened=False) -> dict:
     onboard = {call: known for call, known in crew.items() if known}
     total = sum(known[0] for known in onboard.values())
     covered = sum(j.seats for j in journeys if j.call_id in onboard)
+    known_percent = covered * 100 / total if total else None
     visits = [f for j in journeys for f in j.facilities]
+    active = {j.call_id for j in journeys if j.seats}
     return {
         "basis": BASIS,
         "calls": len(crew),
+        "calls_with_shore_leave": len(active),
         "estimated_calls": sum(known[2] for known in onboard.values()),
+        "estimated_crew": sum(known[0] for known in onboard.values() if known[2]),
         "calls_without_crew_list": len(crew) - len(onboard),
         "crew_onboard": total if onboard else None,
         "crew_eligible": sum(known[1] for known in onboard.values()) if onboard else None,
         "passenger_journeys": sum(j.seats for j in journeys),
         "journeys": sum(j.seats > 0 for j in journeys),
+        "booked_rides": sum(j.booked > 0 for j in journeys),
+        "booked_passengers": sum(j.booked for j in journeys),
+        "awaiting_pickup": sum(j.booked > 0 and j.started_at is None for j in journeys),
+        "progress": {
+            "returned": sum(j.returned for j in journeys),
+            "ashore": sum(j.ashore for j in journeys),
+            "unclear": sum(j.unclear for j in journeys),
+            "active_trips": sum(j.active for j in journeys),
+            "completed_journeys": sum(j.returned > 0 for j in journeys),
+        },
         # Only calls with a known crew size are on either side of the division.
         "utilisation_journeys": covered,
-        "utilisation_percent": covered * 100 / total if total else None,
+        # The figure for every call exists only when every call has a crew size.
+        "utilisation_percent": known_percent if len(onboard) == len(crew) else None,
+        "known_crew_utilisation_percent": known_percent,
         "full_duration": _average(journeys, "full", screened),
         "meaningful_duration": _average(journeys, "meaningful", screened),
+        "by_class": _by_class(journeys, screened),
         "facility_visits": len(visits),
-        "unique_facilities": len(set(visits)),
+        # A typed name is not proof of which place it was, so it is counted as a visit but not as a facility.
+        "unique_facilities": len({f for f in visits if f[0] == "known"}),
+        "unlinked_facility_visits": sum(f[0] != "known" for f in visits),
     }
 
 
-def summarise(db, calls, company_id=None, screened=False) -> dict:
+def without_small_groups(row) -> dict:
+    """For welfare organizations: how many are still out is itself a small group that could point to a person."""
+    from app.services.welfare_disclosure import threshold
+
+    averages = {}
+    for field in ("full_duration", "meaningful_duration"):
+        excluded = Counter()
+        for reason, count in (row[field]["excluded"] or {}).items():
+            excluded["no_return_recorded" if reason == "still_ashore" else reason] += count
+        averages[field] = {**row[field], "excluded": dict(excluded) if row[field]["excluded"] is not None else None}
+    small = any(0 < count < threshold() for count in row["progress"].values())
+    # The class split repeats the reasons, so it goes whenever the counts do.
+    return {**row, **averages, "progress": None if small else row["progress"], "by_class": None if small else row["by_class"]}
+
+
+def summarise(db, calls, company_id=None, screened=False, until=None) -> dict:
     """``screened`` withholds averages from too few people; always on for a company."""
-    return figures(*collect(db, calls, company_id), screened=bool(company_id or screened))
+    row = figures(*collect(db, calls, company_id, until), screened=bool(company_id or screened))
+    return without_small_groups(row) if screened else row
 
 
 def period_calls(query, start, end, per_port_periods=None):

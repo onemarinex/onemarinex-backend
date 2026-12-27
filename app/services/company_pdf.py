@@ -129,12 +129,28 @@ def report_section(payload, section, options):
         if by_call:
             minutes = lambda row: number(row["minutes"], " min") if not row["withheld"] else "Withheld"
             sample = lambda row: "too few people to show" if row["withheld"] else f"{row['journeys']} valid journeys"
+            left_out = lambda row: ", ".join(f"{count} {reason.replace('_', ' ')}" for reason, count in (row.get("excluded") or {}).items())
+            known = by_call.get("known_crew_utilisation_percent")
+            # Reports saved before 27 Dec 2026 do not have these counts.
+            progress = by_call.get("progress")
+            if progress:
+                content.append(KPIGrid([
+                    ("Booked rides", number(by_call["booked_rides"]), f"{by_call['booked_passengers']} passengers, {by_call['awaiting_pickup']} awaiting pickup"),
+                    ("Passenger journeys availed", number(by_call["passenger_journeys"]), "started journeys; repeats possible"),
+                    ("Returned", number(progress["returned"]), f"{progress['completed_journeys']} completed journeys"),
+                    ("Not yet returned", number(progress["ashore"]), f"{progress['unclear']} more with no return recorded"),
+                ]))
             content.append(KPIGrid([
                 ("Shore leave utilisation", number(by_call["utilisation_percent"], "%", 1), f"{by_call['utilisation_journeys']} journeys / {number(by_call['crew_onboard'])} onboard"),
                 ("Average duration", minutes(by_call["full_duration"]), f"pickup to port, {sample(by_call['full_duration'])}"),
                 ("Meaningful duration (estimate)", minutes(by_call["meaningful_duration"]), f"between immigration on Foreign-Going, {sample(by_call['meaningful_duration'])}"),
                 ("Facility visits", number(by_call["facility_visits"]), f"{by_call['unique_facilities']} different facilities"),
             ]))
+            if by_call["utilisation_percent"] is None and known is not None:
+                content.append(p(f"Utilisation for all calls is unavailable. For the {by_call['calls'] - by_call['calls_without_crew_list']} of {by_call['calls']} calls with a crew list it is {known:.1f}%.", "small"))
+            for name, field in (("average duration", "full_duration"), ("meaningful duration", "meaningful_duration")):
+                if left_out(by_call[field]):
+                    content.append(p(f"Left out of the {name}: {left_out(by_call[field])}.", "small"))
             content.append(p("By port call: calls that departed in this period" + (", plus vessels alongside now. " if by_call["live"] else ". ") + by_call["basis"]
                              + (f" {by_call['estimated_calls']} calls use an estimate of 22 crew." if by_call["estimated_calls"] else "")
                              + (f" {by_call['calls_without_crew_list']} calls without a crew list are left out of utilisation." if by_call["calls_without_crew_list"] else ""), "small"))
@@ -181,7 +197,7 @@ def report_section(payload, section, options):
         elif survey.get("suppressed"):
             content.append(p("Reported obstacles are withheld under survey privacy rules."))
         else:
-            content.append(p(f"Reported difficulty: {survey_share(survey, 'obstacles')}. Unable to go ashore: {survey_share(survey, 'unable_to_go_ashore')}."))
+            content.append(p(f"Reported difficulty: {survey_share(survey, 'obstacles')}. Went ashore: {survey_share(survey, 'went_ashore')}. Unable to go ashore: {survey_share(survey, 'unable_to_go_ashore')}."))
             barriers = sorted((row for row in survey.get("barriers") or [] if isinstance(row.get("respondents"), (int, float)) and row["respondents"] > 0 and not row.get("suppressed")), key=lambda row: (-row["respondents"], row.get("code", row.get("label", ""))))
             if charts and barriers:
                 content.append(KeepTogether([BarChart(
@@ -217,8 +233,8 @@ def report_section(payload, section, options):
         content.append(KPIGrid([
             ("Safety incidents", number(safety.get("incident_count")), "authorized cases only"),
             ("Open escalations", number(safety.get("unresolved_count")), "authorized cases only"),
-            ("Resolved cases", number(safety.get("resolved_count")), "recorded status"),
-            ("Resolution time", number(safety.get("average_resolution_hours"), " h", 1), "when supported"),
+            ("Resolved cases", number(safety.get("resolved_count")), "cancelled cases are not counted as resolved"),
+            ("Resolution time", number(safety.get("average_resolution_hours"), " h", 1), f"average of {safety['resolution_sample']} resolved cases" if safety.get("resolution_sample") else "when supported"),
         ]))
         if charts:
             content += section_charts(payload, section)

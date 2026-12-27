@@ -36,14 +36,15 @@ def test_distinct_union_and_occurrence_counts_use_original_cohort_weights():
     result = published(rows)
     assert result["respondents"] == 12
     assert result["responses"] == 17
-    assert result["unable_to_go_ashore"]["numerator"] == 5
-    assert result["unable_to_go_ashore"]["denominator"] == 12
-    assert result["unable_to_go_ashore"]["percent"] == 41.7
+    # Twelve people, seventeen answers: the first group answered for two calls.
+    assert result["unable_to_go_ashore"]["numerator"] == 10
+    assert result["unable_to_go_ashore"]["denominator"] == 17
+    assert result["unable_to_go_ashore"]["percent"] == 58.8
     assert result["questions"]["went_ashore"]["distribution"] == [
-        {"answer": "NO", "respondents": 5}, {"answer": "YES", "respondents": 7}]
+        {"answer": "NO", "respondents": 10}, {"answer": "YES", "respondents": 7}]
 
 
-def test_cross_month_latest_answer_does_not_double_count_returning_cohort():
+def test_a_returning_cohort_answers_once_for_each_call_and_stays_one_group_of_people():
     january = event(1, 101, 5, month=1, sequence=99, went_ashore="NO")
     february = event(2, 101, 5, month=2, sequence=1, went_ashore="YES")
     other = event(3, 202, 7, month=2, sequence=0, went_ashore="NO")
@@ -51,8 +52,8 @@ def test_cross_month_latest_answer_does_not_double_count_returning_cohort():
     assert published([february, other])["unable_to_go_ashore"]["numerator"] == 7
     union = published([other, january, february])
     assert union["respondents"] == 12 and union["responses"] == 17
-    assert union["unable_to_go_ashore"]["numerator"] == 7
-    assert union["questions"]["went_ashore"]["applicable_respondents"] == 12
+    assert union["unable_to_go_ashore"]["numerator"] == 12
+    assert union["questions"]["went_ashore"]["applicable_respondents"] == 17
 
 
 def test_latest_applicable_answer_uses_shared_rank_and_skips_missing_answers():
@@ -67,16 +68,16 @@ def test_latest_applicable_answer_uses_shared_rank_and_skips_missing_answers():
         {"answer": "DELAYED", "respondents": 5}, {"answer": "NONE", "respondents": 7}]
 
 
-def test_barrier_union_counts_a_cohort_once_even_after_later_answer_changes():
+def test_barriers_count_each_call_once_over_everyone_who_answered():
     rows = [event(1, 101, 5, sequence=1, barriers=["transport_unavailable"]),
             event(2, 101, 5, sequence=2, barriers=["transport_unavailable"]),
             event(3, 101, 5, month=2, barriers=[]),
             event(4, 202, 7, month=2, barriers=[])]
     result = published(rows)
     barrier = next(row for row in result["barriers"] if row["code"] == "transport_unavailable")
-    assert barrier["respondents"] == 5
-    assert result["questions"]["barriers"]["distribution"] == []
-    assert result["questions"]["barriers"]["applicable_respondents"] == 12
+    assert (barrier["respondents"], barrier["sample"], barrier["percent"]) == (10, 22, 45.5)
+    assert result["questions"]["barriers"]["distribution"] == [{"answer": "transport_unavailable", "respondents": 10}]
+    assert result["questions"]["barriers"]["applicable_respondents"] == 22
 
 
 def test_overlapping_port_filters_share_cohort_identity_without_expansion():
