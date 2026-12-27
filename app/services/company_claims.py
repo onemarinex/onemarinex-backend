@@ -218,6 +218,17 @@ def approve_claim(
     return claim
 
 
+def review_and_approve(db: Session, *, claim: VesselRoleClaim, actor, **decision) -> VesselRoleClaim:
+    """Both steps in the caller's one transaction, so a refused approval undoes the review too.
+
+    Done apart, a conflict would strand an accepted declaration UNDER_REVIEW and
+    take away the aggregates it already allowed.
+    """
+    if claim.status != "UNDER_REVIEW":
+        begin_review(db, claim=claim, actor=actor)
+    return approve_claim(db, claim=claim, actor=actor, **decision)
+
+
 def reject_claim(db: Session, *, claim, actor, reason: str) -> VesselRoleClaim:
     _require_superadmin(actor)
     if not (reason or "").strip():

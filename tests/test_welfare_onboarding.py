@@ -9,7 +9,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
-from app.api.v1 import routes_welfare_onboarding as routes, routes_welfare_workspace
+from app.api.v1 import routes_welfare_onboarding as routes, routes_welfare_profile, routes_welfare_workspace
 from app.api.v1.routes_auth import authorized_workspaces, get_current_user, get_current_user_optional
 from app.db.models.shipping_company import ShippingCompany, CompanyUserMembership
 from fastapi import Response
@@ -19,13 +19,15 @@ from app.db.models.port import Port
 from app.db.models.port_geography import PortGeography
 from app.db.models.welfare_organization import (WelfareInvitation, WelfareMembership, WelfareOnboardingAudit,
     WelfareOnboardingDraft, WelfareOrganization, WelfareScope, WelfareScopePort)
+from app.db.models.welfare_profile import WelfareProfile, WelfareProfileAudit
 from app.db.session import get_db
+from app.services.welfare_access import may_access_welfare_aggregate
 
 
 @pytest.fixture
 def api():
     engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
-    for model in (User, Port, PortGeography, PortRule, ShippingCompany, CompanyUserMembership, WelfareOrganization, WelfareScope, WelfareScopePort, WelfareMembership, WelfareOnboardingDraft, WelfareOnboardingAudit, WelfareInvitation):
+    for model in (User, Port, PortGeography, PortRule, ShippingCompany, CompanyUserMembership, WelfareOrganization, WelfareScope, WelfareScopePort, WelfareMembership, WelfareOnboardingDraft, WelfareOnboardingAudit, WelfareInvitation, WelfareProfile, WelfareProfileAudit):
         model.__table__.create(engine)
     with Session(engine) as db:
         db.add_all([User(id=1, email="admin@example.invalid", hashed_password="test"),
@@ -250,3 +252,63 @@ def test_cookie_invitation_and_membership_are_rechecked(api, monkeypatch):
     assert client.get(f"/organizations/{organization_id}/me").status_code == 404
     spaces = authorized_workspaces(Response(), current_user=actor, db=db)["workspaces"]
     assert f"/welfare-organization/{organization_id}" not in [entry["path"] for entry in spaces]
+
+
+def test_activated_access_and_details_change_in_place_with_a_reason(api, monkeypatch):
+    client, app, db = api
+    monkeypatch.setattr(routes.mail, "is_configured", lambda: True)
+    monkeypatch.setattr(routes.mail, "send_email", lambda *a: True)
+    app.include_router(routes_welfare_profile.router, prefix="/organizations/{organization_id}/profile")
+    db.add_all([Port(id=2, name="Second", code="second", canonical_key="second"), Port(id=3, name="Abroad", code="abroad", canonical_key="abroad"),
+                PortGeography(port_id=2, country_code="IN", evidence_reference="r", updated_by_user_id=1),
+                PortGeography(port_id=3, country_code="SG", evidence_reference="r", updated_by_user_id=1)])
+    db.commit()
+    draft_id = complete_draft(client)
+    saved = client.get(f"/drafts/{draft_id}").json()["details"]
+    scope = saved["proposed_scope"]
+    assert client.put(f"/drafts/{draft_id}/access", json={**scope, "reason": "x"}).status_code == 409  # still a draft
+    assert client.post(f"/drafts/{draft_id}/complete", json={"confirm_evidence_reviewed": True}).status_code == 200
+    organization_id = db.query(WelfareOrganization.id).scalar()
+    db.add(WelfareMembership(organization_id=organization_id, user_id=2, role="ADMIN", enabled=True))
+    db.commit()
+
+    def allowed(port, export=False):
+        return may_access_welfare_aggregate(db, user_id=2, organization_id=organization_id, module="overview",
+                                            data_category="calls", aggregate_level="port", port_ids={port}, export=export)
+
+    assert (allowed(1), allowed(2), allowed(1, True)) == (True, False, False)
+    start = scope["effective_from"]
+    for wrong in ({"port_ids": [3]}, {"port_ids": []}, {"modules": ["facilities"]}, {"modules": ["secret"]}, {"reason": "  "},
+                  {"effective_from": None}, {"effective_until": start}, {"initial_admin_email": "x@example.com"}):
+        assert client.put(f"/drafts/{draft_id}/access", json={**scope, "reason": "Wrong", **wrong}).status_code == 422, wrong
+    assert db.query(WelfareProfileAudit).count() == 0
+    changed = client.put(f"/drafts/{draft_id}/access", json={**scope, "port_ids": [2], "export_allowed": True, "reason": " New agreement "})
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["details"]["proposed_scope"]["port_ids"] == [2]
+    assert client.get(f"/drafts/{draft_id}").json()["details"]["proposed_scope"]["export_allowed"] is True
+    assert (allowed(1), allowed(2), allowed(2, True)) == (False, True, True)
+    # Saving the same scope again is not a change.
+    client.put(f"/drafts/{draft_id}/access", json={**changed.json()["details"]["proposed_scope"], "reason": "Again"})
+
+    fields = {key: saved[key] for key in ("legal_name", "organization_type", "country", "registration_number", "contact_name", "contact_email", "evidence_reference")}
+    assert client.put(f"/drafts/{draft_id}/organization", json={**fields, "contact_email": "not-an-email", "reason": "x"}).status_code == 422
+    assert client.put(f"/drafts/{draft_id}/organization", json={**fields, "initial_admin_email": "x@example.com", "reason": "x"}).status_code == 422
+    renamed = client.put(f"/drafts/{draft_id}/organization", json={**fields, "legal_name": "Renamed  Welfare", "reason": "Name certificate"})
+    assert renamed.json()["details"]["legal_name"] == db.get(WelfareOrganization, organization_id).legal_name == "Renamed Welfare"
+    db.add(WelfareOrganization(legal_name="Taken", normalized_name="TAKEN", status="DRAFT"))
+    db.commit()
+    assert client.put(f"/drafts/{draft_id}/organization", json={**fields, "legal_name": "taken", "reason": "x"}).status_code == 409
+
+    events = [event for event in client.get(f"/drafts/{draft_id}/audit").json() if "previous" in event]
+    assert [(event["action"], event["details"], event["actor"]) for event in events] == [
+        ("ACCESS_CHANGED", "New agreement", "admin@example.invalid"), ("ORGANIZATION_UPDATED", "Name certificate", "admin@example.invalid")]
+    assert (events[0]["previous"]["port_ids"], events[0]["current"]["port_ids"]) == ([1], [2])
+    assert events[0]["created_at"]
+    assert client.post(f"/drafts/{draft_id}/suspend", json={"reason": "Pause"}).status_code == 200
+    assert not allowed(2)
+    assert client.post(f"/drafts/{draft_id}/recover", json={"reason": "Resume"}).status_code == 200
+    app.dependency_overrides[get_current_user] = lambda: SimpleNamespace(id=2, email="invited@example.com", role="welfare")
+    assert client.put(f"/drafts/{draft_id}/access", json={**scope, "reason": "Mine"}).status_code == 403
+    assert client.put(f"/drafts/{draft_id}/organization", json={**fields, "reason": "Mine"}).status_code == 403
+    # HeyPorts' own reason and evidence are not shown to the organization.
+    assert client.get(f"/organizations/{organization_id}/profile/activity").json()["total"] == 0

@@ -514,3 +514,89 @@ class DisclosureHTTP(unittest.TestCase):
                                           role="VIEWER", enabled=True))
         self.db.commit()
         self.request("GET", "/api/v1/shipping-company/administration/activity", viewer, status=403)
+
+    def test_relationship_status_guides_approval_without_granting_anything(self):
+        from app.db.models.shipping_company import CompanyAuditEvent, ShippingCompany
+        from app.db.models.vessel import Vessel
+
+        rid = self.request("POST", "/api/v1/shipping-company/disclosure-requests", self.admin, {
+            "source_kind": "CALL", "source_id": self.call.id, "fields": ["rides.reference"],
+            "reason": "Review monthly restricted records", "event_start": fixture.JAN.isoformat(),
+            "event_end": (fixture.JAN + timedelta(days=20)).isoformat()}, 201).json()["id"]
+        path = f"/api/v1/superadmin/disclosure-requests/{rid}"
+        body = {"action": "APPROVE", "fields": ["rides.reference"], "reason": "Reviewed only the requested field"}
+        claim = self.db.query(VesselRoleClaim).one()
+
+        def state(**params):
+            return self.client.get(path + "/relationship", params=params, headers=self.headers(self.sa)).json()
+
+        def refused(text):
+            self.assertIn(text, self.request("POST", path + "/preview", self.sa, body, 422).text)
+
+        self.request("GET", path + "/relationship", self.admin, status=403)
+        found = state()
+        self.assertEqual((found["state"], found["blocker"]), ("APPROVED", None))
+        self.assertTrue(found["claims"][0]["covers_dates"])
+        self.request("POST", path + "/preview", self.sa, body)
+
+        # Dates outside the call, then a relationship that ended before the dates.
+        self.assertEqual(state(event_start=(fixture.JAN - timedelta(days=9)).isoformat(),
+                               event_end=(fixture.JAN - timedelta(days=8)).isoformat())["state"], "WINDOW")
+        claim.effective_start, claim.effective_end = fixture.JAN - timedelta(days=30), fixture.JAN - timedelta(days=1)
+        self.db.commit()
+        self.assertEqual(state()["state"], "OUT_OF_PERIOD")
+        refused("does not cover the dates")
+
+        # A declaration needs a decision; a conflict or missing evidence refuses it and leaves it as it was.
+        claim.effective_start, claim.effective_end, claim.status = fixture.JAN, None, "SUBMITTED"
+        self.db.flush()
+        rival = ShippingCompany(legal_name="Rival company", normalized_name="RIVAL COMPANY", status="VERIFIED")
+        self.db.add(rival)
+        self.db.flush()
+        other = VesselRoleClaim(company_id=rival.id, vessel_id=self.vessel.id, role=claim.role,
+                                effective_start=fixture.JAN, status="APPROVED")
+        self.db.add(other)
+        self.db.commit()
+        found = state()
+        self.assertEqual(found["state"], "REVIEW_NEEDED")
+        self.assertEqual([len(found["claims"]), found["claims"][0]["can_review"]], [1, True])
+        self.assertEqual(found["claims"][0]["conflicts"][0]["company_name"], "Rival company")
+        refused("Independently review")
+        approve = f"/api/v1/superadmin/company-claims/{claim.id}/approve"
+        evidence = {"evidence_type": "DOC", "evidence_reference": "DOC-1", "reason": "Checked"}
+        self.request("POST", approve, self.sa, evidence, 409)
+        self.db.expire_all()
+        self.assertEqual(claim.status, "SUBMITTED")
+        other.status, other.revoked_at = "REVOKED", fixture.NOW
+        self.db.flush()
+        claim.status = "AUTO_ACCEPTED"
+        self.db.commit()
+        self.assertEqual((state()["state"], state()["claims"][0]["conflicts"]), ("REVIEW_NEEDED", []))
+        self.request("POST", approve, self.sa, {"reason": "no evidence"}, 400)
+        self.request("POST", approve, self.admin, evidence, 403)
+        self.db.expire_all()
+        self.assertEqual(claim.status, "AUTO_ACCEPTED")
+        self.assertEqual(self.db.query(CompanyAuditEvent).filter_by(target_type="vessel_role_claim").count(), 0)
+        self.request("POST", approve, self.sa, evidence)
+        events = self.db.query(CompanyAuditEvent).filter_by(target_type="vessel_role_claim", target_id=claim.id).order_by(CompanyAuditEvent.id)
+        self.assertEqual([(e.action, e.actor_user_id) for e in events], [("review_started", self.sa.id), ("approved", self.sa.id)])
+        self.assertEqual(state()["state"], "APPROVED")
+        seen = self.request("POST", path + "/preview", self.sa, body).json()
+
+        # Revoked after the preview: the confirmation is refused, nothing is released.
+        self.request("POST", f"/api/v1/superadmin/company-claims/{claim.id}/revoke", self.sa, {"reason": "Management changed"})
+        found = state()
+        self.assertEqual((found["state"], found["claims"][0]["status"]), ("NONE", "REVOKED"))
+        self.request("POST", path + "/decision", self.sa,
+                     {**body, "preview_sha256": seen["preview_sha256"], "expires_at": seen["expires_at"]}, 422)
+        self.assertEqual(self.db.get(CompanyDisclosureRequest, rid).status, "REQUESTED")
+
+        # A relationship with a different vessel is not a match.
+        vessel = Vessel(name="Another ship", imo_number="9321483", vessel_type="Bulk Carrier", agent_id=self.agent.id)
+        self.db.add(vessel)
+        self.db.flush()
+        self.db.add(VesselRoleClaim(company_id=self.company.id, vessel_id=vessel.id, role="ISM_MANAGER",
+                                    effective_start=fixture.JAN, status="APPROVED"))
+        self.db.commit()
+        self.assertEqual(state()["state"], "NONE")
+        refused("No matching vessel relationship")

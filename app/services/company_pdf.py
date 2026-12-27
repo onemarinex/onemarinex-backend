@@ -44,7 +44,7 @@ def executive_kpis(payload):
         ("Shore-leave calls", number(ops.get("calls_with_shore_leave")), "recorded transport activity"),
         ("Crew bookings", number(ops.get("crew_participation", summary.get("started_passenger_seats"))), "passenger seats; repeats possible"),
         ("Shore-leave call share", number(ops.get("calls_with_shore_leave_share"), "%", 1), "share of recorded calls"),
-        ("Average time ashore", number(ops.get("average_time_ashore_minutes"), " min"), "complete linked intervals"),
+        ("Average time ashore", number(ops.get("average_time_ashore_minutes"), " min"), "per completed journey"),
         ("Booked rides", number(summary.get("booked_rides")), "recorded booking activity"),
         ("Satisfaction", survey_share(survey, "satisfaction"), "survey ratings 4 or 5 / 5"),
         ("Reported obstacles", survey_share(survey, "obstacles"), "survey respondents"),
@@ -122,16 +122,17 @@ def report_section(payload, section, options):
         content.append(KPIGrid([
             ("Crew bookings", number(ops.get("crew_participation")), "passenger seats; repeats possible"),
             ("Shore-leave calls", number(ops.get("calls_with_shore_leave")), "recorded transport activity"),
-            ("Average time ashore", number(ops.get("average_time_ashore_minutes"), " min"), "complete linked intervals"),
+            ("Average time ashore", number(ops.get("average_time_ashore_minutes"), " min"), "per completed journey"),
             ("Facilities reached", number(ops.get("facilities_visited")), "recorded reach events"),
         ]))
         by_call = ops.get("shore_leave")
         if by_call:
             minutes = lambda row: number(row["minutes"], " min") if not row["withheld"] else "Withheld"
+            sample = lambda row: "too few people to show" if row["withheld"] else f"{row['journeys']} valid journeys"
             content.append(KPIGrid([
                 ("Shore leave utilisation", number(by_call["utilisation_percent"], "%", 1), f"{by_call['utilisation_journeys']} journeys / {number(by_call['crew_onboard'])} onboard"),
-                ("Average duration", minutes(by_call["full_duration"]), "pickup to port, per passenger"),
-                ("Meaningful duration", minutes(by_call["meaningful_duration"]), "after immigration on Foreign-Going"),
+                ("Average duration", minutes(by_call["full_duration"]), f"pickup to port, {sample(by_call['full_duration'])}"),
+                ("Meaningful duration (estimate)", minutes(by_call["meaningful_duration"]), f"between immigration on Foreign-Going, {sample(by_call['meaningful_duration'])}"),
                 ("Facility visits", number(by_call["facility_visits"]), f"{by_call['unique_facilities']} different facilities"),
             ]))
             content.append(p("By port call: calls that departed in this period" + (", plus vessels alongside now. " if by_call["live"] else ". ") + by_call["basis"]

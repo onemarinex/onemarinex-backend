@@ -110,7 +110,8 @@ def test_postgres_concurrent_retries_and_single_open_visit(pg):
     with TestClient(app) as client:
         assert client.post(f"/crew/visits/{same[0][1]['id']}/check-out").status_code == 200
     competing = race([uuid4(), uuid4()])
-    assert sorted(result[0] for result in competing) == [200, 409]
+    assert [result[0] for result in competing] == [200, 200]  # a second scan at the same facility is the same visit
+    assert competing[0][1]['id'] == competing[1][1]['id']
     with Session(engine) as db:
         assert db.query(WelfareVisit).filter_by(status='OPEN').count() == 1
         assert db.query(WelfareVisit).count() == 2

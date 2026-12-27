@@ -17,6 +17,14 @@ class WelfareProfile(Base):
     updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
 
 
+# Written by HeyPorts with its internal reason, so not part of the organization's own activity.
+SUPERADMIN_CHANGES = ("ACCESS_CHANGED", "ORGANIZATION_UPDATED")
+
+
+# One row per report built from the live workspace; also its report history.
+REPORT_GENERATED = "REPORT_GENERATED"
+
+
 class WelfareProfileAudit(Base):
     __tablename__ = "welfare_profile_audit"
     id = Column(Integer, primary_key=True)

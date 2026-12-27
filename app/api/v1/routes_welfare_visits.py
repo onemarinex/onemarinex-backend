@@ -21,7 +21,7 @@ from app.db.models.port import Port
 from app.db.models.user import User
 from app.db.models.vessel_call import VesselCall
 from app.db.models.welfare_facility import WelfareFacility, WelfareFacilityAudit, WelfareFacilityPortLink
-from app.db.models.welfare_visit import WelfareFacilityQr, WelfareVisit, WelfareVisitReview, WelfareVisitThrottle
+from app.db.models.welfare_visit import MAX_VISIT, WelfareFacilityQr, WelfareVisit, WelfareVisitReview, WelfareVisitThrottle
 from app.db.session import get_db
 from app.services.vessel_lifecycle import CURRENT_CALL_STATUSES
 
@@ -64,6 +64,10 @@ def _limit(db: Session, user: User):
     if limit.attempts >= 60:
         raise HTTPException(429, "Too many visit requests. Try again later.", headers={"Retry-After": "60"})
     limit.attempts += 1
+    # Every crew request passes here, so a forgotten visit is closed before it is read, shown or checked in over.
+    for visit in db.query(WelfareVisit).filter(WelfareVisit.crew_profile_id == profile.id, WelfareVisit.status == "OPEN",
+                                               WelfareVisit.checkin_at <= now - MAX_VISIT):
+        visit.checkout_at, visit.status = visit.checkin_at + MAX_VISIT, "COMPLETED"
     profile_id = profile.id
     db.commit()
     return profile_id
@@ -121,7 +125,7 @@ def _visit_output(db: Session, visit: WelfareVisit):
             "port_id": port_id, "port_timezone": zone,
             "vessel_call_id": visit.vessel_call_id, "checkin_at": _utc(visit.checkin_at).isoformat(),
             "checkout_at": _utc(visit.checkout_at).isoformat() if visit.checkout_at else None,
-            "status": visit.status, "review": {"rating": review.rating, "comment": review.comment} if review else None}
+            "status": visit.status, "auto_closed": visit.auto_closed, "review": {"rating": review.rating, "comment": review.comment} if review else None}
 
 
 class IssueQrIn(BaseModel):
@@ -206,11 +210,14 @@ def attendance_report(port_id: int = Query(gt=0), start: date = Query(), end: da
     for row in rows:
         groups.setdefault((row[0].facility_id, row[1]), []).append(row)
 
+    now = datetime.now(timezone.utc)
+
     def summary(items):
-        minutes = [(_utc(v.checkout_at) - _utc(v.checkin_at)).total_seconds() / 60 for v, _, _ in items if v.checkout_at]
+        stays = [v.stay_minutes(now) for v, _, _ in items]
+        minutes = [stay for stay in stays if stay is not None]
         ratings = [rating for _, _, rating in items if rating is not None]
         return {"visits": len(items), "crew": len({v.crew_profile_id for v, _, _ in items}),
-                "still_open": sum(v.status == "OPEN" for v, _, _ in items),
+                "still_open": stays.count(None),
                 "average_minutes": round(sum(minutes) / len(minutes)) if minutes else None,
                 "average_rating": round(sum(ratings) / len(ratings), 1) if ratings else None}
 
@@ -263,10 +270,11 @@ def revoke_qr(facility_id: int, db: Session = Depends(get_db), actor: User = Dep
 
 @crew_router.post("/resolve")
 def resolve_qr(body: QrIn, response: Response, db: Session = Depends(get_db), actor: User = Depends(get_current_user)):
-    _limit(db, actor)
+    profile_id = _limit(db, actor)
     facility = _qr(db, body.token)
+    visit = db.query(WelfareVisit).filter_by(crew_profile_id=profile_id, facility_id=facility.id, status="OPEN").first()
     response.headers["Cache-Control"] = "private, no-store"
-    return {"facility_id": facility.id, "facility_name": facility.canonical_name,
+    return {"facility_id": facility.id, "facility_name": facility.canonical_name, "open_visit": visit and _visit_output(db, visit),
             "notice": "A scan does not record a visit. Confirmation records a claim, not independently verified physical presence."}
 
 

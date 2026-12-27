@@ -22,6 +22,7 @@ from app.db.models.welfare_organization import (
     WelfareOrganization, WelfareScope, WelfareScopePort,
     WelfareOrganizationAudit,
 )
+from app.db.models.welfare_profile import SUPERADMIN_CHANGES, WelfareProfileAudit
 from app.db.models.port import Port
 from app.db.models.port_geography import PortGeography
 from app.core.config import settings, database_is_local
@@ -73,6 +74,7 @@ MODULE_NEEDS = {
     "overview": ("calls", "port"),
     "operations": ("calls", "call"),
     "facilities": ("facility_registry", "facility"),
+    "utilization": ("facility_visits", "facility"),
     "participation": ("survey", "port"),
     "experience": ("survey", "port"),
 }
@@ -92,20 +94,31 @@ def _valid_email(value):
     return True
 
 
+def detail_blockers(data):
+    """Missing or invalid identity and contact details, for whichever of them ``data`` carries."""
+    found = []
+    for field, label in REQUIRED_DETAILS.items():
+        value = getattr(data, field, None)
+        if value is None:
+            continue
+        if not value.strip():
+            found.append({"field": field, "message": f"Enter {label}."})
+        elif field.endswith("email") and not _valid_email(value.strip()):
+            found.append({"field": field, "message": "Enter a valid email address."})
+    return found
+
+
 def activation_blockers(db, data: DraftIn):
     """Everything still missing before activation, each tied to the field that fixes it."""
+    return detail_blockers(data) + scope_blockers(db, data.proposed_scope)
+
+
+def scope_blockers(db, scope: ProposedScope):
     found = []
 
     def block(field, message, **extra):
         found.append({"field": field, "message": message, **extra})
 
-    for field, label in REQUIRED_DETAILS.items():
-        value = getattr(data, field).strip()
-        if not value:
-            block(field, f"Enter {label}.")
-        elif field.endswith("email") and not _valid_email(value):
-            block(field, "Enter a valid email address.")
-    scope = data.proposed_scope
     countries = {country.upper() for country in scope.countries}
     if not countries:
         block("countries", "Choose at least one country.")
@@ -152,6 +165,15 @@ def _aware(value):
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
+def current_access(db, organization_id):
+    scope = db.get(WelfareScope, organization_id)
+    ports = db.query(WelfareScopePort.port_id).filter_by(organization_id=organization_id).order_by(WelfareScopePort.port_id)
+    return {"countries": scope.countries, "port_ids": [port_id for port_id, in ports], "modules": scope.modules,
+            "data_categories": scope.data_categories, "aggregate_levels": scope.aggregate_levels,
+            "export_allowed": scope.export_allowed, "effective_from": _aware(scope.effective_from).isoformat(),
+            "effective_until": _aware(scope.effective_until).isoformat() if scope.effective_until else None}
+
+
 DELIVERY_EVENTS = ("ACTIVATED_INVITATION_PREPARED", "INVITATION_RETRIED", "INVITATION_SENT",
                    "INVITATION_DELIVERY_FAILED", "INVITATION_REVOKED")
 
@@ -186,6 +208,8 @@ def output(db, row):
         data["blockers"] = activation_blockers(db, DraftIn.model_validate(row.payload))
     elif row.organization_id:
         data["organization_status"] = db.get(WelfareOrganization, row.organization_id).status
+        # The draft keeps the scope first approved; show the one in force now.
+        data["details"] = {**row.payload, "proposed_scope": current_access(db, row.organization_id)}
         data["invitation"] = invitation_state(db, row)
     return data
 
@@ -254,9 +278,98 @@ def reject_draft(draft_id: int, body: RejectionIn, db: Session = Depends(get_db)
 
 @router.get("/{draft_id}/audit")
 def draft_audit(draft_id: int, db: Session = Depends(get_db), actor: User = Depends(superadmin)):
-    load(db, draft_id)
-    return [{"actor_id": event.actor_id, "action": event.action, "details": event.details, "created_at": event.created_at}
-            for event in db.query(WelfareOnboardingAudit).filter_by(draft_id=draft_id).order_by(WelfareOnboardingAudit.id)]
+    row = load(db, draft_id)
+    events = [{"actor_id": event.actor_id, "action": event.action, "details": event.details, "created_at": event.created_at}
+              for event in db.query(WelfareOnboardingAudit).filter_by(draft_id=draft_id).order_by(WelfareOnboardingAudit.id)]
+    if row.organization_id:
+        for event in db.query(WelfareProfileAudit).filter(WelfareProfileAudit.organization_id == row.organization_id,
+                WelfareProfileAudit.action.in_(SUPERADMIN_CHANGES)).order_by(WelfareProfileAudit.id):
+            current = dict(event.current)
+            events.append({"actor_id": event.actor_id, "action": event.action, "details": current.pop("reason", None),
+                           "previous": event.previous, "current": current, "created_at": event.created_at})
+        events.sort(key=lambda event: _aware(event["created_at"]))
+    names = dict(db.query(User.id, func.coalesce(User.name, User.email)).filter(User.id.in_({e["actor_id"] for e in events})))
+    return [{**event, "actor": names.get(event["actor_id"])} for event in events]
+
+
+class ChangeReason(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    reason: str = Field(min_length=1, max_length=1000)
+
+
+class AccessIn(ChangeReason, ProposedScope):
+    pass
+
+
+class OrganizationIn(ChangeReason):
+    """Identity and contact only. The administrator changes through invitations and memberships."""
+    legal_name: str = Field(max_length=255)
+    organization_type: str = Field(max_length=120)
+    country: str = Field(max_length=120)
+    registration_number: str = Field(max_length=120)
+    contact_name: str = Field(max_length=120)
+    contact_email: str = Field(max_length=255)
+    evidence_reference: str = Field(max_length=1000)
+
+
+def _activated(db, draft_id):
+    row = load(db, draft_id, lock=True)
+    if row.status != "COMPLETED" or not row.organization_id:
+        raise HTTPException(409, "Only an activated organization can be changed here. Edit the draft instead.")
+    # Every access check locks the organization first, so a change waits for reads in progress.
+    return row, db.query(WelfareOrganization).filter_by(id=row.organization_id).with_for_update().one()
+
+
+def _refuse(blockers):
+    if blockers:
+        raise HTTPException(422, " ".join(item["message"] for item in blockers))
+
+
+def _record_change(db, organization, actor, action, previous, current, reason):
+    db.add(WelfareProfileAudit(organization_id=organization.id, actor_id=actor.id, action=action,
+                               previous=previous, current={**current, "reason": reason}))
+
+
+@router.put("/{draft_id}/access")
+def update_access(draft_id: int, body: AccessIn, db: Session = Depends(get_db), actor: User = Depends(superadmin)):
+    """Change what an existing organization may see; it applies from its next request."""
+    row, organization = _activated(db, draft_id)
+    _refuse(scope_blockers(db, body))
+    previous = current_access(db, organization.id)
+    scope = db.get(WelfareScope, organization.id)
+    scope.countries = sorted({country.upper() for country in body.countries})
+    for field in ("modules", "data_categories", "aggregate_levels", "export_allowed", "effective_from", "effective_until"):
+        setattr(scope, field, getattr(body, field))
+    before, after = set(previous["port_ids"]), set(body.port_ids)
+    if before - after:
+        db.query(WelfareScopePort).filter(WelfareScopePort.organization_id == organization.id,
+                                          WelfareScopePort.port_id.in_(before - after)).delete(synchronize_session=False)
+    db.add_all([WelfareScopePort(organization_id=organization.id, port_id=port_id) for port_id in sorted(after - before)])
+    db.flush()
+    current = current_access(db, organization.id)
+    if current != previous:
+        _record_change(db, organization, actor, "ACCESS_CHANGED", previous, current, body.reason)
+    db.commit()
+    return output(db, row)
+
+
+@router.put("/{draft_id}/organization")
+def update_organization(draft_id: int, body: OrganizationIn, db: Session = Depends(get_db), actor: User = Depends(superadmin)):
+    row, organization = _activated(db, draft_id)
+    _refuse(detail_blockers(body))
+    current = body.model_dump(exclude={"reason"})
+    current["legal_name"] = " ".join(current["legal_name"].split())
+    previous = {key: row.payload.get(key, "") for key in current}
+    if current != previous:
+        organization.legal_name, organization.normalized_name = current["legal_name"], current["legal_name"].upper()
+        row.payload = {**row.payload, **current}
+        _record_change(db, organization, actor, "ORGANIZATION_UPDATED", previous, current, body.reason)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Another organization already uses this legal name.") from None
+    return output(db, row)
 
 
 class VerifyIn(BaseModel):

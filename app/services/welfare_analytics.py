@@ -183,8 +183,10 @@ def operational(
             finish = next((t for t in returns if t >= pickups[0]), None)
             if finish:
                 spans.setdefault(person, []).append((pickups[0], finish))
-                journey_intervals.append((finish-pickups[0]).total_seconds()/60)
-                duration_people.add(person)
+                # A ride back to the port on its own is not a whole journey ashore.
+                if (b.quote_snapshot or {}).get("transfer_direction") != "return_to_port":
+                    journey_intervals.append((finish-pickups[0]).total_seconds()/60)
+                    duration_people.add(person)
             else:
                 unfinished.add(person)
     minutes = [

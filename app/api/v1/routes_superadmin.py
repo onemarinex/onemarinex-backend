@@ -962,6 +962,7 @@ def track_magic_links(
             CabBooking.booking_id,
             CabBooking.port.label("booking_port"),
             CabBooking.quote_snapshot,
+            CabBooking.trip_type,
             VesselCall.port_timezone.label("call_port_timezone"),
             CabBooking.aggregator_name,
             CabBooking.driver_name,
@@ -1043,9 +1044,10 @@ def track_magic_links(
 
     # The booking's frozen zone, or None; never the mutable current registry.
     from app.services.booking_service import frozen_port_timezone
+    from app.services.magic_link_service import visible_stops
     response: List[Dict[str, Any]] = []
     for row in link_rows:
-        itinerary = row.itinerary_stops or []
+        itinerary = visible_stops(row.trip_type, row.itinerary_stops)
         latest_event = latest_event_by_link.get(row.id)
         response.append(
             {
@@ -1062,7 +1064,7 @@ def track_magic_links(
                 "crew_hpid": row.crew_hpid,
                 "pickup_address": row.pickup_address,
                 "drop_address": row.drop_address,
-                "reached_count": len(reached_stop_ids.get(row.id, set())),
+                "reached_count": sum(str(stop.get("id")) in reached_stop_ids.get(row.id, set()) for stop in itinerary if isinstance(stop, dict)),
                 "itinerary_count": len(itinerary),
                 "latest_reached_at": latest_event.reached_at if latest_event else None,
                 "latest_reached_latitude": latest_event.latitude if latest_event else None,

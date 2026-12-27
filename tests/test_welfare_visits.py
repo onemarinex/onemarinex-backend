@@ -1,5 +1,5 @@
 """Institutional visits are gated, explicit, crew-owned and idempotent."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -123,6 +123,11 @@ def test_explicit_visit_retry_checkout_review_and_ownership(api):
     again = client.post('/crew/visits/check-in', json={**body, 'request_key': str(uuid4())}).json()
     assert (again['id'], again['already_recorded'], db.query(WelfareVisit).count()) == (visit_id, True, 1)
     assert client.put(f'/crew/visits/{visit_id}/review', json={'rating': 4}).status_code == 409
+    seen = lambda: client.post('/crew/visits/resolve', json={'token': token}).json()['open_visit']
+    assert resolved.json()['open_visit'] is None
+    db.get(WelfareVisit, visit_id).checkin_at = datetime.now(timezone.utc) - timedelta(minutes=80)
+    db.commit()
+    assert (seen()['id'], seen()['status']) == (visit_id, 'OPEN')  # a scan offers check-out; it never checks out by itself
     actor.id = 3
     assert client.post(f'/crew/visits/{visit_id}/check-out').status_code == 404
     assert client.put(f'/crew/visits/{visit_id}/review', json={'rating': 5}).status_code == 404
@@ -265,15 +270,47 @@ def test_attendance_report_counts_port_local_days_visits_and_people(api):
     visit = lambda crew, start, end: WelfareVisit(facility_id=1, crew_profile_id=crew, checkin_request_key=str(uuid4()),
         checkin_at=start, checkout_at=end, status='COMPLETED' if end else 'OPEN')
     # 25 Dec 18:30 UTC is midnight on the 26th in India; 26 Dec 18:30 UTC is already the 27th.
-    counted = [visit(1, at(25, 18, 30), at(25, 19, 30)), visit(1, at(26, 5), at(26, 5, 30)), visit(2, at(26, 6), None)]
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at(26, 12)
+    monkeypatch.setattr(routes, 'datetime', Clock)
+    counted = [visit(1, at(25, 18, 30), at(25, 19, 30)), visit(1, at(26, 5), at(26, 5, 30)), visit(2, at(26, 6), None),
+               visit(3, at(25, 20), None), visit(1, at(26, 5, 40), at(26, 17, 40))]  # forgotten: past the limit, and closed at it. Both count as 12 hours.
     db.add_all([*counted, visit(2, at(25, 18, 29), at(25, 18, 40)), visit(1, at(26, 18, 30), at(26, 19))])
     db.flush()
     db.add(WelfareVisitReview(visit_id=counted[0].id, rating=4))
     db.commit()
     report = client.get(url).json()
-    figures = {'visits': 3, 'crew': 2, 'still_open': 1, 'average_minutes': 45, 'average_rating': 4.0}
+    figures = {'visits': 5, 'crew': 3, 'still_open': 1, 'average_minutes': round((60 + 30 + 720 + 720) / 4), 'average_rating': 4.0}
     assert report == {'port_timezone': 'Asia/Kolkata', 'total': figures,
                       'facilities': [{'facility_id': 1, 'facility_name': 'Centre', **figures}]}
     assert client.get(url.replace('end=2026-12-26', 'end=2026-12-25')).status_code == 422
     actor.id, actor.role = 2, 'crew'
     assert client.get(url).status_code == 403
+
+
+def test_a_visit_nobody_checked_out_of_closes_after_twelve_hours_and_the_next_scan_checks_in(api):
+    client, db, actor, monkeypatch = api
+    monkeypatch.setattr(settings, 'WELFARE_VISITS_ENABLED', True)
+    token = client.post('/admin/facilities/1/qr').json()['token']
+    actor.id, actor.role = 2, 'crew'
+    enter = lambda: client.post('/crew/visits/check-in', json={'token': token, 'request_key': str(uuid4()), 'confirm': True}).json()
+    seen = lambda: client.post('/crew/visits/resolve', json={'token': token}).json()['open_visit']
+    first = enter()
+
+    def began(ago):
+        db.get(WelfareVisit, first['id']).checkin_at = datetime.now(timezone.utc) - ago
+        db.commit()
+    began(timedelta(hours=11, minutes=59))
+    assert seen()['id'] == first['id']
+    began(timedelta(hours=30))
+    assert seen() is None  # so the page offers check-in
+    closed = client.get('/crew/visits').json()[0]
+    assert (closed['status'], closed['auto_closed']) == ('COMPLETED', True)
+    row = db.get(WelfareVisit, first['id'])
+    assert row.checkout_at - row.checkin_at == timedelta(hours=12) and row.stay_minutes(datetime.now(timezone.utc)) == 720
+    second = enter()
+    assert (second['status'], second['id'] != first['id'], second.get('already_recorded')) == ('OPEN', True, None)
+    done = client.post(f"/crew/visits/{second['id']}/check-out").json()
+    assert (done['status'], done['auto_closed']) == ('COMPLETED', False)

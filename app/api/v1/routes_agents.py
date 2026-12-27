@@ -1109,7 +1109,10 @@ class ShoreLeaveReportOut(BaseModel):
     average_duration_minutes: Optional[float] = None
     # Between the immigration checkpoints on Foreign-Going vessels; None on reports saved before 26 Dec 2026.
     average_meaningful_minutes: Optional[float] = None
-    # Passenger journeys whose recorded times allow each average.
+    # Completed journeys whose recorded times allow each average.
+    duration_journeys: Optional[int] = None
+    meaningful_journeys: Optional[int] = None
+    # Passenger counts on reports saved before 27 Dec 2026, when averages were weighted by passenger.
     duration_passengers: Optional[int] = None
     meaningful_passengers: Optional[int] = None
     facility_visits: Optional[int] = None
@@ -1422,7 +1425,7 @@ def shore_leave_report(
         if person is not None and not is_back
     }
     # The averages come from the same calculation as the company, welfare and
-    # Super Admin views: minutes times passengers, over those passengers.
+    # Super Admin views: one completed journey is one sample.
     from app.services.shore_leave_figures import summarise
 
     figures = summarise(db, [call])
@@ -1488,8 +1491,8 @@ def shore_leave_report(
         completed_trips=completed_trips,
         average_duration_minutes=figures["full_duration"]["minutes"],
         average_meaningful_minutes=figures["meaningful_duration"]["minutes"],
-        duration_passengers=figures["full_duration"]["passengers"],
-        meaningful_passengers=figures["meaningful_duration"]["passengers"],
+        duration_journeys=figures["full_duration"]["journeys"],
+        meaningful_journeys=figures["meaningful_duration"]["journeys"],
         facility_visits=figures["facility_visits"],
         returned_safely=returned,
         still_ashore=still_ashore,
