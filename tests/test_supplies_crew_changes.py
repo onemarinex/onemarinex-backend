@@ -198,13 +198,16 @@ def test_notices_are_private_and_whatsapp_needs_a_template(env, clock, monkeypat
     sql(env, "UPDATE users SET mobile_number='+15550001111' WHERE id=1")
     first = ordered(env)
     assert sent == []  # no approved template configured
-    monkeypatch.setattr(notices.settings, "WHATSAPP_SUPPLIES_TEMPLATE", "supplies_update")
+    monkeypatch.setattr(notices.settings, "WHATSAPP_SUPPLIES_TEMPLATE", "heyports_supplies_update")
     key = ordered(env)
     act(env, "stage", ADMIN, id=key, stage="Packed")
     act(env, "stage", ADMIN, id=key, stage="Out for delivery")
-    act(env, "deliver", ADMIN, id=key, otp=code(env, key))
+    act(env, "stage", ADMIN, 409, id=key, stage="Out for delivery")  # a second press sends nothing
+    otp = code(env, key)
+    act(env, "deliver", ADMIN, id=key, otp=otp)
+    act(env, "deliver", ADMIN, 409, id=key, otp=otp)
     window = "22 Dec · 18:00–20:00 IST"
-    assert sent == [("+15550001111", "supplies_update", [status, key, window])
+    assert sent == [("+15550001111", "heyports_supplies_update", [key, status, window])
                     for status in ("Out for delivery", "Delivered")]
     rows = sql(env, "SELECT title, port_name, audience_type FROM notifications ORDER BY id")
     assert [r[0] for r in rows] == ["Order confirmed", "Order confirmed", "Packed", "Out for delivery", "Order delivered"]
@@ -219,6 +222,7 @@ def test_notices_are_private_and_whatsapp_needs_a_template(env, clock, monkeypat
     assert sent == []
     quote(env, offered), quote(env, offered, 409), quote(env, turned_down)
     act(env, "unavailable", ADMIN, id=refused, note="Discontinued")
+    act(env, "unavailable", ADMIN, 409, id=refused, note="Discontinued")
     act(env, "decline", id=turned_down)
     port = env.client.get("/supplies").json()["ports"][0]
     accepted = place(env, dict(checkout(env), requestId=offered, items=[], total=4 + port["fee"]))["id"]
@@ -227,8 +231,8 @@ def test_notices_are_private_and_whatsapp_needs_a_template(env, clock, monkeypat
     act(env, "deliver", ADMIN, id=accepted, otp=code(env, accepted))
     act(env, "cancel", id=ordered(env))
     assert [m[2] for m in sent] == [
-        ["Quote ready", offered, "Cable"], ["Quote ready", turned_down, "Lamp"], ["Unavailable", refused, "Radio"],
-        ["Out for delivery", accepted, window], ["Delivered", accepted, window]]
+        [offered, "Quote ready", "Cable"], [turned_down, "Quote ready", "Lamp"], [refused, "Unavailable", "Radio"],
+        [accepted, "Out for delivery", window], [accepted, "Delivered", window]]
 
 
 def ask(env, name, **more):
