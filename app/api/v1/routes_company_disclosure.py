@@ -532,7 +532,30 @@ RELATIONSHIP_BLOCKERS = {
     "WINDOW": "The dates selected do not overlap this port call. Choose dates inside it.",
     "NONE": "No matching vessel relationship. The company must declare this vessel and give evidence, "
             "and a Super Admin must approve it in Company Review, before restricted data can be released.",
+    "CALL": "The relationship is approved, but it does not reach this port call. Check the relationship's start "
+            "and end in Company Review against the arrival and departure of this call.",
 }
+
+
+def relationship_blocker(db, row, state, start, end):
+    """The reason, then exactly which company, vessel and dates an approval has to match."""
+    if state not in RELATIONSHIP_BLOCKERS:
+        return None
+    call, start, end = relationship_window(db, row, start, end)
+    text = RELATIONSHIP_BLOCKERS[state]
+    if state == "WINDOW":
+        return text
+    company = db.get(ShippingCompany, row.company_id).legal_name
+    text += (f" Needed: {company}, {call.vessel_name} (IMO {call.imo_number or 'not recorded'}), "
+             f"{start:%d %b %Y} to {end:%d %b %Y}.")
+    if state == "NONE":
+        others = db.query(VesselRoleClaim.declared_vessel_name, VesselRoleClaim.imo_number).filter(
+            VesselRoleClaim.company_id == row.company_id, VesselRoleClaim.status == "APPROVED",
+            VesselRoleClaim.revoked_at.is_(None)).distinct().limit(10).all()
+        if others:
+            text += " Approved for this company now: " + "; ".join(
+                f"{name or 'unnamed vessel'} (IMO {imo or 'not recorded'})" for name, imo in others) + "."
+    return text
 
 
 def relationship_window(db, row, start, end):
@@ -542,7 +565,8 @@ def relationship_window(db, row, start, end):
         escalation = db.get(Escalation, row.source_id)
         at = case_time(case_source(db, escalation.source_kind, escalation.source_id))
         return call, at, at + timedelta(microseconds=1)
-    return call, max(start, aware(call.started_at)), min(end, aware(call.ended_at or now() + timedelta(days=7)))
+    # An open call has no end yet. Using the clock here gave each preview a new end, so approval never matched it.
+    return call, max(start, aware(call.started_at)), min(end, aware(call.ended_at)) if call.ended_at else end
 
 
 def company_claims(db, row, call):
@@ -563,6 +587,11 @@ def relationship_state(db, row, start, end):
     live = company_claims(db, row, call).filter(VesselRoleClaim.revoked_at.is_(None))
     approved = live.filter(VesselRoleClaim.status == "APPROVED")
     if overlapping(approved, start, end).first():
+        if row.source_kind == "CALL":
+            try:
+                selected_call(db, row.company_id, row.vessel_call_id)
+            except HTTPException:
+                return "CALL"
         return "APPROVED"
     if overlapping(live.filter(VesselRoleClaim.status.in_(REVIEWABLE)), start, end).first():
         return "REVIEW_NEEDED"
@@ -586,7 +615,7 @@ def scope_for(db, row, body):
     if row.source_kind == "CALL":
         state = relationship_state(db, row, start, end)
         if state != "APPROVED":
-            raise HTTPException(422, RELATIONSHIP_BLOCKERS[state])
+            raise HTTPException(422, relationship_blocker(db, row, state, start, end))
         _, start, end = relationship_window(db, row, start, end)
         selected_call(db, row.company_id, row.vessel_call_id)
     if expiry.tzinfo is None or not now() < expiry <= now() + timedelta(days=7):
@@ -1080,6 +1109,7 @@ def relationship(
         raise HTTPException(422, "Use dates with time zones.")
     start, end = event_start or aware(row.event_start), event_end or aware(row.event_end)
     state = relationship_state(db, row, start, end)
+    blocker = relationship_blocker(db, row, state, start, end)
     call, start, end = relationship_window(db, row, start, end)
     claims = company_claims(db, row, call)
     in_period = {id for id, in overlapping(claims.with_entities(VesselRoleClaim.id), start, end)} if start < end else set()
@@ -1098,7 +1128,7 @@ def relationship(
             "review_note": claim.review_reason, "covers_dates": claim.id in in_period, "can_review": reviewable and claim.id in in_period,
             "conflicts": [dict(zip(("id", "company_name", "status", "effective_start", "effective_end"), conflict)) for conflict in conflicts],
         })
-    return {"state": state, "blocker": RELATIONSHIP_BLOCKERS.get(state), "claims": items}
+    return {"state": state, "blocker": blocker, "claims": items}
 
 
 @admin_router.get("/disclosure-requests/{request_id}/source")

@@ -254,6 +254,33 @@ def _get_request(db, port_id, owner, key):
     return row["details"]
 
 
+def _photos(db, photos, what):
+    from app.services.supplies_images import store
+    if not isinstance(photos, list) or len(photos) > 5:
+        raise HTTPException(422, f"Add up to 5 {what} images.")
+    return [store(db, photo, True) for photo in photos]
+
+
+def _link(value, what):
+    from app.services.supplies_images import public_image_url
+    try:
+        return public_image_url(value)
+    except ValueError:
+        raise HTTPException(422, f"Provide a valid public HTTPS {what}.")
+
+
+def _alternative(db, value):
+    """The different product the port team offers: shown to this crew member before they accept."""
+    if not isinstance(value, dict):
+        raise HTTPException(422, "Enter a valid alternative product.")
+    found = {"name": _string(value.get("name")), "details": _string(value.get("details", ""), 2000, False)}
+    if value.get("url"):
+        found["url"] = _link(value["url"], "alternative product link")
+    if value.get("images"):
+        found["images"] = _photos(db, value["images"], "alternative product")
+    return found
+
+
 def _change_request(db, actor, request, status, **fields):
     expected = "Pending" if status in ("Quoted", "Unavailable") else "Quoted"
     if request["status"] != expected:
@@ -328,7 +355,8 @@ def _order(db, port, actor, customer, body, editing=False):
         if request.get("voyage") and port.get("voyage") and request["voyage"]["call"] != port["voyage"]["call"]:
             raise HTTPException(409, "This request belongs to a different vessel call.")
         # A quote covers the requested quantity as a whole. Never add markup again.
-        lines = [{"name": request["name"], "qty": request["qty"], "price": _amount(request["quote"])}]
+        name = request.get("alternative", {}).get("name") or request["name"]
+        lines = [{"name": name, "qty": request["qty"], "price": _amount(request["quote"])}]
     else:
         lines = _cart(port, body.get("items"))
     if any(item["price"] <= 0 for item in lines):
@@ -532,19 +560,13 @@ def act(db, port: dict, user_id: int, customer: str, admin: bool, action: str, b
             details["voyage"] = port["voyage"]
         elif "statedVessel" in port:
             details["statedVessel"] = port["statedVessel"]
-        from app.services.supplies_images import store, public_image_url
         details["instructions"] = _string(body.get("instructions", ""), 2000, False)
         if body.get("referenceUrl"):
-            try:
-                details["referenceUrl"] = public_image_url(body["referenceUrl"])
-            except ValueError:
-                raise HTTPException(422, "Provide a valid public HTTPS product reference.")
+            details["referenceUrl"] = _link(body["referenceUrl"], "product reference")
         # `referenceImage` is what a page opened before 22 Dec 2026 still sends.
         photos = body.get("referenceImages") or [body[k] for k in ("referenceImage",) if body.get(k)]
-        if not isinstance(photos, list) or len(photos) > 5:
-            raise HTTPException(422, "Add up to 5 reference images.")
         if photos:
-            details["referenceImages"] = [store(db, photo, True) for photo in photos]
+            details["referenceImages"] = _photos(db, photos, "reference")
         db.execute(text("""INSERT INTO supplies_requests(id,port_id,user_id,details)
                            VALUES (:key,:port,:owner,CAST(:data AS jsonb))"""),
                    {"key": key, "port": port_id, "owner": user_id, "data": json.dumps(details)})
@@ -560,6 +582,8 @@ def act(db, port: dict, user_id: int, customer: str, admin: bool, action: str, b
             amount = _amount(body.get("quote"))
             if not 0 < amount <= Decimal("99999999.99"):
                 raise HTTPException(422, "Quote must be positive and within the supported range.")
+            if body.get("alternative"):
+                note["alternative"] = _alternative(db, body["alternative"])
             _change_request(db, user_id, request, "Quoted", quote=float(amount), currency=port["currency"], **note)
         else:
             _change_request(db, user_id, request, "Declined" if action == "decline" else "Unavailable", **note)

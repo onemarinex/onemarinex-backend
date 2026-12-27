@@ -605,9 +605,11 @@ async def thumbnail(folder: str, name: str):
 
 @router.get("/references/{key}")
 def reference(key: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    if user.role != "superadmin":
-        raise HTTPException(403, "Super Admin access required.")
-    value = db.scalar(text("SELECT content FROM supplies_media WHERE id=:key AND private"), {"key": key})
+    # A crew member sees only the photos on their own requests: theirs, and the alternative offered to them.
+    mine = user.role == "superadmin" or db.scalar(text("""SELECT 1 FROM supplies_requests WHERE user_id=:user AND (
+        details->'referenceImages' @> to_jsonb(CAST(:key AS text))
+        OR details->'alternative'->'images' @> to_jsonb(CAST(:key AS text))) LIMIT 1"""), {"user": user.id, "key": key})
+    value = mine and db.scalar(text("SELECT content FROM supplies_media WHERE id=:key AND private"), {"key": key})
     if not value:
         raise HTTPException(404, "Image unavailable.")
     return Response(bytes(value), media_type="image/png", headers={"Cache-Control": "private, no-store"})
