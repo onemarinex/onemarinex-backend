@@ -594,5 +594,6 @@ These changes add no database column and rewrite no saved row. The minimum order
 500 INR of items. Emergency orders promise 3 hours unless a port sets its own number.
 
 `WHATSAPP_SUPPLIES_TEMPLATE` is the name of a Meta-approved template with three
-text parameters: status, order ID and delivery. While it is empty, no Supplies
-WhatsApp message is sent. In-app notifications do not depend on it.
+text parameters: status, order or request ID, and the delivery window (for a request,
+the item name). It is used for four events only: Out for delivery, Delivered, Quote ready
+and Unavailable. While it is empty, no Supplies WhatsApp message is sent. In-app notifications do not depend on it.

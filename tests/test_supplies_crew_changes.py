@@ -35,10 +35,11 @@ def code(env, key, status=200):
     return response.json().get("otp")
 
 
-def quote(env, key):
+def quote(env, key, status=200, **more):
     env.actor["user"] = ADMIN
     port = next(p for p in env.client.get("/supplies", params={"port": 101}).json()["ports"] if p["id"] == 101)
-    act(env, "quote", ADMIN, id=key, quote=4, currency=port["currency"], settingsRevision=port["settingsRevision"])
+    return act(env, "quote", ADMIN, status, id=key, quote=4, currency=port["currency"],
+               settingsRevision=port["settingsRevision"], **more)
 
 
 def mine(env, key):
@@ -204,13 +205,63 @@ def test_notices_are_private_and_whatsapp_needs_a_template(env, clock, monkeypat
     act(env, "deliver", ADMIN, id=key, otp=code(env, key))
     window = "22 Dec · 18:00–20:00 IST"
     assert sent == [("+15550001111", "supplies_update", [status, key, window])
-                    for status in ("Booked", "Packed", "Out for delivery", "Delivered")]
+                    for status in ("Out for delivery", "Delivered")]
     rows = sql(env, "SELECT title, port_name, audience_type FROM notifications ORDER BY id")
     assert [r[0] for r in rows] == ["Order confirmed", "Order confirmed", "Packed", "Out for delivery", "Order delivered"]
     assert {r[1:] for r in rows} == {("supplies:user:1", "crew_member")}
     body = checkout(env)
     place(env, body), place(env, body)  # a retry does not notify twice
-    assert len(sent) == 5 and first
+    assert len(sent) == 2 and first
+
+    # Special requests: a quote and "unavailable" are sent; asking, accepting, declining and cancelling are not.
+    sent.clear()
+    offered, refused, turned_down = (ask(env, name) for name in ("Cable", "Radio", "Lamp"))
+    assert sent == []
+    quote(env, offered), quote(env, offered, 409), quote(env, turned_down)
+    act(env, "unavailable", ADMIN, id=refused, note="Discontinued")
+    act(env, "decline", id=turned_down)
+    port = env.client.get("/supplies").json()["ports"][0]
+    accepted = place(env, dict(checkout(env), requestId=offered, items=[], total=4 + port["fee"]))["id"]
+    act(env, "stage", ADMIN, id=accepted, stage="Packed")
+    act(env, "stage", ADMIN, id=accepted, stage="Out for delivery")
+    act(env, "deliver", ADMIN, id=accepted, otp=code(env, accepted))
+    act(env, "cancel", id=ordered(env))
+    assert [m[2] for m in sent] == [
+        ["Quote ready", offered, "Cable"], ["Quote ready", turned_down, "Lamp"], ["Unavailable", refused, "Radio"],
+        ["Out for delivery", accepted, window], ["Delivered", accepted, window]]
+
+
+def ask(env, name, **more):
+    return act(env, "request", name=name, qty=1, details="", instructions="", operation=str(uuid4()), **more)["id"]
+
+
+def test_crew_review_the_exact_alternative_before_it_is_ordered(env, clock):
+    with env.engine.begin() as conn:
+        ensure_supplies_enhancements(conn)
+    raw = BytesIO()
+    Image.new("RGB", (40, 40), "grey").save(raw, "PNG")
+    photo = base64.b64encode(raw.getvalue()).decode()
+    taken, declined = ask(env, "Orange phone", referenceImages=[photo]), ask(env, "Orange phone")
+    offer = {"name": "Grey phone", "details": "256 GB, grey", "url": "https://example.com/grey", "images": [photo]}
+    for bad in ({"name": ""}, "text", dict(offer, url="http://example.com"), dict(offer, url="javascript:alert(1)"),
+                dict(offer, images=[photo] * 6), dict(offer, images=["nonsense"])):
+        quote(env, taken, 422, alternative=bad)
+    quote(env, taken, alternative=offer), quote(env, declined, alternative=offer)
+    seen = next(r for r in env.client.get("/supplies").json()["requests"] if r["id"] == taken)
+    assert {k: seen["alternative"][k] for k in ("name", "details", "url")} == {k: offer[k] for k in ("name", "details", "url")}
+    assert seen["name"] == "Orange phone"
+    path = "/supplies/references/"
+    for key in (seen["alternative"]["images"][0], seen["referenceImages"][0]):
+        for user, status in ((CREW, 200), (ADMIN, 200), (OTHER, 404)):
+            env.actor["user"] = user
+            assert env.client.get(path + key).status_code == status
+        env.actor["user"] = CREW
+    act(env, "decline", id=declined)
+    assert sql(env, "SELECT count(*) FROM supplies_orders")[0][0] == 0
+    port = env.client.get("/supplies").json()["ports"][0]
+    body = dict(checkout(env), items=[], total=4 + port["fee"])
+    act(env, "order", status=409, **dict(body, requestId=declined, operation=str(uuid4())))
+    assert mine(env, place(env, dict(body, requestId=taken))["id"])["items"][0]["name"] == "Grey phone"
 
 
 def test_thumbnail_reads_only_the_owners_photo_store(monkeypatch):

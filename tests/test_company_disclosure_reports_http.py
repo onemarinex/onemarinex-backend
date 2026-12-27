@@ -600,3 +600,37 @@ class DisclosureHTTP(unittest.TestCase):
         self.db.commit()
         self.assertEqual(state()["state"], "NONE")
         refused("No matching vessel relationship")
+        refused(f"Needed: {self.company.legal_name}, {self.call.vessel_name}")
+        refused("Approved for this company now: ")
+
+    def test_an_open_call_can_be_approved_when_the_request_ends_later_than_next_week(self):
+        """The clock used to be part of the approved period, so no preview ever matched its approval."""
+        self.call.ended_at = None
+        self.db.commit()
+        rid = self.request("POST", "/api/v1/shipping-company/disclosure-requests", self.admin, {
+            "source_kind": "CALL", "source_id": self.call.id, "fields": ["rides.reference"],
+            "reason": "Review monthly restricted records", "event_start": fixture.JAN.isoformat(),
+            "event_end": "2099-01-01T00:00:00+00:00"}, 201).json()["id"]
+        path = f"/api/v1/superadmin/disclosure-requests/{rid}"
+        body = {"action": "APPROVE", "fields": ["rides.reference"], "reason": "Reviewed only the requested field"}
+        seen = self.request("POST", path + "/preview", self.sa, body).json()
+        done = self.request("POST", path + "/decision", self.sa,
+                            {**body, "preview_sha256": seen["preview_sha256"], "expires_at": seen["expires_at"]}).json()
+        self.assertEqual(done["status"], "APPROVED")
+
+    def test_a_relationship_that_starts_after_the_call_is_named_as_the_blocker(self):
+        rid = self.request("POST", "/api/v1/shipping-company/disclosure-requests", self.admin, {
+            "source_kind": "CALL", "source_id": self.call.id, "fields": ["rides.reference"],
+            "reason": "Review monthly restricted records", "event_start": fixture.JAN.isoformat(),
+            "event_end": (fixture.JAN + timedelta(days=20)).isoformat()}, 201).json()["id"]
+        path = f"/api/v1/superadmin/disclosure-requests/{rid}"
+        self.call.started_at = fixture.JAN
+        self.call.ended_at, self.call.status = None, "ACTIVE"
+        self.call.etd = fixture.JAN + timedelta(days=2)
+        self.db.query(VesselRoleClaim).one().effective_start = fixture.JAN + timedelta(days=3)
+        self.db.commit()
+        found = self.client.get(path + "/relationship", headers=self.headers(self.sa)).json()
+        self.assertEqual(found["state"], "CALL")
+        self.assertIn("does not reach this port call", found["blocker"])
+        self.request("POST", path + "/preview", self.sa,
+                     {"action": "APPROVE", "fields": ["rides.reference"], "reason": "Reviewed only the requested field"}, 422)
