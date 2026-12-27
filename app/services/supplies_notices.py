@@ -62,4 +62,4 @@ def record(db, pid, action, body, result):
 
 def send_whatsapp(phone, status, reference, about):
     """`about` is the delivery window of an order, or the item a request is for."""
-    whatsapp.send_whatsapp_template(phone, settings.WHATSAPP_SUPPLIES_TEMPLATE, [status, reference, about])
+    whatsapp.send_whatsapp_template(phone, settings.WHATSAPP_SUPPLIES_TEMPLATE, [reference, status, about])
