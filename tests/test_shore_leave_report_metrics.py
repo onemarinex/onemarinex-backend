@@ -265,12 +265,11 @@ class ShoreLeaveAverageTests(unittest.TestCase):
     def test_the_worked_example(self):
         """Two cabs of four, out two hours and three.
 
-            trip 1: 4 crew x 2h =  8 crew-hours
-            trip 2: 4 crew x 3h = 12 crew-hours
-            total  = 20 crew-hours over 8 crew ashore = 2.5h each
+            trip 1: 2h
+            trip 2: 3h
+            average = (2h + 3h) / 2 journeys = 2.5h
 
-        Crew-hours count each passenger's own time, so a shared cab is not one
-        person's two hours but four people's.
+        One completed journey is one sample, however many people shared the cab.
         """
         first = [self.crew() for _ in range(4)]
         second = [self.crew() for _ in range(4)]
@@ -285,7 +284,7 @@ class ShoreLeaveAverageTests(unittest.TestCase):
         self.assertEqual(result.average_duration_minutes, 150)
 
     def test_a_crew_member_on_two_trips_is_two_journeys(self):
-        """Owner specification, 26 Dec 2026: the average is per passenger journey."""
+        """Owner specification, 26 Dec 2026: each completed journey is one sample."""
         crew = self.crew()
         self.trip_for(crew, started=_at(9), completed=_at(11))
         self.trip_for(crew, started=_at(14), completed=_at(16))

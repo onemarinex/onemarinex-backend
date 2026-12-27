@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.api.v1.routes_auth import get_current_user
 from app.db.models.user import User
-from app.db.models.welfare_profile import WelfareProfile, WelfareProfileAudit
+from app.db.models.welfare_profile import SUPERADMIN_CHANGES, WelfareProfile, WelfareProfileAudit
 from app.db.session import get_db
 from app.services.branding_images import LogoIn, clean_logo
 from app.services.welfare_access import current_welfare_member
@@ -112,7 +112,8 @@ def remove_logo(organization_id: int, response: Response, db: Session = Depends(
 def list_activity(organization_id: int, response: Response, offset: int = Query(0, ge=0), limit: int = Query(25, ge=1, le=100),
                   db: Session = Depends(get_db), actor: User = Depends(get_current_user)):
     current_welfare_member(db, organization_id=organization_id, user_id=actor.id, admin=True)
-    query = db.query(WelfareProfileAudit).filter_by(organization_id=organization_id)
+    query = db.query(WelfareProfileAudit).filter(WelfareProfileAudit.organization_id == organization_id,
+                                                 WelfareProfileAudit.action.notin_(SUPERADMIN_CHANGES))
     total = query.count()
     rows = query.order_by(WelfareProfileAudit.id.desc()).offset(offset).limit(limit).all()
     response.headers["Cache-Control"] = "private, no-store"

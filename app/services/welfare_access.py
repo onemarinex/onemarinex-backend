@@ -81,3 +81,15 @@ def current_welfare_member(db: Session, *, organization_id: int, user_id: int, a
     if result is None or (admin and result[1].role != "ADMIN"):
         raise denied
     return result
+
+
+def approved_ports(db: Session, organization_id: int, scope):
+    """(id, name) of the ports in the organization's scope whose reviewed country is also approved."""
+    from app.db.models.port import Port
+
+    countries = scope.countries if isinstance(scope.countries, list) and all(isinstance(code, str) and code for code in scope.countries) else []
+    return (db.query(Port.id, Port.name)
+        .join(WelfareScopePort, WelfareScopePort.port_id == Port.id)
+        .join(PortGeography, PortGeography.port_id == Port.id)
+        .filter(WelfareScopePort.organization_id == organization_id, PortGeography.country_code.in_(countries))
+        .order_by(Port.name, Port.id).all())

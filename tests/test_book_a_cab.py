@@ -13,7 +13,7 @@ from app.db.models.booking_notice import BookingNotice
 from app.db.models.cab_booking import BookingStatus, CabBooking
 from app.db.models.pricing_controls import PricingDuration, PricingRideType, PricingRule
 from app.services.booking_service import fare_breakdown, fare_clock_start, finalize_fare, frozen_provider_terms, package_final_fare, serialize_booking
-from app.services.magic_link_service import _default_itinerary_stops, create_or_refresh_magic_link, rotate_magic_link
+from app.services.magic_link_service import _default_itinerary_stops, create_or_refresh_magic_link, rotate_magic_link, serialize_magic_link_public_payload
 from test_call_cab_quotes import env, options, request  # noqa: F401 - pytest fixture
 import test_shore_leave_status_card as fixture
 
@@ -155,6 +155,29 @@ def test_trip_link_arrival_starts_the_clock_once_and_a_new_driver_starts_again(c
     booked.trip_started_at = second + timedelta(minutes=5)
     rotate_magic_link(e.db, booked, new_driver=True)  # a provider change during the trip keeps the clock
     assert booked.arrived_at == second and len(link.reach_events) == 1
+
+
+def test_a_provider_or_an_older_link_never_shows_a_drop(cab, monkeypatch):
+    e, booked = cab, book(cab)
+    monkeypatch.setattr(e.db, "commit", e.db.flush)
+    monkeypatch.setattr("app.services.booking_notices.deliver", lambda *a, **k: 0)
+    drop = {"id": "drop", "name": "Drop", "address": "Town", "type": "drop"}
+    link = create_or_refresh_magic_link(e.db, booked, None, itinerary_stops=[
+        {"id": "pickup", "name": "Pickup", "address": "Gate", "type": "pickup"}, drop])
+    assert "drop" not in [s["id"] for s in link.itinerary_stops]
+    # A link saved before this rule, with its Drop already reached.
+    link.itinerary_stops = [link.itinerary_stops[0], drop, *link.itinerary_stops[1:]]
+    e.db.flush()
+    body = routes_bookings.MarkReachedIn(latitude=17.69, longitude=83.29)
+    for stop in ("pickup", "drop"):
+        if stop == "drop":
+            link.otp_verified_at = fixture.NOW
+        routes_bookings.mark_magic_link_stop_reached(link.token, stop, body, e.db)
+    shown = [s["id"] for s in serialize_magic_link_public_payload(link)["itinerary"]]
+    assert "drop" not in shown and shown[0] == "pickup" and shown.count("trip_end") == 1
+    assert "drop" not in [s["id"] for s in serialize_booking(booked)["itinerary_stops"]]
+    assert {event.stop_id for event in link.reach_events} == {"pickup", "drop"}
+    assert "drop" in [s["id"] for s in link.itinerary_stops]
 
 
 def test_switches_are_independent_and_leave_the_way_home_open(cab, monkeypatch):

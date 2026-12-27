@@ -28,6 +28,7 @@ class Journey(NamedTuple):
     full: Optional[float]  # minutes, Pickup Point Reached to Return to Port
     meaningful: Optional[float]  # the same, or between immigration checkpoints on Foreign-Going vessels
     facilities: tuple  # one entry per welfare facility stop reached
+    ashore: int = 0  # passengers picked up and not yet recorded back; a ride back counts too
 
 
 def _utc(value):
@@ -57,6 +58,7 @@ def _facilities(stops, reached):
 
 def _bookings(db, calls, company_id):
     from app.services.booking_service import pickup_reached_at
+    from app.services.crew_ashore import ENDED_TRIP_STATUSES
     from app.services.event_origin import resolved_origin
 
     query = db.query(CabBooking).filter(
@@ -76,8 +78,10 @@ def _bookings(db, calls, company_id):
         ride_back = (b.quote_snapshot or {}).get("transfer_direction") == "return_to_port"
         full, meaningful = (None, None) if ride_back else _durations(
             calls[b.vessel_call_id].vessel_classification, pickup_reached_at(b), returned, reached)
-        yield Journey(b.vessel_call_id, max(b.num_passengers or 1, 1), frozenset([b.crew_id or f"booking:{b.id}"]), full, meaningful,
-                      _facilities([s for s in stops if s.get("type") == "facility"], reached))
+        seats = max(b.num_passengers or 1, 1)
+        out = returned is None and b.status not in ENDED_TRIP_STATUSES and pickup_reached_at(b) is not None
+        yield Journey(b.vessel_call_id, seats, frozenset([b.crew_id or f"booking:{b.id}"]), full, meaningful,
+                      _facilities([s for s in stops if s.get("type") == "facility"], reached), seats * out)
 
 
 def _transfers(db, calls, company_id):
@@ -104,55 +108,68 @@ def _transfers(db, calls, company_id):
                                       reached.get("destination"), reached) if t.trip_direction == "RETURN" else (None, None)
         # An inbound transfer is the way back of a journey already counted.
         yield Journey(t.vessel_call_id, len(people) * (t.trip_direction != "INBOUND"), people, full, meaningful,
-                      _facilities([s for s in stops if s["is_welfare_facility"]], reached))
+                      _facilities([s for s in stops if s["is_welfare_facility"]], reached),
+                      len(people) * (t.status == "ON_TRIP" and "pickup" in reached and "destination" not in reached))
 
 
 def _average(journeys, field, screened):
     from app.services.welfare_disclosure import threshold
 
+    # One completed journey is one sample, however many people shared the cab.
     rows = [j for j in journeys if getattr(j, field) is not None]
     seats = sum(j.seats for j in rows)
     withheld = bool(screened and rows and len(frozenset().union(*(j.people for j in rows))) < threshold())
-    return {"minutes": sum(getattr(j, field) * j.seats for j in rows) / seats if rows and not withheld else None,
+    return {"minutes": sum(getattr(j, field) for j in rows) / len(rows) if rows and not withheld else None,
             "journeys": None if withheld else len(rows), "passengers": None if withheld else seats, "withheld": withheld}
 
 
-def summarise(db, calls, company_id=None, screened=False) -> dict:
-    """``screened`` withholds averages from too few people; always on for a company."""
+def crew_size(db, call):
+    """(onboard, eligible, estimated) for one call, or None without a crew list."""
     from app.services.crew_linkage import onboard_and_eligible
 
+    if call.agency_id is None and (call.agency_name or "").strip().lower() == "other":
+        return ESTIMATED_CREW, ESTIMATED_CREW, True
+    onboard, eligible = onboard_and_eligible(db, call)
+    return (onboard, eligible, False) if onboard else None
+
+
+def collect(db, calls, company_id=None):
+    """Everything the figures need, read once: the journeys, and (onboard, eligible, estimated) per call or None."""
     calls = {call.id: call for call in calls}
-    journeys = [*_bookings(db, calls, company_id), *_transfers(db, calls, company_id)] if calls else []
-    onboard, estimated, no_list = {}, 0, 0
+    crew = {}
     for call in calls.values():
-        if call.agency_id is None and (call.agency_name or "").strip().lower() == "other":
-            onboard[call.id], estimated = (ESTIMATED_CREW, ESTIMATED_CREW), estimated + 1
-        else:
-            crew = onboard_and_eligible(db, call)
-            if crew[0]:
-                onboard[call.id] = crew
-            else:
-                no_list += 1
-    total = sum(crew[0] for crew in onboard.values())
+        crew[call.id] = crew_size(db, call)
+    return [*_bookings(db, calls, company_id), *_transfers(db, calls, company_id)] if calls else [], crew
+
+
+def figures(journeys, crew, screened=False) -> dict:
+    """The shared definitions, over any set of calls already collected."""
+    onboard = {call: known for call, known in crew.items() if known}
+    total = sum(known[0] for known in onboard.values())
     covered = sum(j.seats for j in journeys if j.call_id in onboard)
     visits = [f for j in journeys for f in j.facilities]
     return {
         "basis": BASIS,
-        "calls": len(calls),
-        "estimated_calls": estimated,
-        "calls_without_crew_list": no_list,
+        "calls": len(crew),
+        "estimated_calls": sum(known[2] for known in onboard.values()),
+        "calls_without_crew_list": len(crew) - len(onboard),
         "crew_onboard": total if onboard else None,
-        "crew_eligible": sum(crew[1] for crew in onboard.values()) if onboard else None,
+        "crew_eligible": sum(known[1] for known in onboard.values()) if onboard else None,
         "passenger_journeys": sum(j.seats for j in journeys),
         "journeys": sum(j.seats > 0 for j in journeys),
         # Only calls with a known crew size are on either side of the division.
         "utilisation_journeys": covered,
         "utilisation_percent": covered * 100 / total if total else None,
-        "full_duration": _average(journeys, "full", company_id or screened),
-        "meaningful_duration": _average(journeys, "meaningful", company_id or screened),
+        "full_duration": _average(journeys, "full", screened),
+        "meaningful_duration": _average(journeys, "meaningful", screened),
         "facility_visits": len(visits),
         "unique_facilities": len(set(visits)),
     }
+
+
+def summarise(db, calls, company_id=None, screened=False) -> dict:
+    """``screened`` withholds averages from too few people; always on for a company."""
+    return figures(*collect(db, calls, company_id), screened=bool(company_id or screened))
 
 
 def period_calls(query, start, end, per_port_periods=None):

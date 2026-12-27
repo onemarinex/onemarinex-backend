@@ -41,7 +41,7 @@ from app.db.models.driver_magic_link import DriverMagicLink, DriverMagicLinkReac
 _DEPARTURE_STOP_TYPES = {"pickup"}
 _RETURN_STOP_TYPES = {"trip_end"}
 
-_ENDED_TRIP_STATUSES = {BookingStatus.COMPLETED, BookingStatus.CANCELLED,
+ENDED_TRIP_STATUSES = {BookingStatus.COMPLETED, BookingStatus.CANCELLED,
                         BookingStatus.PROVIDER_REJECTED, BookingStatus.SERVICE_UNAVAILABLE}
 
 # Booking states this module distinguishes.
@@ -177,7 +177,7 @@ def crew_ashore_breakdown(
         db.query(CabBooking)
         .filter(
             CabBooking.crew_id.in_(ids),
-            CabBooking.status.notin_(list(_ENDED_TRIP_STATUSES)),
+            CabBooking.status.notin_(list(ENDED_TRIP_STATUSES)),
         )
         .all()
     )

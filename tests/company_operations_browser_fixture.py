@@ -29,6 +29,13 @@ from app.api.v1 import (
     routes_company_reports,
     routes_company_fleet,
     routes_welfare,
+    routes_welfare_calls,
+    routes_welfare_facility_view,
+    routes_welfare_onboarding,
+    routes_welfare_profile,
+    routes_welfare_survey_analytics,
+    routes_welfare_team,
+    routes_welfare_workspace,
     routes_crew,
 )
 from app.services import email
@@ -56,6 +63,14 @@ for router, prefix in [
     (routes_welfare.crew_router, "/api/v1/crew"),
     (routes_welfare.company_router, "/api/v1/shipping-company/welfare-intelligence"),
     (routes_welfare.admin_router, "/api/v1/superadmin/welfare-intelligence"),
+    (routes_welfare_onboarding.router, "/api/v1/superadmin/welfare-onboarding"),
+    (routes_welfare_onboarding.invitation_router, "/api/v1/welfare/invitations"),
+    (routes_welfare_workspace.router, "/api/v1/welfare/organizations"),
+    (routes_welfare_facility_view.router, "/api/v1/welfare/organizations/{organization_id}/facilities"),
+    (routes_welfare_calls.router, "/api/v1/welfare/organizations/{organization_id}"),
+    (routes_welfare_team.router, "/api/v1/welfare/organizations/{organization_id}/team"),
+    (routes_welfare_profile.router, "/api/v1/welfare/organizations/{organization_id}/profile"),
+    (routes_welfare_survey_analytics.router, "/api/v1/welfare/organizations/{organization_id}/survey"),
 ]:
     app.include_router(router, prefix=prefix)
 # Separate synthetic survey identities. Their names do not collide with the
@@ -64,10 +79,15 @@ from test_welfare_feedback_http import WelfareHTTP
 from test_company_operations_http import NOW
 from app.db.models.welfare_feedback import WelfareFeedback
 from app.db.models.incident import Incident, IncidentType, IncidentNote
+from app.db.models.port_geography import PortGeography
 from app.db.models.port_rule import PortRule
+from app.db.models.user import User
 
 fixture.agency.assigned_port = fixture.port.code
 # OperationsHTTP already configures one authoritative port clock.
+# Welfare organizations may only be given ports with a reviewed country.
+fixture.db.add(PortGeography(port_id=fixture.port.id, country_code="IN", evidence_reference="Synthetic fixture",
+    updated_by_user_id=fixture.db.query(User).filter_by(email="superadmin@example.com").one().id))
 
 for number in range(5):
     user, assignment = WelfareHTTP.person(fixture, number)

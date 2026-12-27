@@ -456,14 +456,14 @@ def serialize_booking(booking: CabBooking, *, viewer: Optional[User] = None) -> 
     itinerary_stops = None
     tracking_available = False
     try:
-        from app.services.magic_link_service import _default_itinerary_stops
+        from app.services.magic_link_service import _default_itinerary_stops, visible_stops
 
         magic_link = (
             booking.magic_link if hasattr(booking, 'magic_link') and booking.magic_link
             else None
         )
         if magic_link:
-            itinerary_stops = magic_link.itinerary_stops
+            itinerary_stops = visible_stops(getattr(booking, "trip_type", None), magic_link.itinerary_stops)
             tracking_available = True
         else:
             # Bookings created before driver magic links were introduced still

@@ -1,7 +1,12 @@
 """Separately gated, crew-confirmed institutional welfare visits."""
+from datetime import timedelta, timezone
+
 from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func, text
 
 from app.db.base import Base
+
+# Owner rule (27 Dec 2026): a visit nobody checked out of is closed after this long and counts as this long.
+MAX_VISIT = timedelta(hours=12)
 
 
 class WelfareFacilityQr(Base):
@@ -34,6 +39,18 @@ class WelfareVisit(Base):
         CheckConstraint("status IN ('OPEN', 'COMPLETED')", name="ck_welfare_visit_status"),
         CheckConstraint("(status = 'OPEN' AND checkout_at IS NULL) OR (status = 'COMPLETED' AND checkout_at IS NOT NULL AND checkout_at >= checkin_at)", name="ck_welfare_visit_interval"),
     )
+
+    @property
+    def auto_closed(self):
+        """Nobody checked out in time, so the visit ended at the limit."""
+        return self.checkout_at is not None and self.checkout_at - self.checkin_at >= MAX_VISIT
+
+    def stay_minutes(self, now):
+        """How long the visit lasted, never more than the limit, or None while the person is still checked in."""
+        start = self.checkin_at if self.checkin_at.tzinfo else self.checkin_at.replace(tzinfo=timezone.utc)
+        end = self.checkout_at or now
+        stay = min((end if end.tzinfo else end.replace(tzinfo=timezone.utc)) - start, MAX_VISIT)
+        return None if self.checkout_at is None and stay < MAX_VISIT else stay.total_seconds() / 60
 
 
 class WelfareVisitReview(Base):

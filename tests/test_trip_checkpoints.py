@@ -54,7 +54,7 @@ def ride(cab, monkeypatch):
         body = quote(e, trip)
         body.scheduled_time = fixture.NOW + timedelta(hours=1)
         if back:
-            body.planned_return = "20:00"
+            body.planned_return = "23:59"  # later than any pickup today, whatever time the tests run
         booked = e.db.query(CabBooking).filter_by(
             booking_id=api.book_cab(body, db=e.db, current_user=e.user).booking_id).one()
         owner = User(email="driver-owner@example.test", hashed_password="x", role="aggregator")
@@ -106,8 +106,11 @@ def test_crew_services(ride, cls, service, back, expected):
         assert trip.post("verify-otp", json={"otp": "4821"}).status_code == 409
     assert trip.reach("pickup").status_code == 200
     arrived = trip.booked.arrived_at
+    ashore = lambda: sum(j.ashore for j in figures._bookings(trip.e.db, {trip.e.call.id: trip.e.call}, None))
+    assert ashore() == 0  # the cab is waiting; nobody has started
     assert trip.reach("trip_end").status_code in (401, 403, 409)
     assert trip.post("verify-otp", json={"otp": "4821"}).status_code == 200
+    assert ashore() == trip.booked.num_passengers
     trip.reach("pickup")
     assert trip.booked.arrived_at == arrived
 
@@ -214,6 +217,8 @@ def agency_trip(world, kind, cls, direction=None):
 def test_agency_services(world, cls, kind, direction, expected):
     drive = agency_trip(world, kind, cls, direction)
     page = drive(action="start")
+    ashore = lambda: sum(j.ashore for j in figures._transfers(world.db, {world.call.id: world.call}, None))
+    assert ashore() == int(kind == "TRANSFER")  # joining and leaving crew are not on shore leave
     marks = [s["id"] for s in page["itinerary"] if s["type"] == "immigration"]
     assert marks == (expected if cls == "FOREIGN_GOING" else [])
     assert "fare" not in page and "expenses" not in page
@@ -233,7 +238,7 @@ def test_agency_services(world, cls, kind, direction, expected):
         assert early.value.status_code == 409
         drive(action="reach_stop", stop_id=stop)
     done = drive(action="complete")
-    assert done["status"] == "COMPLETED"
+    assert done["status"] == "COMPLETED" and ashore() == 0
     assert [s["is_welfare_facility"] for s in done["itinerary"] if s["type"] == "stop"] == [True, False]
 
     # SQLite keeps whole seconds, so give the trip a real length.
@@ -274,7 +279,7 @@ def test_figures_add_totals_before_dividing_and_say_what_is_estimated(monkeypatc
     # 1 + 3 + 33 journeys over 20 + 22 crew. The call with no crew list is on neither side.
     assert (row["utilisation_journeys"], row["crew_onboard"], row["estimated_calls"], row["calls_without_crew_list"]) == (37, 42, 1, 1)
     assert row["utilisation_percent"] == pytest.approx(37 * 100 / 42)
-    assert row["full_duration"] == {"minutes": (60 + 540 + 300) / 9, "journeys": 3, "passengers": 9, "withheld": False}
+    assert row["full_duration"] == {"minutes": (60 + 180 + 60) / 3, "journeys": 3, "passengers": 9, "withheld": False}
     assert row["meaningful_duration"]["minutes"] == 30
     assert (row["facility_visits"], row["unique_facilities"]) == (3, 2)
     # Not capped at 100, and a company never sees an average of too few people.
@@ -285,11 +290,17 @@ def test_figures_add_totals_before_dividing_and_say_what_is_estimated(monkeypatc
 
 
 def test_worked_duration_example():
-    """27 passenger-hours over 7 passengers, and only the time between immigration steps on Foreign-Going vessels."""
+    """One journey is one sample however full the cab, and Foreign-Going counts only the time between immigration steps."""
     average = figures._average([journey(1, 3, 5 * 60), journey(1, 4, 3 * 60)], "full", None)
-    assert average["minutes"] == pytest.approx(27 * 60 / 7)
+    assert average["minutes"] == 4 * 60
     at = lambda hour: datetime(2026, 12, 26, hour, tzinfo=timezone.utc)
     marks = {OUT[1]: at(11), IN[0]: at(14)}
+    clock = lambda h, m: at(h).replace(minute=m)
+    # The addendum's own example: 10:00, 10:45, 15:15, 16:00 is 6h and 4h 30m.
+    assert figures._durations("FOREIGN_GOING", at(10), at(16), {OUT[1]: clock(10, 45), IN[0]: clock(15, 15)}) == (360, 270)
+    # Immigration out of order, or outside the trip, is not guessed at.
+    assert figures._durations("FOREIGN_GOING", at(10), at(16), {OUT[1]: at(15), IN[0]: at(11)}) == (360, None)
+    assert figures._durations("FOREIGN_GOING", at(10), at(16), {OUT[1]: at(9), IN[0]: at(15)}) == (360, None)
     assert figures._durations("FOREIGN_GOING", at(10), at(15), marks) == (300, 180)
     assert figures._durations("COASTAL", at(10), at(15), {}) == (300, 300)
     assert figures._durations("FOREIGN_GOING", at(10), at(15), {OUT[1]: at(11)}) == (300, None)

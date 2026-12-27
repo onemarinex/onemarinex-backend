@@ -46,6 +46,7 @@ from app.services.report_time import local_period, validate_local_dates
 
 company_router = APIRouter()
 admin_router = APIRouter()
+REVIEWABLE = ("AUTO_ACCEPTED", "SUBMITTED", "UNDER_REVIEW", "MORE_EVIDENCE")
 CASE_FIELDS = {
     "case.title",
     "case.description",
@@ -523,8 +524,52 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def scope_for(db, row, body):
+RELATIONSHIP_BLOCKERS = {
+    "REVIEW_NEEDED": "Independently review the vessel relationship before approving restricted data. "
+                     "Automatic acceptance permits aggregates only.",
+    "OUT_OF_PERIOD": "The approved relationship does not cover the dates being released. "
+                     "Correct the dates here, or correct the relationship period in Company Review.",
+    "WINDOW": "The dates selected do not overlap this port call. Choose dates inside it.",
+    "NONE": "No matching vessel relationship. The company must declare this vessel and give evidence, "
+            "and a Super Admin must approve it in Company Review, before restricted data can be released.",
+}
+
+
+def relationship_window(db, row, start, end):
+    """The period an approved relationship has to touch, and the vessel it is for."""
+    call = db.get(VesselCall, row.vessel_call_id)
+    if row.source_kind == "CASE":
+        escalation = db.get(Escalation, row.source_id)
+        at = case_time(case_source(db, escalation.source_kind, escalation.source_id))
+        return call, at, at + timedelta(microseconds=1)
+    return call, max(start, aware(call.started_at)), min(end, aware(call.ended_at or now() + timedelta(days=7)))
+
+
+def company_claims(db, row, call):
     from app.services.company_fleet_identity import claim_matches_vessel
+    return db.query(VesselRoleClaim).filter(
+        VesselRoleClaim.company_id == row.company_id, claim_matches_vessel(call.vessel_id))
+
+
+def overlapping(query, start, end):
+    return query.filter(VesselRoleClaim.effective_start < end,
+                        or_(VesselRoleClaim.effective_end.is_(None), VesselRoleClaim.effective_end > start))
+
+
+def relationship_state(db, row, start, end):
+    call, start, end = relationship_window(db, row, start, end)
+    if start >= end:
+        return "WINDOW"
+    live = company_claims(db, row, call).filter(VesselRoleClaim.revoked_at.is_(None))
+    approved = live.filter(VesselRoleClaim.status == "APPROVED")
+    if overlapping(approved, start, end).first():
+        return "APPROVED"
+    if overlapping(live.filter(VesselRoleClaim.status.in_(REVIEWABLE)), start, end).first():
+        return "REVIEW_NEEDED"
+    return "OUT_OF_PERIOD" if approved.first() else "NONE"
+
+
+def scope_for(db, row, body):
     if not set(body.fields) <= set(row.fields):
         raise HTTPException(422, "Approval cannot add fields that were not requested.")
     start = body.event_start or row.event_start
@@ -539,31 +584,11 @@ def scope_for(db, row, body):
         )
     expiry = body.expires_at or now() + timedelta(days=7)
     if row.source_kind == "CALL":
-        call = selected_call(db, row.company_id, row.vessel_call_id)
-        start = max(start, aware(call.started_at))
-        end = min(end, aware(call.ended_at or now() + timedelta(days=7)))
-        if start >= end:
-            raise HTTPException(422, "The requested window no longer overlaps this call.")
-        verified = (
-            db.query(VesselRoleClaim.id)
-            .filter(
-                VesselRoleClaim.company_id == row.company_id,
-                claim_matches_vessel(call.vessel_id),
-                VesselRoleClaim.status == "APPROVED",
-                VesselRoleClaim.revoked_at.is_(None),
-                VesselRoleClaim.effective_start < end,
-                or_(
-                    VesselRoleClaim.effective_end.is_(None),
-                    VesselRoleClaim.effective_end > start,
-                ),
-            )
-            .first()
-        )
-        if not verified:
-            raise HTTPException(
-                422,
-                "Independently review the vessel relationship before approving restricted data. Automatic acceptance permits aggregates only.",
-            )
+        state = relationship_state(db, row, start, end)
+        if state != "APPROVED":
+            raise HTTPException(422, RELATIONSHIP_BLOCKERS[state])
+        _, start, end = relationship_window(db, row, start, end)
+        selected_call(db, row.company_id, row.vessel_call_id)
     if expiry.tzinfo is None or not now() < expiry <= now() + timedelta(days=7):
         raise HTTPException(422, "Access must expire within seven days.")
     if any(len(t) > 1000 for t in body.redact_terms):
@@ -1038,6 +1063,42 @@ def read(
         ),
         headers={"Cache-Control": "private, no-store"},
     )
+
+
+@admin_router.get("/disclosure-requests/{request_id}/relationship")
+def relationship(
+    request_id: int, event_start: Optional[datetime] = None, event_end: Optional[datetime] = None,
+    db: Session = Depends(get_db), actor=Depends(admin),
+):
+    """What stands between this company and this vessel. Reading it changes nothing."""
+    from app.api.v1.routes_company_review import _overlap_query
+
+    row = db.get(Request, request_id)
+    if row is None:
+        raise HTTPException(404, "Request not found.")
+    if any(value is not None and value.tzinfo is None for value in (event_start, event_end)):
+        raise HTTPException(422, "Use dates with time zones.")
+    start, end = event_start or aware(row.event_start), event_end or aware(row.event_end)
+    state = relationship_state(db, row, start, end)
+    call, start, end = relationship_window(db, row, start, end)
+    claims = company_claims(db, row, call)
+    in_period = {id for id, in overlapping(claims.with_entities(VesselRoleClaim.id), start, end)} if start < end else set()
+    items = []
+    for claim in claims.order_by(VesselRoleClaim.effective_start.desc(), VesselRoleClaim.id.desc()).limit(50):
+        reviewable = claim.status in REVIEWABLE and claim.revoked_at is None
+        conflicts = _overlap_query(db, claim).join(
+            ShippingCompany, ShippingCompany.id == VesselRoleClaim.company_id
+        ).with_entities(VesselRoleClaim.id, ShippingCompany.legal_name, VesselRoleClaim.status,
+                        VesselRoleClaim.effective_start, VesselRoleClaim.effective_end
+        ).order_by(VesselRoleClaim.id).limit(20) if reviewable else []
+        items.append({
+            "id": claim.id, "role": claim.role, "status": "REVOKED" if claim.revoked_at and claim.status == "APPROVED" else claim.status,
+            "effective_start": claim.effective_start, "effective_end": claim.effective_end,
+            "evidence_type": claim.evidence_type, "evidence_reference": claim.evidence_reference,
+            "review_note": claim.review_reason, "covers_dates": claim.id in in_period, "can_review": reviewable and claim.id in in_period,
+            "conflicts": [dict(zip(("id", "company_name", "status", "effective_start", "effective_end"), conflict)) for conflict in conflicts],
+        })
+    return {"state": state, "blocker": RELATIONSHIP_BLOCKERS.get(state), "claims": items}
 
 
 @admin_router.get("/disclosure-requests/{request_id}/source")

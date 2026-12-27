@@ -24,9 +24,18 @@ def _split_compound_stop_parts(name: str, address: str) -> List[str]:
 
 
 def _default_itinerary_stops(booking: CabBooking) -> List[Dict[str, Any]]:
-    # Book a Cab has no destination: the cab stays with the crew and comes back.
-    return [stop for stop in _booked_stops(booking)
-            if stop["type"] != "drop" or getattr(booking, "trip_type", None) != "book_a_cab"]
+    return visible_stops(getattr(booking, "trip_type", None), _booked_stops(booking))
+
+
+def visible_stops(trip_type: Optional[str], stops: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Book a Cab has no destination: the cab stays with the crew and comes back.
+
+    Older links saved a Drop stop anyway. It is only left out of what people see;
+    the saved itinerary and every recorded event stay as they are.
+    """
+    return [stop for stop in stops or []
+            if trip_type != "book_a_cab" or not isinstance(stop, dict)
+            or "drop" not in (str(stop.get("type") or "").strip().lower(), str(stop.get("id") or "").strip().lower())]
 
 
 def _to_port(booking: CabBooking) -> bool:
@@ -310,7 +319,7 @@ def create_or_refresh_magic_link(
     aggregator_id: Optional[int],
     itinerary_stops: Optional[List[Dict[str, Any]]] = None,
 ) -> DriverMagicLink:
-    stops = _normalize_itinerary_stops(booking, itinerary_stops)
+    stops = _normalize_itinerary_stops(booking, visible_stops(getattr(booking, "trip_type", None), itinerary_stops))
 
     # Serialize creation per booking before generating/resetting anything. The
     # unique constraint remains the final boundary for old/non-Postgres DBs.
@@ -420,7 +429,8 @@ def serialize_magic_link_public_payload(magic_link: DriverMagicLink) -> Dict[str
 
     reached_by_stop = _stop_reach_lookup(magic_link)
     itinerary = []
-    for stop in (magic_link.itinerary_stops or []):
+    trip_type = getattr(booking, "trip_type", None)
+    for stop in visible_stops(trip_type, magic_link.itinerary_stops):
         stop_id = str(stop.get("id") or "")
         reached_event = reached_by_stop.get(stop_id)
         itinerary.append(
@@ -445,6 +455,7 @@ def serialize_magic_link_public_payload(magic_link: DriverMagicLink) -> Dict[str
 
     return {
         "booking_id": booking.booking_id,
+        "trip_type": trip_type,
         "booking_status": enum_or_value(booking.status),
         "otp_verified": magic_link.otp_verified_at is not None,
         # TZ-01: the booking port's own zone (additive; withheld before OTP with the rest).

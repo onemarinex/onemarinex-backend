@@ -3451,10 +3451,11 @@ def _reviewable_reached_stops(booking) -> dict:
     link = booking.magic_link
     if link is None:
         return {}
+    from app.services.magic_link_service import visible_stops
     reached = {event.stop_id for event in link.reach_events}
     return {
         str(stop["id"]): stop
-        for stop in link.itinerary_stops or []
+        for stop in visible_stops(getattr(booking, "trip_type", None), link.itinerary_stops)
         if isinstance(stop, dict) and str(stop.get("id") or "") in reached
         and stop.get("type") in {"facility", "drop", "waypoint"}
         and stop["id"] not in {"pickup", "trip_end", "trip_start"} and stop.get("is_welfare_facility") is not False

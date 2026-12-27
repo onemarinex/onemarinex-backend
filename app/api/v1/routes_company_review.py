@@ -195,7 +195,7 @@ def _decide(db, claim_id, current_user, action, **kwargs):
     claim, company_name = _load(db, claim_id)
     from app.services.company_fleet_identity import lock_claim_identity
     claim = lock_claim_identity(db, claim_id)
-    if action is claims.approve_claim:
+    if action is claims.review_and_approve:
         from app.db.fleet_schema import require_fleet_constraint
         require_fleet_constraint(db)
     try:
@@ -224,7 +224,7 @@ def start_review(claim_id: int, db: Session = Depends(get_db),
 def approve(claim_id: int, body: DecisionIn, db: Session = Depends(get_db),
             current_user: User = Depends(get_current_user)):
     return _decide(
-        db, claim_id, current_user, claims.approve_claim,
+        db, claim_id, current_user, claims.review_and_approve,
         evidence_type=body.evidence_type or "", 
         evidence_reference=body.evidence_reference or "",
         reason=body.reason,
