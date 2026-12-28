@@ -1,6 +1,7 @@
 """Authenticated Supplies endpoints behind the opt-in release flag."""
 import json
 import hashlib
+import re
 from decimal import Decimal
 from io import BytesIO
 from typing import Literal, Optional
@@ -152,6 +153,17 @@ SORTS = {
     "price_desc": "base_price_inr DESC, name, sku",
     "name": "name, sku",
 }
+SEPARATORS = "[ \t\u00a0_\u2010-\u2015-]"  # spaces, underscores and every dash
+
+
+def search_pattern(search):
+    """Matches the letters whatever spaces or dashes sit between them, from the start of a word:
+    "Powerbank" finds "Power Bank", but "pen" does not find "soap enriched".
+    The website's fallback in src/supplies/search.ts follows the same rule."""
+    letters = re.sub(SEPARATORS, "", search.lower())
+    return "(^|[^[:alnum:]])" + f"{SEPARATORS}*".join(map(re.escape, letters)) if letters else ""
+
+
 def products_for(db, pid, *, skus=None, active=False, search="", category="", page=None, sort=""):
     # Bind search literally. In particular, % and _ are product text, not wildcards.
     where = "port_id=:pid"
@@ -164,8 +176,14 @@ def products_for(db, pid, *, skus=None, active=False, search="", category="", pa
         where += " AND sku=ANY(:skus)"
         args["skus"] = skus
     if search:
-        where += " AND strpos(lower(concat_ws(' ',sku,name,category,pack_size)),lower(:search)) > 0"
+        words = "lower(concat_ws(' ',sku,name,category,pack_size))"
+        match = f"strpos({words},lower(:search)) > 0"
         args["search"] = search
+        joined = search_pattern(search)
+        if joined:
+            match = f"({match} OR {words} ~ :joined)"
+            args["joined"] = joined
+        where += f" AND {match}"
     if category:
         where += " AND category=:category"
         args["category"] = category

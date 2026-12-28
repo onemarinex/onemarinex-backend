@@ -312,6 +312,14 @@ def test_server_paging_search_scope_and_cross_page_checkout(env):
     assert read(search="cRispS")["products"][0]["sku"] == "SN-01"
     assert read(category="Food")["catalog"]["total"] == 1
     assert read(search="%")["products"] == []
+    sql(env, "UPDATE supplies_products SET name='Portronics Power Bank' WHERE sku='SN-01'")
+    for typed in ("Power Bank", "Powerbank", "power-bank", "POWERBANK", "power\u2011bank", " power  bank "):
+        assert [x["sku"] for x in read(search=typed)["products"]] == ["SN-01"], typed
+        assert read(search=typed, category="Food")["products"] == []
+    for typed in ("erbank", "power bench", "Power.Bank", "(", "\\"):
+        assert read(search=typed)["products"] == [], typed
+    assert read(search="pack-1", catalog_page=0)["catalog"]["total"] == read(search="Pack 1")["catalog"]["total"] > 0
+    assert read(search="fifty-off")["products"] == [] and read(search="-")["catalog"]["total"] > 0
     assert read(search="FOREIGN", cart="FOREIGN,HIDE")["products"] == []
     sku = p["products"][0]["sku"]
     last = read(catalog_page=999, cart=sku + ",HIDE,FOREIGN")

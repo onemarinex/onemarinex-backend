@@ -42,7 +42,7 @@ from app.db.models.pricing_controls import (
 from app.api.v1.routes_auth import get_current_user
 from app.services.crew_reference import normalize_nationality, normalize_rank
 from app.services.crew_identity import normalize_passport_number
-from app.services.assignment_source import is_agent_attested
+from app.services.assignment_source import SELF_SELECTED_UNMANAGED, is_agent_attested
 from app.services.booking_service import (
     get_eligible_providers_for_ride,
     vehicle_category_matches,
@@ -1062,7 +1062,12 @@ def update_crew_profile(
                 detail="This passport number is already linked to another account.",
             )
     if "rank" in update_data:
-        update_data["rank"] = normalize_rank(update_data["rank"])
+        update_data["rank"] = normalize_rank(update_data["rank"]) or profile.rank
+        # A crew member's own vessel choice copied the rank at sign-up; an agent's crew list keeps its own.
+        db.query(CrewAssignment).filter(
+            CrewAssignment.crew_profile_id == profile.id, CrewAssignment.ended_at.is_(None),
+            CrewAssignment.source == SELF_SELECTED_UNMANAGED,
+        ).update({"rank": update_data["rank"]}, synchronize_session=False)
     for field, value in update_data.items():
         setattr(profile, field, value)
     if update_data.get("current_port"):
