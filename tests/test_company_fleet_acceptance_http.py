@@ -228,7 +228,7 @@ class FleetAcceptanceHTTP(unittest.TestCase):
         body = self.declaration()
         body.update(commercial_manager=True, ism_manager=True)
         entry = self.add(body)
-        self.booking()
+        self.booking(status="driver_assigned")
         self.db.commit()
         self.db.expire_all()
         self.assertEqual(entry["acceptance"], "Accepted for aggregates")

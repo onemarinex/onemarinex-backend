@@ -149,8 +149,6 @@ def prepare(db, company, body):
         query = query.filter_by(id=body.call_id)
     query = filter_country(query, VesselCall.port_id, body.country_code)
     calls = query.order_by(VesselCall.started_at, VesselCall.id).all()
-    if len(calls) > 2000:
-        raise HTTPException(422, "Narrow the report scope to at most 2,000 calls.")
     analytics_periods = per_port_periods
     if analytics_periods is None:
         source_ports = calls_query(db, company.id)
@@ -319,8 +317,6 @@ def prepare(db, company, body):
         payload["operations"] = operational(
             db, body.start, body.end, company.id, body.port_id, body.vessel_id, body.country_code, call_id=body.call_id, per_port_periods=analytics_periods
         )
-        payload["operations"]["average_time_ashore_minutes"] = payload["operations"].get("average_journey_time_ashore_minutes")
-        payload["operations"]["duration_coverage"] = payload["operations"].get("journey_duration_coverage")
         for display_key in ("calls", "calls_total", "call_offset", "call_limit"):
             payload["operations"].pop(display_key, None)
         payload["service_reviews"] = review_summary(
@@ -526,6 +522,12 @@ def rows_for(payload):
     def show(value):
         return "Unavailable" if value is None else str(value)
 
+    def flat(name, value):
+        """One row per figure, so a nested group never prints as raw data."""
+        if not isinstance(value, dict):
+            return [(label(name), show(value))]
+        return [row for key, part in value.items() for row in flat(f"{name} {key}", part)]
+
     rows = [
         ("Company", payload["company_name"]),
         ("Reporting dates (inclusive, port local)", display_period(payload)),
@@ -566,9 +568,10 @@ def rows_for(payload):
         )
     if "operations" in payload:
         rows.extend(
-            (label(k), show(v))
+            row
             for k, v in payload["operations"].items()
             if k != "calls"
+            for row in flat(k, v)
         )
     if "survey" in payload:
         survey = payload["survey"]
@@ -587,6 +590,7 @@ def rows_for(payload):
             for key in (
                 "obstacles",
                 "extra_charge_requested",
+                "went_ashore",
                 "unable_to_go_ashore",
                 "satisfaction",
             ):

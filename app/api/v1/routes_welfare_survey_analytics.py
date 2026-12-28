@@ -44,7 +44,8 @@ def export_survey(organization_id: int, module: Module, start_month: str, end_mo
         ("All selected approved ports", row["month"], row["survey"]) for row in payload["trends"]] + [
         (row["port_name"], "Selected local months", row["survey"]) for row in payload["port_comparison"]]:
         writer.writerow([_csv_cell(scope), month, "Survey respondents", survey["respondents"] if survey["respondents"] is not None else "Withheld", ""])
-        for key in ("obstacles", "unable_to_go_ashore", "extra_charge_requested", "satisfaction"):
+        for key in ("obstacles", "went_ashore", "attempted_and_denied", "wanted_but_could_not", "did_not_attempt", "personal_choice",
+                    "unable_to_go_ashore", "extra_charge_requested", "satisfaction"):
             if key not in survey:
                 continue
             value = survey.get(key) or {}

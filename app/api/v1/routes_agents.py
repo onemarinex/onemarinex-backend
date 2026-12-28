@@ -321,14 +321,18 @@ def get_dashboard_data(
 
         return agency_scope(model, agency_profile_id)
 
-    # Crew ashore: they have actually left the ship and not come back.
-    #
-    # Shared with the shore leave report, which recognises a started cab trip as
-    # evidence too. Counting open shore passes alone read zero while a trip was
-    # underway with crew off the ship, and counted pass rows rather than people.
-    from app.services.crew_ashore import crew_ashore_count
+    # Crew ashore and active trips, on the calls alongside now, from the one
+    # calculation the shore leave report and every other portal use.
+    from app.services.shore_leave_figures import collect_journeys
 
-    crew_in_shore = crew_ashore_count(db, crew_profile_ids)
+    open_calls = {
+        call.id: call for call in db.query(VesselCall).filter(
+            VesselCall.vessel_id.in_([v.id for v in active_vessels_list]),
+            VesselCall.agency_id == agency_profile_id, VesselCall.ended_at.is_(None))
+    } if agency_profile_id is not None else {}
+    journeys = collect_journeys(db, open_calls.values())
+    crew_in_shore = sum(j.ashore for j in journeys)
+    active_trips_count = sum(j.active for j in journeys)
 
     # Trips (Cab Bookings) — this agent's crew only.
     # "Today" is the port's day, not UTC's: UTC midnight is 05:30 IST, so this
@@ -337,7 +341,6 @@ def get_dashboard_data(
     today_start, today_end, _ = agent_port_day(db, current_user)
     todays_trips_count = 0
     trips_in_progress_count = 0
-    active_trips_count = 0
     live_trips_data = []
     trip_scope = _current_event_scope(
         CabBooking,
@@ -356,9 +359,6 @@ def get_dashboard_data(
             CabBooking.created_at < today_end,
             CabBooking.status.in_(LIVE_TRIP_STATUSES),
         ).count()
-        # "Active trips" is every trip underway right now, regardless of the day
-        # it was booked — an overnight trip is still active this morning.
-        active_trips_count = agent_trips.filter(CabBooking.status.in_(LIVE_TRIP_STATUSES)).count()
         live_trips_data = agent_trips.filter(
             CabBooking.status.in_(LIVE_TRIP_STATUSES)
         ).order_by(CabBooking.created_at.desc(), CabBooking.id.desc()).limit(5).all()
@@ -410,41 +410,10 @@ def get_dashboard_data(
 
     vessels_data = []
     for v in active_vessels_list:
-        current_call_id = db.query(VesselCall.id).filter(
-            VesselCall.vessel_id == v.id,
-            VesselCall.ended_at.is_(None),
-        ).scalar()
-        from app.services.crew_roster import roster_profile_ids
-        vessel_crew_ids = roster_profile_ids(db, [v])
-
-        # 1. Ongoing Trips
-        ongoing_trips = 0
-        vessel_trip_scope = or_(
-            CabBooking.vessel_call_id == current_call_id
-            if current_call_id is not None else False,
-            and_(
-                CabBooking.vessel_call_id.is_(None),
-                or_(
-                    CabBooking.vessel_id == v.id,
-                    and_(
-                        CabBooking.vessel_id.is_(None),
-                        CabBooking.crew_id.in_(vessel_crew_ids),
-                    ) if vessel_crew_ids else False,
-                ),
-            ),
-        )
-        if current_call_id is not None or vessel_crew_ids:
-            ongoing_trips = db.query(CabBooking).filter(
-                vessel_trip_scope,
-                CabBooking.status.in_(LIVE_TRIP_STATUSES),
-            ).count()
-
-        # 2. Crew Ashore — same calculation as the headline tile above, but
-        # keeping the coverage the count throws away (audit R05).
-        from app.services.crew_ashore import crew_ashore_breakdown
-
-        ashore = crew_ashore_breakdown(db, vessel_crew_ids)
-        crew_ashore = ashore.count
+        # 1 and 2. Ongoing trips and crew ashore: the headline tiles, for this ship.
+        # A started trip whose pickup was never marked is shown as unknown, not guessed at.
+        mine = [j for j in journeys if open_calls[j.call_id].vessel_id == v.id]
+        untracked = [j for j in mine if j.active and not j.ashore]
 
         # 3. SOS/Incidents of ship — the card says "SOS/Incidents", so count both.
         #
@@ -481,10 +450,10 @@ def get_dashboard_data(
                 name=v.name,
                 imo_number=v.imo_number,
                 status=vessel_status[v.id],
-                ongoing_trips_count=ongoing_trips,
-                crew_ashore_count=crew_ashore,
-                crew_ashore_unknown_seats=ashore.unknown_seats,
-                crew_ashore_unknown_trips=ashore.unknown_bookings,
+                ongoing_trips_count=sum(j.active for j in mine),
+                crew_ashore_count=sum(j.ashore for j in mine),
+                crew_ashore_unknown_seats=sum(j.unclear for j in untracked),
+                crew_ashore_unknown_trips=len(untracked),
                 incidents_count=incidents
             )
         )
@@ -1118,6 +1087,7 @@ class ShoreLeaveReportOut(BaseModel):
     facility_visits: Optional[int] = None
     returned_safely: int
     still_ashore: int
+    returns_not_recorded: int = 0
     sos_raised: int
     incidents_reported: int
     incidents_resolved: int
@@ -1199,7 +1169,7 @@ def _call_reporting_window(call):
 
     The end is capped both ways — never past the departure, never into the
     future — so a call still alongside reports up to this moment and a departed
-    one stops at its ETD.
+    one stops at its recorded departure.
     """
     now = datetime.now(dt_timezone.utc)
 
@@ -1211,7 +1181,9 @@ def _call_reporting_window(call):
     candidates = [_aware(call.eta), _aware(call.started_at), _aware(call.created_at)]
     start = min([value for value in candidates if value is not None], default=None)
 
-    finished = _aware(call.ended_at) or _aware(call.etd)
+    from app.services.vessel_lifecycle import departed_at
+
+    finished = departed_at(call)
     end = min(finished, now) if finished is not None else now
     if start is None:
         start = end
@@ -1265,170 +1237,19 @@ def shore_leave_report(
     # never registered — so a cab booked for three read as one person ashore.
     from app.services import crew_linkage
 
-    roster = crew_linkage.vessel_call_roster(db, call)
     onboard, eligible_count = crew_linkage.onboard_and_eligible(db, call)
 
     # Shore passes are not read here. Their out_time/in_time were only ever
     # stamped by legacy app verification (owner decision, 29 Nov 2026), so they
     # are not movement and put nobody ashore or back aboard.
 
-    # A trip belongs to the day it ran. Anchoring trips on created_at instead
-    # misplaced them: a cab booked at 23:50 and driven after midnight landed
-    # wholly on the earlier day, while one booked the night before and driven this morning
-    # was left out of this day entirely.
-    #
-    # A trip that never started put nobody ashore and has no running time, so
-    # it stays on the day it was booked rather than disappearing from the count.
-    trip_start = func.coalesce(CabBooking.trip_started_at, CabBooking.started_at)
-    from app.services.event_origin import agency_scope
-
-    booking_scope = [
-        and_(
-            CabBooking.vessel_call_id == call.id,
-            agency_scope(CabBooking, agent_profile.id),
-        )
-    ]
-    day_trips = (
-        db.query(CabBooking)
-        .filter(
-            or_(*booking_scope),
-            or_(
-                and_(
-                    trip_start.isnot(None),
-                    trip_start >= day_start,
-                    trip_start < day_end,
-                ),
-                and_(
-                    trip_start.is_(None),
-                    CabBooking.created_at >= day_start,
-                    CabBooking.created_at < day_end,
-                ),
-            ),
-        )
-        .all()
-    )
-
-    assignment_ids = {t.crew_assignment_id for t in day_trips if t.crew_assignment_id}
-    assignments = {
-        row.id: row
-        for row in db.query(CrewAssignment).filter(
-            CrewAssignment.id.in_(assignment_ids)
-        ).all()
-    } if assignment_ids else {}
-
-    def _trip_crew(trip):
-        """Everyone a trip put ashore, limited to this vessel's manifest.
-
-        A group booking also carries its fellow passengers in crew_member_ids,
-        as HeyPorts IDs typed in by the crew member doing the booking. They are
-        neither validated nor checked against a manifest at booking time, so a
-        typo — or another ship's ID — would otherwise become a person on this
-        report. Resolving them through the manifest drops anything that is not
-        this vessel's crew, and an unrecognised ID simply does not count.
-
-        Passengers are resolved to a manifest identity, not to an account, so
-        crew who have never registered still count as having gone ashore.
-        """
-        people = set()
-        booker = roster.key_for_profile(trip.crew_id)
-        if booker is None and trip.crew_assignment_id:
-            assignment = assignments.get(trip.crew_assignment_id)
-            if assignment and assignment.hpid:
-                booker = roster.key_for_hpid(assignment.hpid)
-        if booker:
-            people.add(booker)
-        extra = trip.crew_member_ids
-        if isinstance(extra, list):
-            for hpid in extra:
-                key = roster.key_for_hpid(hpid)
-                if key is not None:
-                    people.add(key)
-        return people
-
-    # Every departure ashore, as (person, is_back).
-    #
-    # "Went ashore" is a count of people, not of paperwork: a trip that
-    # actually ran. A shore pass is paperwork, and its legacy out_time is an
-    # app-verification stamp, not an exit, so it counts nobody.
-    #
-    # A completed cab ride proves the crew member is back aboard even on legacy
-    # rows that never recorded the timestamps. Treating "no end timestamp" as
-    # "still ashore" would strand them ashore permanently.
-    #
-    # A cancelled booking put nobody ashore. Neither did one still waiting for
-    # a driver: crew sitting aboard with a pending booking have not left the
-    # ship, and counting them as ashore also left them counted as never
-    # returning, since there is no trip for them to finish.
-    #
-    # Movement statistics count identified roster members. Passenger capacity
-    # cannot establish who left the vessel or returned.
-    # Owner decision, 25 Dec 2026: "went ashore" and "returned" count passenger
-    # journeys, using the recorded quantity even when the others are not named.
-    went_ashore = returned = completed_trips = 0
-    departures: List[tuple] = []
-    # Whether a trip's riders are still off the ship is decided by the same
-    # per-stop reach events the dashboard tile uses, so the report and the tile
-    # cannot disagree in front of the agent. A trip that started but carries no
-    # usable reach event is neither ashore nor returned; it is held separately
-    # so it inflates neither figure.
-    from app.services.crew_ashore import (
-        ASHORE, RETURNED, _reached_ids_by_booking, booking_ashore_state,
-    )
-
-    reached_by_booking = _reached_ids_by_booking(db, day_trips)
-    for t in day_trips:
-        if t.status == BookingStatus.CANCELLED:
-            continue
-        start = t.trip_started_at or t.started_at
-        state = booking_ashore_state(t, reached_by_booking.get(t.id, ()))
-        finished = state != ASHORE
-        if not start and state != RETURNED:
-            continue
-        named = _trip_crew(t)
-        riders = list(named)
-        for person in riders:
-            departures.append((person, finished))
-        seats = max(t.num_passengers or 1, len(riders))
-        went_ashore += seats
-        returned += seats if state == RETURNED else 0
-        completed_trips += t.status == BookingStatus.COMPLETED
-
-    # Crew Transfers the agency arranged. Sign-on, sign-off and other passengers
-    # are not shore leave. An inbound transfer is the way back of a journey that
-    # is already counted. Only a transfer that ends at the port returns anybody.
-    from app.db.models.agency_transfer import AgencyTransfer
-
-    for transfer in db.query(AgencyTransfer).filter(
-        AgencyTransfer.vessel_call_id == call.id,
-        AgencyTransfer.agency_id == agent_profile.id,
-        AgencyTransfer.movement_type == "TRANSFER",
-        AgencyTransfer.status.in_(["ON_TRIP", "COMPLETED"]),
-        AgencyTransfer.started_at >= day_start,
-        AgencyTransfer.started_at < day_end,
-    ):
-        seats = len(set(transfer.assignment_ids or []))
-        if not seats:
-            continue
-        done = transfer.status == "COMPLETED"
-        went_ashore += seats if transfer.trip_direction != "INBOUND" else 0
-        returned += seats if done and transfer.trip_direction in ("INBOUND", "RETURN") else 0
-        completed_trips += done
-
-    # Still ashore means an unfinished departure: a cab that started and has
-    # not completed. Reading returns off
-    # shore-pass in_time alone was asymmetric with a "went ashore" count that
-    # also honours trips: crew who took a cab ashore and back had no pass to
-    # sign, so the report showed them gone for good beside their own completed
-    # trips, which is the "0 / 1 returned" beside "1 still ashore".
-    still_ashore_crew = {
-        person for person, is_back in departures
-        if person is not None and not is_back
-    }
-    # The averages come from the same calculation as the company, welfare and
-    # Super Admin views: one completed journey is one sample.
+    # Journeys, returns and averages come from the same calculation as the
+    # dashboard, company, welfare and Super Admin views. Passengers are counted
+    # by the booked quantity, once for every journey they take.
     from app.services.shore_leave_figures import summarise
 
     figures = summarise(db, [call])
+    progress = figures["progress"]
 
     sos_scope = (
         CrewSos.vessel_call_id == call.id
@@ -1454,16 +1275,20 @@ def shore_leave_report(
 
     from app.services import incident_taxonomy as tax
 
-    # People, not seats, so this agrees with the dashboard tile.
-    still_ashore = len(still_ashore_crew)
+    still_ashore = progress["ashore"]
     resolved_incidents = sum(
         1 for incident in day_incidents
-        if incident.status in {IncidentStatus.RESOLVED, IncidentStatus.CANCELLED}
+        if incident.status == IncidentStatus.RESOLVED
+    )
+    open_incidents = sum(
+        1 for incident in day_incidents
+        if incident.status in {IncidentStatus.ACTIVE, IncidentStatus.INVESTIGATING}
     )
     unresolved_sos = sum(
         1 for sos in day_sos if str(sos.status or "").upper() not in {"CLOSED", "CANCELLED"}
     )
-    resolved_sos = len(day_sos) - unresolved_sos
+    # A cancelled alert or incident was withdrawn, not resolved.
+    resolved_sos = sum(1 for sos in day_sos if str(sos.status or "").upper() == "CLOSED")
 
     return ShoreLeaveReportOut(
         vessel_name=call.vessel_name,
@@ -1484,26 +1309,27 @@ def shore_leave_report(
         # Owner, 26 Dec 2026: over everyone onboard, eligible or not.
         # Journeys, not people: crew who go ashore twice can take this past 100.
         shore_leave_utilisation_pct=(
-            round(went_ashore * 100 / onboard)
+            round(figures["passenger_journeys"] * 100 / onboard)
             if onboard else 0
         ),
-        crew_went_ashore=went_ashore,
-        completed_trips=completed_trips,
+        crew_went_ashore=figures["passenger_journeys"],
+        completed_trips=progress["completed_journeys"],
         average_duration_minutes=figures["full_duration"]["minutes"],
         average_meaningful_minutes=figures["meaningful_duration"]["minutes"],
         duration_journeys=figures["full_duration"]["journeys"],
         meaningful_journeys=figures["meaningful_duration"]["journeys"],
         facility_visits=figures["facility_visits"],
-        returned_safely=returned,
+        returned_safely=progress["returned"],
+        returns_not_recorded=progress["unclear"],
         still_ashore=still_ashore,
         sos_raised=len(day_sos),
         incidents_reported=len(day_incidents),
         incidents_resolved=resolved_incidents,
         safety_resolved=resolved_sos + resolved_incidents,
-        outstanding_issues=still_ashore + unresolved_sos + (len(day_incidents) - resolved_incidents),
+        outstanding_issues=still_ashore + unresolved_sos + open_incidents,
         # Drives the "operation successfully completed" checklist. Anyone still
         # ashore means the day is not closed out, whatever else looks fine.
-        all_returned=still_ashore == 0,
+        all_returned=still_ashore == 0 and progress["unclear"] == 0,
         incidents=[
             {
                 "incident_id": i.incident_id,

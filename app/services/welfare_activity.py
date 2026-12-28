@@ -14,10 +14,10 @@ from app.db.models.user import User
 from app.db.models.vessel_call import VesselCall
 from app.services.port_time import strict_port_timezone
 from app.services.report_time import local_period
-from app.services.shore_leave_figures import _utc, collect, crew_size, figures, period_calls
+from app.services.shore_leave_figures import _utc, collect, crew_size, figures, period_calls, without_small_groups
 from app.services.welfare_disclosure import threshold
 
-HIDDEN = {"minutes": None, "journeys": None, "passengers": None, "withheld": True}
+HIDDEN = {"minutes": None, "journeys": None, "passengers": None, "withheld": True, "excluded": None}
 
 
 def month_list(end_month: str, count: int) -> list:
@@ -59,7 +59,7 @@ def activity(db, ports, months) -> dict:
 
     def total(calls):
         mine = [j for call in calls for j in by_call[call.id]]
-        return {**figures(mine, {call.id: crew[call.id] for call in calls}, screened=True),
+        return {**without_small_groups(figures(mine, {call.id: crew[call.id] for call in calls}, screened=True)),
                 "vessels": len({call.vessel_id or call.imo_number or call.vessel_name for call in calls}),
                 "calls_with_journeys": len({j.call_id for j in mine if j.seats})}
 
@@ -71,6 +71,9 @@ def activity(db, ports, months) -> dict:
         for field in ("full_duration", "meaningful_duration"):
             if any(by_cell[key][field]["withheld"] for key in keys):
                 result[field] = HIDDEN
+        for field in ("by_class", "progress"):
+            if any(by_cell[key][field] is None for key in keys):
+                result[field] = None
         return result
 
     known = [port for port in ports if zones[port.id]]

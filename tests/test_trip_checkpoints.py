@@ -158,9 +158,11 @@ def test_crew_services(ride, cls, service, back, expected):
     e = trip.e
     # One test transaction has one database clock, so space the recorded times as real requests would.
     e.db.refresh(trip.link)
+    arrived = trip.booked.arrived_at = datetime.now(timezone.utc) - timedelta(hours=4)
+    trip.booked.trip_started_at = arrived + timedelta(minutes=1)
     for n, event in enumerate(sorted(trip.link.reach_events, key=lambda r: r.id)):
-        event.reached_at = trip.booked.arrived_at + timedelta(minutes=10 * n)
-    trip.booked.final_return_at = trip.booked.arrived_at + timedelta(hours=3)
+        event.reached_at = arrived + timedelta(minutes=10 * n)
+    trip.booked.final_return_at = arrived + timedelta(hours=3)
     e.db.flush()
     row = figures.summarise(e.db, [e.call])
     assert (row["facility_visits"], row["unique_facilities"], row["journeys"]) == (1, 1, 1)
@@ -243,7 +245,7 @@ def test_agency_services(world, cls, kind, direction, expected):
 
     # SQLite keeps whole seconds, so give the trip a real length.
     trip = world.db.query(AgencyTransfer).one()
-    trip.started_at, trip.completed_at = trip.started_at - timedelta(hours=1), trip.completed_at + timedelta(hours=1)
+    trip.started_at -= timedelta(hours=1)
     world.db.commit()
     row = figures.summarise(world.db, [world.call])
     counted = kind == "TRANSFER"
@@ -271,17 +273,19 @@ def test_figures_add_totals_before_dividing_and_say_what_is_estimated(monkeypatc
     managed, unmanaged, no_list = call(1), call(2, None, "Other"), call(3)
     rows = [journey(1, 1, 60, 30, (("known", 7),)), journey(1, 3, 180, None, (("known", 7), ("stop", "mall"))),
             journey(2, 33, None), journey(3, 5, 60)]
-    monkeypatch.setattr(figures, "_bookings", lambda db, calls, company: [r for r in rows if r.call_id in calls])
+    monkeypatch.setattr(figures, "_bookings", lambda db, calls, *a: [r for r in rows if r.call_id in calls])
     monkeypatch.setattr(figures, "_transfers", lambda *a: [])
     monkeypatch.setattr("app.services.crew_linkage.onboard_and_eligible", lambda db, c: {1: (20, 10), 3: (0, 0)}[c.id])
     monkeypatch.setattr("app.services.welfare_disclosure.threshold", lambda: 5)
     row = figures.summarise(None, [managed, unmanaged, no_list])
     # 1 + 3 + 33 journeys over 20 + 22 crew. The call with no crew list is on neither side.
     assert (row["utilisation_journeys"], row["crew_onboard"], row["estimated_calls"], row["calls_without_crew_list"]) == (37, 42, 1, 1)
-    assert row["utilisation_percent"] == pytest.approx(37 * 100 / 42)
-    assert row["full_duration"] == {"minutes": (60 + 180 + 60) / 3, "journeys": 3, "passengers": 9, "withheld": False}
+    assert row["utilisation_percent"] is None and row["known_crew_utilisation_percent"] == pytest.approx(37 * 100 / 42)
+    assert row["estimated_crew"] == 22
+    assert row["full_duration"] == {"minutes": (60 + 180 + 60) / 3, "journeys": 3, "passengers": 9, "withheld": False,
+                                    "excluded": {"no_return_recorded": 1}}
     assert row["meaningful_duration"]["minutes"] == 30
-    assert (row["facility_visits"], row["unique_facilities"]) == (3, 2)
+    assert (row["facility_visits"], row["unique_facilities"], row["unlinked_facility_visits"]) == (3, 1, 1)
     # Not capped at 100, and a company never sees an average of too few people.
     alone = figures.summarise(None, [unmanaged], company_id=1)
     assert alone["utilisation_percent"] == 150
@@ -341,3 +345,21 @@ def test_the_owners_worked_example(ride):
         routes_bookings.ExpenseReviewIn(approved_amount=100, note="    ")
     routes_bookings.review_trip_expense(toll.id, routes_bookings.ExpenseReviewIn(approved_amount=100, note="Receipt shows 100"), e.db, admin)
     assert (booked.final_fare, toll.amount, toll.approved_amount) == (4530, 120, 100)
+
+
+def test_the_specification_examples():
+    """Master welfare specification, 25 Dec 2026, section 26: one mixed call, then the crew on board."""
+    at = datetime(2026, 12, 25, 11, tzinfo=timezone.utc)
+
+    def started(people, back):
+        return figures.Journey(1, people, frozenset(), None, None, (), 0 if back else people, people, people if back else 0,
+                               active=not back, started_at=at)
+
+    journeys = [started(3, True), started(3, True), started(4, True), started(3, True), started(3, True), started(4, False),
+                figures.Journey(1, 0, frozenset(), None, None, (), booked=2)]
+    row = figures.figures(journeys, {1: (24, 18, False)})
+    assert (row["booked_rides"], row["booked_passengers"], row["awaiting_pickup"], row["passenger_journeys"]) == (7, 22, 1, 20)
+    assert row["progress"] == {"returned": 16, "ashore": 4, "unclear": 0, "active_trips": 1, "completed_journeys": 5}
+    assert row["utilisation_percent"] == pytest.approx(83.3333, abs=1e-4)
+    # Two calls outside a partnered agency count 22 each.
+    assert figures.figures([], {1: (22, 22, True), 2: (22, 22, True)})["crew_onboard"] == 44

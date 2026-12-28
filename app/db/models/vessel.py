@@ -61,11 +61,9 @@ class Vessel(Base):
     @property
     def crew_ashore_count(self) -> int:
         from sqlalchemy.orm import object_session
-        from app.services.crew_ashore import crew_ashore_count
-        from app.services.crew_roster import roster_profile_ids
+        from app.services.shore_leave_figures import collect_journeys
 
         session = object_session(self)
         if session is None:
             return 0
-        ids = roster_profile_ids(session, [self])
-        return crew_ashore_count(session, ids) if ids else 0
+        return sum(j.ashore for j in collect_journeys(session, [call for call in self.calls if call.ended_at is None]))

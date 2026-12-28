@@ -86,7 +86,7 @@ class IndependentFleetHTTP(unittest.TestCase):
                           started_at=fixture.JAN, ended_at=fixture.JUL)
         self.db.add(call)
         self.db.flush()
-        booking = self.booking(vessel_id=vessel.id, vessel_call_id=call.id, created_at=fixture.JAN + timedelta(days=1))
+        booking = self.booking(vessel_id=vessel.id, vessel_call_id=call.id, status="driver_assigned", created_at=fixture.JAN + timedelta(days=1))
         self.db.commit()
         ids = (vessel.id, call.id, booking.id)
         detail = self.request("GET", f"/api/v1/shipping-company/intelligence/calls/{call.id}", self.admin).json()

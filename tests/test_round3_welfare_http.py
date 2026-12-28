@@ -97,7 +97,7 @@ class Round3WelfareHTTP(welfare_fixture.WelfareHTTP):
             self.assertIn(key,data['field_map'])
     def test_monthly_port_additive_metrics_and_distinct_period_reconciliation(self):
         for at,finish in [('2026-09-15T12:00:00+00:00','2026-09-15T13:00:00+00:00'),('2026-09-30T23:30:00+00:00','2026-10-01T00:30:00+00:00'),('2026-10-15T12:00:00+00:00','2026-10-15T13:00:00+00:00')]:
-            self.booking(crew_id=self.crew_assignment.crew_profile_id,num_passengers=1,trip_started_at=datetime.fromisoformat(at),trip_completed_at=datetime.fromisoformat(finish))
+            self.booking(crew_id=self.crew_assignment.crew_profile_id,num_passengers=1,trip_started_at=datetime.fromisoformat(at),trip_completed_at=datetime.fromisoformat(finish),final_return_at=datetime.fromisoformat(finish))
         page=self.get('monthly-ports')
         port=page['items'][0];months=port['months']
         self.assertEqual(sum(r['participation_seats'] for r in months),port['operations']['crew_participation'])

@@ -103,13 +103,12 @@ def prepare(params, anchor):
         if own:
             own_ids = {c["id"] for c in own}
             survey = survey_statistics([s for s in surveys if s["call_id"] in own_ids])
-            unable = (survey.get("unable_to_go_ashore") or {}).get("percent")
             finished = [t for t in started if t["call_id"] in own_ids and t.get("ashore_returned_at") and start <= aware(t["ashore_returned_at"]) < end]
             minutes = [(aware(t["ashore_returned_at"])-aware(t["ashore_departed_at"])).total_seconds()/60 for t in finished]
             ports.append({**port, "recorded_calls": len(own),
                 "booked_rides": sum(c["metrics"]["total_booked_rides"] for c in own),
                 "started_passenger_seats": sum(c["metrics"]["crew_participation"] for c in own),
-                "access_percent": None if unable is None else 100-unable,
+                "access_percent": (survey.get("went_ashore") or {}).get("percent"),
                 "satisfaction_percent": (survey.get("satisfaction") or {}).get("percent"),
                 "obstacle_percent": (survey.get("obstacles") or {}).get("percent"),
                 "respondents": survey["respondents"], "facilities_visited": None,
@@ -155,7 +154,7 @@ def prepare(params, anchor):
     result["charts"] = [
         {"section": "executive_summary", "kind": "line", "title": "Recorded call activity", "description": "Fictional calls intersecting the selected scope, grouped by arrival month.", "items": [{"label": m, "value": sum(c["month"] == m for c in calls)} for m in months]},
         {"section": "shore_leave", "kind": "line", "title": "Crew booking trend", "description": "Fictional passenger-seat activity. Repeat passengers can count again.", "items": [{"label": m, "value": sum(t["seats"] for t in started if t["month"] == m)} for m in months]},
-        {"section": "crew_experience", "kind": "line", "title": "Satisfaction trend", "unit": "%", "description": "Latest answer per synthetic person within each month; ratings of 4 or 5 out of 5. Shared minimum-respondent and complementary-cell checks apply. These public fictional records do not establish Live disclosure eligibility.", "items": [survey_trend_item(m, surveys) for m in months]},
+        {"section": "crew_experience", "kind": "line", "title": "Satisfaction trend", "unit": "%", "description": "One answer per synthetic person and call; ratings of 4 or 5 out of 5. Shared minimum-respondent and complementary-cell checks apply. These public fictional records do not establish Live disclosure eligibility.", "items": [survey_trend_item(m, surveys) for m in months]},
     ]
     result["approved_feedback"] = [{"context": "Fictional review - " + r["provider"], "text": r["comment"]} for r in reviews[:20]]
     return result

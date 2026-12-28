@@ -23,6 +23,10 @@ def aware(value):
     return value.replace(tzinfo=timezone.utc) if value and value.tzinfo is None else value
 
 
+def instant(value):
+    return aware(datetime.fromisoformat(value) if isinstance(value, str) else value)
+
+
 def scope_digest(scope):
     return hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
 
@@ -56,7 +60,7 @@ def publication_for_report(db, company_id, body):
 def safety_payload(db, company_id, body, call_ids, per_port_periods=None):
     from app.api.v1.routes_company_disclosure import escalation_for, case_time, permitted_data, request_out
 
-    cases, lineage, grant_lineage = [], [], []
+    cases, lineage, grant_lineage, hours = [], [], [], []
     permitted = {"case.status", "case.severity", "case.resolved_at"}
     now = datetime.now(timezone.utc)
     query = db.query(CompanySafetyEscalation).filter(
@@ -104,6 +108,11 @@ def safety_payload(db, company_id, body, call_ids, per_port_periods=None):
                 case[field.split(".")[1]] = STATUS.get(str(value).upper(), value) if field == "case.status" else value
             grant_lineage.append({"request_id": grant.id, "scope_sha256": scope_digest(grant.approved_scope), "fields": sorted(fields)})
         cases.append(case)
+        # Only a resolution time released to this company can be averaged.
+        if str(case["status"]).upper() in ("RESOLVED", "CLOSED") and case["resolved_at"]:
+            spent = (instant(case["resolved_at"]) - instant(source.created_at)).total_seconds() / 3600
+            if spent >= 0:
+                hours.append(spent)
         lineage.append(escalation.id)
     statuses = [str(c["status"]).upper() for c in cases if c["status"] is not None]
     known = {"OPEN", "REPORTED", "ACKNOWLEDGED", "INVESTIGATING", "IN_PROGRESS", "ESCALATED", "PENDING", "RESOLVED", "CLOSED", "CANCELLED", "COMPLETED"}
@@ -113,7 +122,8 @@ def safety_payload(db, company_id, body, call_ids, per_port_periods=None):
             "escalated_cases": len(cases),
             "unresolved_count": sum(s not in terminal for s in statuses) if complete else None,
             "resolved_count": sum(s in {"RESOLVED", "CLOSED", "COMPLETED"} for s in statuses) if complete else None,
-            "average_resolution_hours": None, "cases": cases,
+            "cancelled_count": statuses.count("CANCELLED") if complete else None,
+            "average_resolution_hours": sum(hours) / len(hours) if hours else None, "resolution_sample": len(hours), "cases": cases,
             "coverage": "Only cases explicitly escalated to this company are counted. Non-sensitive progress is released by the explicit escalation. Narratives, people and evidence still require field approval. Missing progress is unavailable, not zero. Welfare feedback is excluded."}, lineage, grant_lineage
 
 
@@ -200,9 +210,9 @@ def enrich(db, company, body, payload, calls, per_port_periods=None):
             if body.call_id is not None:
                 surveys = surveys.filter(WelfarePublishedResponse.vessel_call_id==body.call_id)
             survey = statistics(list(surveys.yield_per(500)), True, publication_ids)
-            row.update(access_percent=None if (survey.get("unable_to_go_ashore") or {}).get("percent") is None else 100-(survey.get("unable_to_go_ashore") or {}).get("percent"),
+            row.update(access_percent=(survey.get("went_ashore") or {}).get("percent"),
                 satisfaction_percent=(survey.get("satisfaction") or {}).get("percent"), obstacle_percent=(survey.get("obstacles") or {}).get("percent"),
-                access_status=(survey.get("unable_to_go_ashore") or {}).get("status", survey["status"]),
+                access_status=(survey.get("went_ashore") or {}).get("status", survey["status"]),
                 satisfaction_status=(survey.get("satisfaction") or {}).get("status", survey["status"]),
                 obstacle_status=(survey.get("obstacles") or {}).get("status", survey["status"]),
                 respondent_status=survey["status"],

@@ -63,6 +63,28 @@ def test_csv_and_pdf_use_each_record_port_and_leave_unknown_unavailable():
     assert "Port timezone unavailable" in str(rows_for(data))
 
 
+
+def test_reports_print_the_shared_shore_leave_figures_and_name_the_complete_data_subset():
+    PdfReader = pytest.importorskip("pypdf").PdfReader
+    from fixtures.reporting.company_report_samples import payload
+    from app.services.company_pdf import render_report
+    from app.services.shore_leave_figures import figures
+    from app.api.v1.routes_company_reports import rows_for
+    data = payload("FLEET", vessels=1, ports=1)
+    data.update(metric_version="test", coverage={"recorded_calls": 2})
+    for call in data["calls"]:
+        call.update(eta=None, etd=None, agent="Fixture")
+    # Two calls, one without a crew list: no figure for all calls, and a labelled one for the other.
+    data["operations"]["shore_leave"] = {**figures([], {1: (20, 20, False), 2: None}), "live": False}
+    pdf = render_report(data, {"sections": ["shore_leave"]})
+    output = " ".join(" ".join(page.extract_text() for page in PdfReader(io.BytesIO(pdf)).pages).split())
+    assert "Booked rides" in output and "Not yet returned" in output
+    assert "Utilisation for all calls is unavailable. For the 1 of 2 calls with a crew list it is 0.0%." in output
+    rows = dict(rows_for(data))
+    assert rows["Shore leave progress returned"] == "0" and rows["Shore leave utilisation percent"] == "Unavailable"
+    assert not any("{" in value for value in map(str, rows.values()))
+
+
 @pytest.fixture
 def fixture_http(monkeypatch):
     url = os.environ.get("COMPANY_REPORT_TIME_TEST_DATABASE_URL")

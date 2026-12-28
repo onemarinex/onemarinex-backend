@@ -56,6 +56,17 @@ def call_is_current(call, *, now=None):
             and effective_vessel_status(call.vessel, now=current) in {"Active", "Departing"})
 
 
+def departed_at(call) -> Optional[datetime]:
+    """When the call ended. Owner, 23 Dec 2026: only a recorded departure ends a call, never its ETD.
+
+    Rows from before arrivals were recorded have nothing else to go by, so they keep their ETD.
+    """
+    if call.ended_at is not None:
+        return _aware_utc(call.ended_at)
+    legacy = str(call.status or "").strip().upper() not in ("ARRIVED", "SAILED", "SCHEDULED")
+    return _aware_utc(call.etd) if legacy else None
+
+
 def _aware_utc(value: Optional[datetime]) -> Optional[datetime]:
     if value is None:
         return None
