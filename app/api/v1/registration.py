@@ -72,7 +72,7 @@ class CrewRegistrationIn(BaseModel):
 
     # Profile fields
     full_name: ShortText
-    rank: str = Field(max_length=64)
+    rank: Optional[str] = Field(default=None, max_length=64)  # chosen later in Edit Profile
     nationality: str
     passport_number: Optional[str] = Field(default=None, max_length=64)
     date_of_birth: Optional[date] = None

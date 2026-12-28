@@ -89,7 +89,7 @@ class _Base(unittest.TestCase):
         self.db.flush()
         return row
 
-    def _register(self, passport, nationality="IN"):
+    def _register(self, passport, nationality="IN", rank="able_seaman"):
         email = f"{_uniq('p')}@example.com".lower()
         self.db.add(EmailVerification(email=email, code_hash="123456",
                                       expires_at=datetime.utcnow() + timedelta(minutes=10)))
@@ -97,7 +97,7 @@ class _Base(unittest.TestCase):
         response = self.client.post("/api/v1/registration/crew", json={
             "email": email, "password": "QA-only-2027!", "otp": "123456",
             "mobile_number": f"+91{uuid.uuid4().int % 10**10:010d}",
-            "full_name": "QA Crew", "rank": "able_seaman",
+            "full_name": "QA Crew", **({"rank": rank} if rank else {}),
             "nationality": nationality, "passport_number": passport,
         })
         self.assertEqual(response.status_code, 201, response.text)
@@ -119,6 +119,27 @@ class F0507OpaqueHpidTests(_Base):
         self.assertEqual(self.client.patch("/api/v1/crew/profile", json={"rank": "oiler"}).status_code, 200)
         self.db.refresh(profile)
         self.assertIsNone(profile.hpid)
+
+    def test_signup_without_a_rank_still_links_to_the_vessel_and_takes_one_later(self):
+        passport = _uniq("R")
+        row = self._manifest_row(passport)
+        body, user, profile = self._register(passport, rank=None)
+        self.assertEqual((body["linkage_status"], profile.rank), ("LINKED", "other"))
+        assignment = self.db.query(CrewAssignment).filter(CrewAssignment.vessel_crew_id == row.id).one()
+        self.assertEqual(assignment.crew_profile_id, profile.id)
+        listed = assignment.rank
+        self.user = user
+        for sent, stored in (("chief_officer", "chief_officer"), ("", "chief_officer")):
+            self.assertEqual(self.client.patch("/api/v1/crew/profile", json={"rank": sent}).status_code, 200)
+            self.db.refresh(profile)
+            self.assertEqual(profile.rank, stored)
+        self.db.refresh(assignment)
+        self.assertEqual(assignment.rank, listed)  # the agent's crew list is not the crew member's to change
+        assignment.source = "SELF_SELECTED_UNMANAGED"
+        self.db.flush()
+        self.client.patch("/api/v1/crew/profile", json={"rank": "oiler"})
+        self.db.refresh(assignment)
+        self.assertEqual(assignment.rank, "oiler")
 
     def test_signup_on_manifest_shows_only_the_assignment_ref(self):
         passport = _uniq("M")
